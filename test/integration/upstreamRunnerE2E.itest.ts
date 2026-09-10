@@ -6,18 +6,18 @@ import { DecorationManager } from '../../src/editor/decorations';
 import { IterationStore } from '../../src/iteration/iterationStore';
 import { ServerProcess } from '../../src/execution/serverProcess';
 import { ServerExecutionEngine } from '../../src/execution/serverExecutionEngine';
+import { resolveReleasedRunner } from '../helpers/releasedRunner';
 
 /**
- * TRUE end-to-end: spawns the real upstream AL.Runner build (#2056), runs a loop
- * scratch bundle through the same ServerProcess -> ServerExecutionEngine.executeScratch
- * path the extension uses, then drives the real DecorationManager against a real editor.
- * Proves — without any manual clicking — that the upstream wire renders inline messages
- * and per-iteration stepping values in VS Code.
+ * TRUE end-to-end: spawns the RELEASED AL.Runner, runs a loop scratch bundle through
+ * the same ServerProcess -> ServerExecutionEngine.executeScratch path the extension
+ * uses, then drives the real DecorationManager against a real editor. Proves — without
+ * any manual clicking — that the iterations wire renders inline messages and
+ * per-iteration stepping values in VS Code.
  *
- * Skips when the upstream binary is absent (e.g. CI), where the canned-wire
- * `upstreamIterationsRender.itest.ts` remains the portable guard.
+ * This used to pin a local fork worktree, so it validated a binary no user runs and
+ * skipped silently once that worktree was gone. A missing runner now fails loudly.
  */
-const UPSTREAM_RUNNER = 'U:/Git/AL.Runner-issue-2056/AlRunner/bin/Release/net8.0/al-runner.exe';
 const APP_ROOT = path.resolve(__dirname, '../../../');
 
 const LOOP_AL = `codeunit 50390 LoopScratch
@@ -53,15 +53,16 @@ function lineOf(doc: any, needle: string): number {
   throw new Error(`line containing "${needle}" not found`);
 }
 
-suite('Integration — the real upstream runner renders inline in VS Code', function () {
+suite('Integration — the released AL.Runner renders inline in VS Code', function () {
   this.timeout(60000); // spawning AL.Runner + BC artifact load is slow the first time
 
   let bundleDir: string;
   let alFile: string;
   let engine: ServerExecutionEngine | undefined;
+  let runnerPath: string;
 
   suiteSetup(function () {
-    if (!fs.existsSync(UPSTREAM_RUNNER)) { this.skip(); }
+    runnerPath = resolveReleasedRunner(); // throws loudly when absent
     bundleDir = fs.mkdtempSync(path.join(os.tmpdir(), 'alch-e2e-'));
     alFile = path.join(bundleDir, 'LoopScratch.al');
     fs.writeFileSync(alFile, LOOP_AL, 'utf8');
@@ -81,7 +82,7 @@ suite('Integration — the real upstream runner renders inline in VS Code', func
 
   test('executeScratch through the real runner paints messages and per-iteration values', async () => {
     const vscode = require('vscode');
-    engine = new ServerExecutionEngine(new ServerProcess({ runnerPath: UPSTREAM_RUNNER }));
+    engine = new ServerExecutionEngine(new ServerProcess({ runnerPath }));
 
     const result = await engine.executeScratch({
       sourcePaths: [bundleDir],
@@ -114,6 +115,28 @@ suite('Integration — the real upstream runner renders inline in VS Code', func
     assert.ok(
       String(onMsgLine.renderOptions.after.contentText).includes('sum='),
       `message decoration should carry the Message() text; got "${onMsgLine.renderOptions.after.contentText}"`,
+    );
+
+    // --- Captures: grouping + provenance. Relocated from the runtime smoke suite,
+    //     which can no longer assert these: upstream supports captureValues on
+    //     `execute` only, so a `runtests`-driven run reports none. See
+    //     docs/superpowers/specs/2026-09-10-runner-runtests-captures-iterations.md
+    const totalCaptures = result.capturedValues.filter(
+      cv => cv.variableName.toLowerCase() === 'total');
+    assert.strictEqual(
+      totalCaptures.length, 4,
+      `expected 4 'total' captures (1 init + 3 loop iterations); got ${totalCaptures.length}. ` +
+      'If fewer, capture grouping regressed back to a dedup-to-last form.',
+    );
+    // Note: per-capture provenance is NOT asserted here. The released runner emits
+    // capturedValues as {scopeName, statementId, variableName, value} with no
+    // alSourceFile — file provenance comes from loops[].file / coverage instead.
+    // The old smoke assertion on alSourceFile only held for the retired fork.
+    const dmCaptures = dm.getCapturedValues();
+    assert.ok(dmCaptures.length > 0, 'DecorationManager must hold captures after applyResults');
+    assert.ok(
+      dmCaptures.some(cv => cv.variableName.toLowerCase() === 'total'),
+      'DecorationManager captures must include the loop accumulator',
     );
 
     // --- Iterations: load the store and step to pass 2. ---

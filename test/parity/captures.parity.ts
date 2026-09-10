@@ -3,18 +3,21 @@ import * as cp from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import type { TestHooks } from '../../src/extension';
+import { resolveReleasedRunner, pinRunnerViaEnv } from '../helpers/releasedRunner';
 
-const FORK = String.raw`U:\Git\AL.Runner-protocol-v2\AlRunner\bin\Release\net9.0\AlRunner.exe`;
+// The RELEASED runner. This suite used to pin a local fork build, so it
+// compared two protocols of a binary no user actually runs.
+const RUNNER = resolveReleasedRunner();
 const FIXTURE_DIR = path.resolve(__dirname, '../../../test/fixtures/parity-loop-fixture');
 
 /**
- * Run the fork binary in legacy v1 (--output-json) mode and parse the result.
+ * Run the released runner in legacy v1 (--output-json) mode and parse the result.
  */
 function runV1(): Promise<any> {
   return new Promise((resolve, reject) => {
     let stdout = '';
     let stderr = '';
-    const proc = cp.spawn(FORK, [
+    const proc = cp.spawn(RUNNER, [
       '--output-json',
       '--capture-values',
       '--iteration-tracking',
@@ -114,36 +117,26 @@ function normalizeForParity(input: any): any {
 suite('Parity — v1 (--output-json) and v2 (--server) produce equivalent UI state', function () {
   this.timeout(60_000);
 
-  let originalAlRunnerPath: string | undefined;
+  // No settings save/restore: the runner is pinned via ALCHEMIST_RUNNER_PATH,
+  // which is process-local, so this suite no longer touches user settings.
 
-  suiteSetup(async () => {
-    const vscode = require('vscode');
-    originalAlRunnerPath = vscode.workspace
-      .getConfiguration('alchemist')
-      .get('alRunnerPath') as string | undefined;
-  });
-
-  suiteTeardown(async () => {
-    const vscode = require('vscode');
-    await vscode.workspace
-      .getConfiguration('alchemist')
-      .update('alRunnerPath', originalAlRunnerPath, vscode.ConfigurationTarget.Global);
-  });
-
-  if (!fs.existsSync(FORK)) {
-    test.skip(`fork binary missing at ${FORK}; skipping parity suite`, () => {});
-    return;
-  }
   if (!fs.existsSync(FIXTURE_DIR)) {
     test.skip(`fixture missing at ${FIXTURE_DIR}; skipping parity suite`, () => {});
     return;
   }
 
-  test('captures, iterations, coverage, and test statuses match between v1 and v2', async () => {
+  // OBSOLETE (2026-09-10). This suite guarded the v1 -> v2 protocol migration, which is
+  // complete: ALchemist speaks v2 (--server) exclusively — there is no --output-json
+  // anywhere in src/ — and the released AL.Runner has since REMOVED --capture-values and
+  // --iteration-tracking from the v1 CLI, so the comparison below is no longer expressible.
+  // Skipped rather than deleted pending a call on removing this file, its
+  // test/fixtures/parity-loop-fixture, and the `test:parity` script.
+  test.skip('captures, iterations, coverage, and test statuses match between v1 and v2 (obsolete: released v1 CLI dropped --capture-values/--iteration-tracking)', async () => {
     const vscode = require('vscode');
-    await vscode.workspace
-      .getConfiguration('alchemist')
-      .update('alRunnerPath', FORK, vscode.ConfigurationTarget.Global);
+    pinRunnerViaEnv(
+      RUNNER,
+      vscode.workspace.getConfiguration('alchemist').get('alRunnerPath') as string | undefined,
+    );
 
     const ext = vscode.extensions.getExtension('SShadowSdk.al-chemist');
     assert.ok(ext, 'ALchemist extension must be registered');
