@@ -9,6 +9,7 @@ import {
   resolveScratchProjectApp,
   ScratchManager,
   getScratchBundleDir,
+  prepareScratchApp,
 } from '../../src/scratch/scratchManager';
 import { AlApp } from '../../src/workspace/types';
 
@@ -323,5 +324,63 @@ suite('ScratchManager — bundle directories', () => {
     assert.ok(!fs.existsSync(filePath), 'scratch file should still be deleted');
     assert.ok(fs.existsSync(bundleDir), 'non-empty bundle directory must survive');
     assert.ok(fs.existsSync(path.join(bundleDir, 'notes.txt')), 'unrelated file in the bundle dir must survive');
+  });
+});
+
+suite('prepareScratchApp (AL Runner v3 runs app folders only)', () => {
+  let dir: string;
+  let file: string;
+  setup(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'alch-scratchapp-'));
+    file = path.join(dir, 'scratch1.al');
+    fs.writeFileSync(file, 'codeunit 50000 Scratch { trigger OnRun() begin end; }');
+  });
+  teardown(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const appJson = () => JSON.parse(fs.readFileSync(path.join(dir, 'app.json'), 'utf8'));
+
+  test('standalone: writes an app.json and returns the bundle directory', () => {
+    assert.deepStrictEqual(prepareScratchApp(file), [dir]);
+    const app = appJson();
+    assert.match(app.id, /^[0-9a-f-]{36}$/);
+    assert.deepStrictEqual(app.dependencies, []);
+    assert.ok(app.idRanges[0].from <= 50000 && app.idRanges[0].to >= 50000, 'the template codeunit id is in range');
+    for (const key of ['name', 'publisher', 'version', 'runtime']) { assert.ok(app[key], key); }
+  });
+
+  test('project-aware: declares the app as a dependency and puts it first', () => {
+    const app = makeApp({ path: '/ws/MyApp', id: 'aaaaaaaa-0000-0000-0000-000000000001', name: 'My App', publisher: 'Me', version: '2.3.0.0' });
+    assert.deepStrictEqual(prepareScratchApp(file, app), ['/ws/MyApp', dir]);
+    assert.deepStrictEqual(appJson().dependencies, [
+      { id: 'aaaaaaaa-0000-0000-0000-000000000001', name: 'My App', publisher: 'Me', version: '2.3.0.0' },
+    ]);
+  });
+
+  test('a later standalone run drops the dependency again', () => {
+    prepareScratchApp(file, makeApp());
+    prepareScratchApp(file);
+    assert.deepStrictEqual(appJson().dependencies, []);
+  });
+
+  test('the scratch app id is not the id of the app it depends on', () => {
+    prepareScratchApp(file, makeApp({ id: 'aaaaaaaa-0000-0000-0000-000000000001' }));
+    assert.notStrictEqual(appJson().id, 'aaaaaaaa-0000-0000-0000-000000000001');
+  });
+});
+
+suite('ScratchManager: generated app.json', () => {
+  test('deleteScratchFile removes the generated app.json with the file', async () => {
+    const storage = fs.mkdtempSync(path.join(os.tmpdir(), 'alch-scratchdel-'));
+    try {
+      const manager = new ScratchManager(storage);
+      await manager.newScratchFile(storage);
+      const filePath = path.join(manager.getScratchDir(), 'scratch1', 'scratch1.al');
+      prepareScratchApp(filePath);
+      (vscode.window as any).activeTextEditor = { document: { uri: { fsPath: filePath }, getText: () => '' } };
+      await manager.deleteScratchFile();
+      assert.ok(!fs.existsSync(path.dirname(filePath)), 'bundle directory is gone');
+    } finally {
+      (vscode.window as any).activeTextEditor = undefined;
+      fs.rmSync(storage, { recursive: true, force: true });
+    }
   });
 });

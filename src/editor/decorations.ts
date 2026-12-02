@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import { ExecutionResult, CoverageEntry, CapturedValue } from '../runner/outputParser';
 import { v2ToV1Captured } from '../execution/captureValueAdapter';
-import { CoverageModel } from '../execution/coverageModel';
+import { CoverageModel, FileStatementIndex } from '../execution/coverageModel';
 
 // Re-export so legacy importers (`import { v2ToV1Captured } from '../editor/decorations'`)
 // keep compiling. New code should import from `../execution/captureValueAdapter`
@@ -36,6 +36,22 @@ interface InlineRenderStats {
   capturesForActiveFile: number;
   coverageMatched: boolean;
   inlineDecorationsPainted: number;
+}
+
+/** Message texts per 1-based line of one file, placed by the statement that sent them. */
+export function messagesByLine(
+  messages: Array<{ text: string; scopeName?: string; statementId?: number }>,
+  index: FileStatementIndex,
+): Map<number, string[]> {
+  const lines = new Map<number, string[]>();
+  for (const m of messages) {
+    if (m.statementId === undefined || !m.scopeName) { continue; }
+    const record = index.lookup(m.scopeName, m.statementId);
+    if (!record) { continue; }
+    const texts = lines.get(record.line);
+    if (texts) { texts.push(m.text); } else { lines.set(record.line, [m.text]); }
+  }
+  return lines;
 }
 
 /**
@@ -244,6 +260,7 @@ export class DecorationManager {
     // positions without changes here.
     if (config.get<boolean>('showInlineMessages', true)) {
       this.applyInlineErrors(editor, result);
+      this.applyInlineMessages(editor, result, workspacePath);
     }
 
     // Captured variable values:
@@ -451,32 +468,20 @@ export class DecorationManager {
     }
 
     editor.setDecorations(this.errorMessageDecorationType, errorDecorations);
-
-    // Apply Message() output for scratch mode
-    if (result.mode === 'scratch' && result.messages.length > 0) {
-      this.applyInlineMessages(editor, result.messages);
-    }
   }
 
-  private applyInlineMessages(editor: vscode.TextEditor, messages: string[]): void {
-    // Find all Message() call line numbers in order
-    const messageCallRegex = /\bMessage\s*\(/i;
-    const callLines: number[] = [];
+  /** Each message goes on the line of the statement that sent it; one it cannot place is not shown inline. */
+  private applyInlineMessages(editor: vscode.TextEditor, result: ExecutionResult, workspacePath: string): void {
+    const index = result.coverageV2
+      ? CoverageModel.fromFileCoverage(result.coverageV2, workspacePath).forFile(editor.document.uri.fsPath)
+      : undefined;
 
-    for (let i = 0; i < editor.document.lineCount; i++) {
-      if (messageCallRegex.test(editor.document.lineAt(i).text)) {
-        callLines.push(i);
-      }
-    }
-
-    if (callLines.length === 0 || messages.length === 0) return;
-
-    // Use extracted distribution logic
-    const distributed = distributeMessages(callLines.length, messages);
-
+    // With no index nothing is placed, and the last run's messages are still cleared below.
     const messageDecorations: vscode.DecorationOptions[] = [];
-    for (const [callIdx, entry] of distributed) {
-      const lineIdx = callLines[callIdx];
+    for (const [line, texts] of index ? messagesByLine(result.structuredMessages ?? [], index) : []) {
+      const lineIdx = line - 1;
+      if (lineIdx >= editor.document.lineCount) { continue; }
+      const entry = distributeMessages(1, texts).get(0)!;
       let hoverMessage: vscode.MarkdownString | undefined;
 
       if (entry.allValues) {

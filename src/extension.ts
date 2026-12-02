@@ -9,7 +9,7 @@ import { CoverageHoverProvider } from './editor/hoverProvider';
 import { AlchemistDebugAdapterFactory, ALCHEMIST_DEBUG_TYPE } from './debug/debugAdapterFactory';
 import { AlchemistOutputChannel } from './output/outputChannel';
 import { StatusBarManager } from './output/statusBar';
-import { ScratchManager, isScratchFile, isProjectAware, resolveScratchProjectApp, getScratchBundleDir } from './scratch/scratchManager';
+import { ScratchManager, isScratchFile, isProjectAware, resolveScratchProjectApp, prepareScratchApp } from './scratch/scratchManager';
 import { AlchemistTestController } from './testing/testController';
 import { findTestItemAtPosition } from './testing/testFinder';
 import { IterationStore } from './iteration/iterationStore';
@@ -298,6 +298,31 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
     await testController.runTestsForRequest(request, token);
   }
 
+  /** Runs a scratch file, alone or against the app a project-aware scratch file names. */
+  async function runScratch(filePath: string, content: string): Promise<void> {
+    let app: import('./workspace/types').AlApp | undefined;
+    if (isProjectAware(content)) {
+      const settingAppId = vscode.workspace.getConfiguration('alchemist').get<string>('scratchProjectAppId', '');
+      const persistedAppId = context.globalState.get<string>(`alchemist.scratchApp.${filePath}`);
+      const resolution = resolveScratchProjectApp(workspaceModel.getApps(), settingAppId || undefined, persistedAppId);
+      if (resolution.mode === 'app') {
+        app = resolution.app;
+      } else if (resolution.mode === 'needsPrompt') {
+        const pick = await vscode.window.showQuickPick(
+          resolution.choices.map(c => ({ label: c.name, description: c.path, app: c })),
+          { placeHolder: 'Select AL app context for this scratch file' },
+        );
+        if (!pick) { return; }
+        await context.globalState.update(`alchemist.scratchApp.${filePath}`, pick.app.id);
+        app = pick.app;
+      }
+    }
+    statusBar.setRunning(app ? 'scratch-project' : 'scratch-standalone');
+    const sourcePaths = prepareScratchApp(filePath, app);
+    const result = await withEngine(eng => eng.executeScratch({ sourcePaths, captureValues: true, iterationTracking: true }));
+    if (result) { handleResult(result); }
+  }
+
   // --- Result handler (shared between on-save and runNow) ---
 
   function handleResult(result: import('./runner/outputParser').ExecutionResult): void {
@@ -411,46 +436,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
       const filePath = doc.uri.fsPath;
 
       if (isScratchFile(filePath)) {
-        // Scratch mode
-        // AL.Runner 2.7.0's `execute` command requires sourcePaths entries to
-        // be bundle directories, not individual .al files — pass the scratch
-        // file's bundle directory, not the file itself.
-        const bundleDir = getScratchBundleDir(filePath);
-        const content = doc.getText();
-        if (isProjectAware(content)) {
-          const settingAppId = config.get<string>('scratchProjectAppId', '');
-          const persistedAppId = context.globalState.get<string>(`alchemist.scratchApp.${filePath}`);
-          const resolution = resolveScratchProjectApp(
-            workspaceModel.getApps(),
-            settingAppId || undefined,
-            persistedAppId,
-          );
-
-          if (resolution.mode === 'standalone') {
-            statusBar.setRunning('scratch-standalone');
-            const result = await withEngine(eng => eng.executeScratch({ sourcePaths: [bundleDir], captureValues: true, iterationTracking: true }));
-            if (result) handleResult(result);
-          } else if (resolution.mode === 'app') {
-            statusBar.setRunning('scratch-project');
-            const result = await withEngine(eng => eng.executeScratch({ sourcePaths: [resolution.app.path, bundleDir], captureValues: true, iterationTracking: true }));
-            if (result) handleResult(result);
-          } else {
-            // needsPrompt
-            const pick = await vscode.window.showQuickPick(
-              resolution.choices.map(c => ({ label: c.name, description: c.path, appId: c.id, appPath: c.path })),
-              { placeHolder: 'Select AL app context for this scratch file' },
-            );
-            if (!pick) return;
-            await context.globalState.update(`alchemist.scratchApp.${filePath}`, pick.appId);
-            statusBar.setRunning('scratch-project');
-            const result = await withEngine(eng => eng.executeScratch({ sourcePaths: [pick.appPath, bundleDir], captureValues: true, iterationTracking: true }));
-            if (result) handleResult(result);
-          }
-        } else {
-          statusBar.setRunning('scratch-standalone');
-          const result = await withEngine(eng => eng.executeScratch({ sourcePaths: [bundleDir], captureValues: true, iterationTracking: true }));
-          if (result) handleResult(result);
-        }
+        await runScratch(filePath, doc.getText());
       } else {
         // Multi-app test routing — precision or fallback tier via routeSave
         const scope = config.get<'current' | 'all' | 'off'>('testRunOnSave', 'current');
@@ -543,46 +529,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
       const filePath = editor.document.uri.fsPath;
 
       if (isScratchFile(filePath)) {
-        // AL.Runner 2.7.0's `execute` command requires sourcePaths entries to
-        // be bundle directories, not individual .al files — pass the scratch
-        // file's bundle directory, not the file itself.
-        const bundleDir = getScratchBundleDir(filePath);
-        const content = editor.document.getText();
-        if (isProjectAware(content)) {
-          const runNowConfig = vscode.workspace.getConfiguration('alchemist');
-          const settingAppId = runNowConfig.get<string>('scratchProjectAppId', '');
-          const persistedAppId = context.globalState.get<string>(`alchemist.scratchApp.${filePath}`);
-          const resolution = resolveScratchProjectApp(
-            workspaceModel.getApps(),
-            settingAppId || undefined,
-            persistedAppId,
-          );
-
-          if (resolution.mode === 'standalone') {
-            statusBar.setRunning('scratch-standalone');
-            const result = await withEngine(eng => eng.executeScratch({ sourcePaths: [bundleDir], captureValues: true, iterationTracking: true }));
-            if (result) handleResult(result);
-          } else if (resolution.mode === 'app') {
-            statusBar.setRunning('scratch-project');
-            const result = await withEngine(eng => eng.executeScratch({ sourcePaths: [resolution.app.path, bundleDir], captureValues: true, iterationTracking: true }));
-            if (result) handleResult(result);
-          } else {
-            // needsPrompt
-            const pick = await vscode.window.showQuickPick(
-              resolution.choices.map(c => ({ label: c.name, description: c.path, appId: c.id, appPath: c.path })),
-              { placeHolder: 'Select AL app context for this scratch file' },
-            );
-            if (!pick) return;
-            await context.globalState.update(`alchemist.scratchApp.${filePath}`, pick.appId);
-            statusBar.setRunning('scratch-project');
-            const result = await withEngine(eng => eng.executeScratch({ sourcePaths: [pick.appPath, bundleDir], captureValues: true, iterationTracking: true }));
-            if (result) handleResult(result);
-          }
-        } else {
-          statusBar.setRunning('scratch-standalone');
-          const result = await withEngine(eng => eng.executeScratch({ sourcePaths: [bundleDir], captureValues: true, iterationTracking: true }));
-          if (result) handleResult(result);
-        }
+        await runScratch(filePath, editor.document.getText());
       } else {
         const owningApp = workspaceModel.getAppContaining(filePath);
         if (owningApp) {

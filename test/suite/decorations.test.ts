@@ -1,5 +1,6 @@
 import * as assert from 'assert';
-import { distributeMessages } from '../../src/editor/decorations';
+import { distributeMessages, messagesByLine } from '../../src/editor/decorations';
+import { FileStatementIndex } from '../../src/execution/coverageModel';
 
 suite('Decorations', () => {
   suite('distributeMessages', () => {
@@ -57,6 +58,37 @@ suite('Decorations', () => {
     test('zero calls returns empty map', () => {
       const result = distributeMessages(0, ['hello']);
       assert.strictEqual(result.size, 0);
+    });
+  });
+
+  suite('messagesByLine', () => {
+    const index = new FileStatementIndex([
+      { id: 4, scope: 'OnRun', line: 9, column: 13, hits: 3 },
+      { id: 6, scope: 'OnRun', line: 12, column: 9, hits: 1 },
+      { id: 4, scope: 'Other', line: 30, column: 9, hits: 1 },
+    ]);
+
+    test('a message lands on the line of its statement, in order', () => {
+      const lines = messagesByLine([
+        { text: 'a', scopeName: 'OnRun', statementId: 4 },
+        { text: 'b', scopeName: 'OnRun', statementId: 4 },
+        { text: 'end', scopeName: 'OnRun', statementId: 6 },
+      ], index);
+      assert.deepStrictEqual([...lines], [[9, ['a', 'b']], [12, ['end']]]);
+    });
+
+    test('the scope decides between equal ids, case-insensitively', () => {
+      const lines = messagesByLine([{ text: 'x', scopeName: 'OTHER', statementId: 4 }], index);
+      assert.deepStrictEqual([...lines], [[30, ['x']]]);
+    });
+
+    test('a message with no statement, or one of another file, is left out', () => {
+      const lines = messagesByLine([
+        { text: 'no id', scopeName: 'OnRun' },
+        { text: 'unknown', scopeName: 'OnRun', statementId: 99 },
+        { text: 'no scope', statementId: 4 },
+      ], index);
+      assert.strictEqual(lines.size, 0);
     });
   });
 });
