@@ -5,26 +5,18 @@ import * as os from 'os';
 import * as path from 'path';
 
 /**
- * Contract test for AL.Runner's `--server` `execute` command — specifically
- * what shapes of `sourcePaths` it accepts and rejects.
+ * Contract test for AL Runner v3's `serve`: what `execute` accepts as
+ * `sourcePaths`, and the `runTests` wire ALchemist reads. It talks to the
+ * binary only, never to ALchemist's client code, so an upstream change breaks
+ * a test here instead of a user's run.
  *
- * This pins the runner's own contract independent of ALchemist's client code
- * (src/execution/serverProcess.ts, serverExecutionEngine.ts), so an
- * *upstream* AL.Runner change that narrows or widens what `execute` accepts
- * breaks a test here instead of a user's scratch run. See test/parity/ for
- * the sibling suite that pins UI-relevant equivalence between protocol
- * versions; this suite is narrower and lower-level — it never touches
- * ALchemist or vscode at all, only the installed binary's stdin/stdout wire
- * format.
- *
- * Targets the **installed** runner resolved from PATH (`al-runner`), not a
- * hard-coded fork build — that's the binary real users run, and the one
- * whose 2.7.0 contract change (bundle directories, not files) broke
- * production scratch runs. Skips cleanly (exit 0) when nothing is on PATH,
- * so CI without a local AL.Runner install is unaffected.
+ * Runner: `ALCHEMIST_RUNNER_PATH`, else the first `al-runner` on PATH.
+ * Skips when there is none.
  */
 
 const PARITY_APP_DIR = path.resolve(__dirname, '../../../test/fixtures/parity-loop-fixture');
+
+const PROBE_APP_DIR = path.resolve(__dirname, '../../../test/fixtures/v3-probe');
 
 const SCRATCH_CODEUNIT =
   'codeunit 50000 Scratch\n' +
@@ -34,6 +26,15 @@ const SCRATCH_CODEUNIT =
   "        Message('x');\n" +
   '    end;\n' +
   '}\n';
+
+/** v3 `execute` takes app folders: a folder of .al files needs an app.json. */
+function writeScratchApp(dir: string, id: string, dependencies: object[] = []): void {
+  fs.writeFileSync(path.join(dir, 'app.json'), JSON.stringify({
+    id, name: `Scratch ${id.slice(-1)}`, publisher: 'ALchemist', version: '1.0.0.0',
+    idRanges: [{ from: 50000, to: 50099 }], runtime: '12.0', dependencies,
+  }));
+  fs.writeFileSync(path.join(dir, 'Scratch.al'), SCRATCH_CODEUNIT);
+}
 
 /**
  * Resolve `al-runner` from PATH the same way a user's shell would
@@ -69,7 +70,7 @@ class ContractServerClient {
   private readonly waiters: Array<(line: string) => void> = [];
 
   constructor(runnerPath: string, cwd: string) {
-    this.proc = cp.spawn(runnerPath, ['--server'], { cwd });
+    this.proc = cp.spawn(runnerPath, ['serve'], { cwd, env: { ...process.env, ALRUNNER_NO_PATH_NOTE: '1' } });
     this.proc.stdout.on('data', (chunk: Buffer) => this.onData(chunk));
   }
 
@@ -109,6 +110,17 @@ class ContractServerClient {
     return JSON.parse(line);
   }
 
+  /** Send `runTests`; returns every line up to and including the summary (or an error line). */
+  async sendStream(payload: object, timeoutMs = 60_000): Promise<any[]> {
+    this.proc.stdin.write(JSON.stringify(payload) + '\n');
+    const lines: any[] = [];
+    for (;;) {
+      const obj = JSON.parse(await this.nextLine(timeoutMs));
+      lines.push(obj);
+      if (obj.type === 'summary' || obj.error) return lines;
+    }
+  }
+
   async shutdown(): Promise<void> {
     try {
       this.proc.stdin.write(JSON.stringify({ command: 'shutdown' }) + '\n');
@@ -125,9 +137,9 @@ class ContractServerClient {
   }
 }
 
-const RUNNER = resolveOnPath();
+const RUNNER = process.env.ALCHEMIST_RUNNER_PATH || resolveOnPath();
 
-suite('AL.Runner contract — --server execute / sourcePaths (installed runner, resolved from PATH)', function () {
+suite('AL Runner v3 contract — serve execute / sourcePaths', function () {
   this.timeout(120_000);
 
   if (!RUNNER) {
@@ -148,14 +160,14 @@ suite('AL.Runner contract — --server execute / sourcePaths (installed runner, 
 
     bundleDir = path.join(tmpRoot, 'bundle');
     fs.mkdirSync(bundleDir, { recursive: true });
-    fs.writeFileSync(path.join(bundleDir, 'Scratch.al'), SCRATCH_CODEUNIT);
+    writeScratchApp(bundleDir, '11111111-0000-0000-0000-000000000001');
 
     emptyDir = path.join(tmpRoot, 'empty');
     fs.mkdirSync(emptyDir, { recursive: true });
 
     spacedDir = path.join(tmpRoot, 'has space in it');
     fs.mkdirSync(spacedDir, { recursive: true });
-    fs.writeFileSync(path.join(spacedDir, 'Scratch.al'), SCRATCH_CODEUNIT);
+    writeScratchApp(spacedDir, '11111111-0000-0000-0000-000000000002');
 
     assert.ok(
       fs.existsSync(PARITY_APP_DIR),
@@ -224,11 +236,9 @@ suite('AL.Runner contract — --server execute / sourcePaths (installed runner, 
     assert.strictEqual(res.exitCode, 0, JSON.stringify(res));
   });
 
-  test('existing but empty directory (no .al files) → accepted: exitCode 1, zero tests', async () => {
+  test('a directory without app.json is rejected', async () => {
     const res = await client.send({ command: 'execute', sourcePaths: [emptyDir], captureValues: true });
-    assert.strictEqual(res.error, undefined, 'an empty directory is ACCEPTED — must not surface as a bundle-directory error');
-    assert.strictEqual(res.exitCode, 1, JSON.stringify(res));
-    assert.deepStrictEqual(res.tests, [], JSON.stringify(res));
+    assert.match(res.error, /needs an app.json/, JSON.stringify(res));
   });
 
   test('two entries [appDir, scratchBundleDir] → exitCode 0, both codeunits run', async () => {
@@ -238,11 +248,69 @@ suite('AL.Runner contract — --server execute / sourcePaths (installed runner, 
       captureValues: true,
     });
     assert.strictEqual(res.exitCode, 0, JSON.stringify(res));
-    assert.strictEqual(
-      res.tests?.length,
-      2,
-      `expected one test entry per sourcePaths directory (one codeunit each); got ${JSON.stringify(res.tests)}`,
-    );
+    // Only codeunits with an OnRun trigger run; the app has none.
+    assert.deepStrictEqual(res.tests?.map((t: any) => t.name), ['Codeunit50000.OnRun'], JSON.stringify(res.tests));
+  });
+
+  test('project-aware scratch: a scratch app calls an object of the app beside it', async () => {
+    const ctxDir = path.join(tmpRoot, 'ctx');
+    fs.mkdirSync(ctxDir);
+    // Without the dependency the call is refused: "codeunit `ParityCU` is outside the workspace".
+    writeScratchApp(ctxDir, '11111111-0000-0000-0000-000000000003', [
+      { id: '11223344-5566-7788-99aa-bbccddeeff00', name: 'ParityFixture', publisher: 'ALchemist', version: '1.0.0.0' },
+    ]);
+    fs.writeFileSync(path.join(ctxDir, 'Scratch.al'),
+      'codeunit 50001 CtxScratch\n{\n    trigger OnRun()\n    var\n        cu: Codeunit ParityCU;\n    begin\n' +
+      "        if cu.DoLoop() <> 15 then Error('wrong');\n    end;\n}\n");
+    const res = await client.send({ command: 'execute', sourcePaths: [PARITY_APP_DIR, ctxDir], captureValues: true });
+    assert.strictEqual(res.exitCode, 0, JSON.stringify(res));
+  });
+
+  // --- runTests wire (the shapes test/fixtures/v3-wire was recorded from) ---
+
+  test('runtests streams test lines with captures and loops, then a v2 summary', async () => {
+    const lines = await client.sendStream({
+      command: 'runtests', sourcePaths: [PROBE_APP_DIR], captureValues: true, iterationTracking: true, coverage: 'hit',
+    });
+    const summary = lines[lines.length - 1];
+    assert.strictEqual(summary.type, 'summary', JSON.stringify(summary));
+    assert.strictEqual(summary.protocolVersion, 2);
+    assert.deepStrictEqual(
+      [summary.total, summary.passed, summary.failed, summary.notRun, summary.exitCode], [4, 2, 2, 0, 1]);
+
+    const tests = lines.filter(l => l.type === 'test');
+    const loopTest = tests.find(t => t.method === 'RunsLoop');
+    assert.strictEqual(loopTest.codeunit, 50301);
+    assert.strictEqual(loopTest.name, 'Codeunit50301.RunsLoop');
+    assert.strictEqual(loopTest.loops.length, 4, 'one outer loop instance plus three inner ones');
+    assert.strictEqual(loopTest.loops[1].parentLoop, loopTest.loops[0].id);
+
+    // A capture has no position of its own: every statementId must be in the coverage table.
+    const covered = new Set(summary.coverage.flatMap((f: any) => f.statements.map((s: any) => s.id)));
+    for (const t of tests) {
+      for (const cv of t.capturedValues) {
+        assert.ok(covered.has(cv.statementId), `statement ${cv.statementId} of ${t.name} missing from coverage`);
+      }
+    }
+
+    const failed = tests.find(t => t.method === 'Fails');
+    assert.strictEqual(failed.status, 'fail');
+    assert.strictEqual(failed.message, 'boom 5');
+    assert.match(failed.stackFrames[0], /^"ProbeLib"\(CodeUnit 50300\)\.Boom line 2 /);
+  });
+
+  test('runSelectedOnly with the complement excluded runs one test', async () => {
+    const lines = await client.sendStream({
+      command: 'runtests', sourcePaths: [PROBE_APP_DIR], runSelectedOnly: true,
+      excludeTestsExact: ['Codeunit50301.RunsLoop', 'Codeunit50301.Fails', 'Codeunit50301.UnhandledMessage'],
+    });
+    assert.deepStrictEqual(lines.filter(l => l.type === 'test').map(l => l.method), ['Messages']);
+  });
+
+  // Pins aldevtools/BusinessCentral.AL.Runner#9983: drop the full-table request for scratch runs when this fails.
+  test('execute refuses "coverage": "hit"', async () => {
+    const res = await client.send({ command: 'execute', code: SCRATCH_CODEUNIT, coverage: 'hit' });
+    assert.match(res.error, /`coverage` is true or false/);
   });
 
   test('`code` alone (inline source, no sourcePaths) → exitCode 0', async () => {
@@ -252,7 +320,7 @@ suite('AL.Runner contract — --server execute / sourcePaths (installed runner, 
 
   // --- REJECTED shapes ---
 
-  test('REGRESSION GUARD: a .al FILE path is rejected with "bundle directory not found" — the exact production bug', async () => {
+  test('REGRESSION GUARD: a .al FILE path is rejected', async () => {
     // Plan E5 shipped precisely because scratch mode passed a .al FILE path
     // here instead of its containing directory. If AL.Runner ever again
     // accepts a file path (or changes the error shape), this must fail
@@ -261,15 +329,15 @@ suite('AL.Runner contract — --server execute / sourcePaths (installed runner, 
     const filePath = path.join(bundleDir, 'Scratch.al');
     const res = await client.send({ command: 'execute', sourcePaths: [filePath], captureValues: true });
     assert.strictEqual(typeof res.error, 'string', `expected an error response, got: ${JSON.stringify(res)}`);
-    assert.match(res.error, /bundle directory not found/);
+    assert.match(res.error, /not a ZIP archive/);
     assert.ok(res.error.includes(filePath), 'error message must name the offending path');
   });
 
-  test('a nonexistent directory is rejected with "bundle directory not found"', async () => {
+  test('a nonexistent directory is rejected', async () => {
     const missing = path.join(tmpRoot, 'does-not-exist-xyz');
     const res = await client.send({ command: 'execute', sourcePaths: [missing], captureValues: true });
     assert.strictEqual(typeof res.error, 'string', `expected an error response, got: ${JSON.stringify(res)}`);
-    assert.match(res.error, /bundle directory not found/);
+    assert.match(res.error, /no such file or folder/);
   });
 
   test("`code` and `sourcePaths` together are rejected as mutually exclusive", async () => {

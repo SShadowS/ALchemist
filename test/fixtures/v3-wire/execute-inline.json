@@ -1,0 +1,183 @@
+{
+  "coverage": [
+    {
+      "file": "${TMP}/Inline.al",
+      "statements": [
+        {
+          "column": 9,
+          "endLine": 11,
+          "hits": 1,
+          "id": 5,
+          "line": 8,
+          "scope": "OnRun"
+        },
+        {
+          "column": 13,
+          "endLine": 9,
+          "hits": 3,
+          "id": 3,
+          "line": 9,
+          "scope": "OnRun"
+        },
+        {
+          "column": 13,
+          "endLine": 10,
+          "hits": 3,
+          "id": 4,
+          "line": 10,
+          "scope": "OnRun"
+        },
+        {
+          "column": 9,
+          "endLine": 12,
+          "hits": 1,
+          "id": 6,
+          "line": 12,
+          "scope": "OnRun"
+        }
+      ]
+    }
+  ],
+  "exitCode": 0,
+  "messages": [
+    {
+      "iteration": 1,
+      "loop": 0,
+      "scopeName": "OnRun",
+      "statementId": 4,
+      "text": "LOOP_MSG_1"
+    },
+    {
+      "iteration": 2,
+      "loop": 0,
+      "scopeName": "OnRun",
+      "statementId": 4,
+      "text": "LOOP_MSG_2"
+    },
+    {
+      "iteration": 3,
+      "loop": 0,
+      "scopeName": "OnRun",
+      "statementId": 4,
+      "text": "LOOP_MSG_3"
+    },
+    {
+      "scopeName": "OnRun",
+      "statementId": 6,
+      "text": "FINAL_MSG"
+    }
+  ],
+  "tests": [
+    {
+      "capturedValues": [
+        {
+          "iteration": 1,
+          "loop": 0,
+          "scopeName": "OnRun",
+          "statementId": 5,
+          "value": 1,
+          "variableName": "i"
+        },
+        {
+          "iteration": 1,
+          "loop": 0,
+          "scopeName": "OnRun",
+          "statementId": 3,
+          "value": 1,
+          "variableName": "total"
+        },
+        {
+          "iteration": 2,
+          "loop": 0,
+          "scopeName": "OnRun",
+          "statementId": 5,
+          "value": 2,
+          "variableName": "i"
+        },
+        {
+          "iteration": 2,
+          "loop": 0,
+          "scopeName": "OnRun",
+          "statementId": 3,
+          "value": 3,
+          "variableName": "total"
+        },
+        {
+          "iteration": 3,
+          "loop": 0,
+          "scopeName": "OnRun",
+          "statementId": 5,
+          "value": 3,
+          "variableName": "i"
+        },
+        {
+          "iteration": 3,
+          "loop": 0,
+          "scopeName": "OnRun",
+          "statementId": 3,
+          "value": 6,
+          "variableName": "total"
+        }
+      ],
+      "codeunit": 50340,
+      "codeunitName": "Scratch",
+      "durationMs": 0,
+      "loops": [
+        {
+          "closedBy": "exit",
+          "column": 9,
+          "endLine": 11,
+          "file": "${TMP}/Inline.al",
+          "id": 0,
+          "iterationCount": 3,
+          "iterations": [
+            {
+              "index": 1,
+              "lines": [
+                9,
+                10
+              ],
+              "statements": [
+                3,
+                4
+              ]
+            },
+            {
+              "index": 2,
+              "lines": [
+                9,
+                10
+              ],
+              "statements": [
+                3,
+                4
+              ]
+            },
+            {
+              "index": 3,
+              "lines": [
+                9,
+                10
+              ],
+              "statements": [
+                3,
+                4
+              ]
+            }
+          ],
+          "line": 8,
+          "scope": "OnRun"
+        }
+      ],
+      "messages": [
+        "LOOP_MSG_1",
+        "LOOP_MSG_2",
+        "LOOP_MSG_3",
+        "FINAL_MSG"
+      ],
+      "method": "OnRun",
+      "name": "Scratch.OnRun",
+      "status": "pass"
+    }
+  ]
+}
