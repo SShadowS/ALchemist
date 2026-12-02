@@ -70,6 +70,29 @@ codeunit 50201 "More Tests"
 }`;
     const result = discoverTestsFromContent(content, 'TestX.al');
     assert.strictEqual(result[0].tests[0].line, 2); // 0-indexed line of [Test]
+    assert.strictEqual(result[0].tests[0].procedureLine, 3);
+  });
+
+  test('procedureLine is the procedure line, also with attributes between [Test] and the procedure', () => {
+    const content = `codeunit 50200 "Test X"
+{
+    [Test]
+    [HandlerFunctions('MessageHandler')]
+    [TransactionModel(TransactionModel::AutoRollback)]
+    procedure TestA()
+    begin
+    end;
+
+    [Test]
+    local procedure TestB()
+    begin
+    end;
+}`;
+    const tests = discoverTestsFromContent(content, 'TestX.al')[0].tests;
+    assert.deepStrictEqual(tests, [
+      { name: 'TestA', line: 2, procedureLine: 5 },
+      { name: 'TestB', line: 9, procedureLine: 10 },
+    ]);
   });
 
   test('discovers multiple codeunits in same file', () => {

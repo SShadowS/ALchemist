@@ -59,7 +59,6 @@ function makeEmpty(): ExecutionResult {
     capturedValues: [],
     cached: false,
     iterations: [],
-    protocolVersion: 2,
   };
 }
 

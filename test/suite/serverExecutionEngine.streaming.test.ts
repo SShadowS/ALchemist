@@ -53,33 +53,16 @@ suite('ServerExecutionEngine: recorded v3 runTests', () => {
     assert.strictEqual(result.capturedValues[0].sourceFile, '');
   });
 
-  test('loops on test lines become iterations', async () => {
+  test('the loops of the tests are not merged: they stay on each test line', async () => {
     const result = await run();
-    const ofFirstTest = result.iterations.filter(i => i.loopId.startsWith('0.'));
-    assert.strictEqual(ofFirstTest.length, 4);
-    assert.strictEqual(new Set(result.iterations.map(i => i.loopId)).size, result.iterations.length);
-    const [outer, inner] = ofFirstTest;
-    assert.ok(outer.sourceFile.endsWith('src/Lib.al'));
-    assert.strictEqual(outer.loopLine, 9);
-    assert.strictEqual(outer.iterationCount, 3);
-    assert.strictEqual(outer.parentLoopId, null);
-    assert.strictEqual(inner.parentLoopId, outer.loopId);
-    assert.strictEqual(inner.parentIteration, 1);
-    assert.deepStrictEqual(outer.steps.map(s => s.iteration), [1, 2, 3]);
-    assert.ok(outer.steps[0].capturedValues.some(cv => cv.variableName === 'i' && cv.value === '1'));
+    assert.deepStrictEqual(result.iterations, []);
+    assert.strictEqual(result.testEvents![0].loops!.length, 4);
+    assert.strictEqual(result.testEvents![0].loops![0].line, 9);
   });
 
-  test('loop ids of two tests do not collide', async () => {
-    const loop = (id: number) => ({ id, scope: 'S', file: 'f.al', line: 1, endLine: 2, iterationCount: 1, iterations: [{ index: 1, statements: [], lines: [] }] });
-    const evs: any[] = [
-      { type: 'test', name: 'a', method: 'A', status: 'pass', loops: [loop(0)] },
-      { type: 'test', name: 'b', method: 'B', status: 'pass', loops: [loop(0), { ...loop(1), parentLoop: 0, parentIteration: 1 }] },
-    ];
-    const stub = new StubProcess({ type: 'summary', protocolVersion: 2 }, evs);
-    const result = await new ServerExecutionEngine(stub).runTests({ sourcePaths: ['x'] }, () => {});
-    const ids = result.iterations.map(i => i.loopId);
-    assert.strictEqual(new Set(ids).size, 3);
-    assert.strictEqual(result.iterations[2].parentLoopId, ids[1]);
+  test('the result carries no protocol version', async () => {
+    const result = await run();
+    assert.ok(!('protocolVersion' in result));
   });
 });
 
@@ -192,7 +175,6 @@ suite('ServerExecutionEngine v2 passthrough', () => {
     assert.strictEqual(seen[0].name, 'A');
     assert.strictEqual(result.tests.length, 2);
     assert.strictEqual(result.tests[1].errorKind, 'runtime');
-    assert.strictEqual(result.protocolVersion, 2);
   });
 
   test('preserves pass→passed status mapping (Plan B+D regression)', async () => {

@@ -50,8 +50,6 @@ export function adaptUpstreamLoop(
   loop: UpstreamLoop,
   caps: CapturedValue[],
   msgs: UpstreamMessage[],
-  /** Makes loop ids unique when loops of several tests are loaded together. */
-  idPrefix = '',
 ): IterationData {
   const steps = (loop.iterations ?? []).map((it) => ({
     iteration: it.index,
@@ -74,11 +72,11 @@ export function adaptUpstreamLoop(
   }));
 
   return {
-    loopId: idPrefix + String(loop.id),
+    loopId: String(loop.id),
     sourceFile: loop.file,
     loopLine: loop.line,
     loopEndLine: loop.endLine,
-    parentLoopId: loop.parentLoop != null ? idPrefix + String(loop.parentLoop) : null,
+    parentLoopId: loop.parentLoop != null ? String(loop.parentLoop) : null,
     parentIteration: loop.parentIteration ?? null,
     iterationCount: loop.iterationCount ?? 0,
     unsegmentable: loop.unsegmentable ?? null,

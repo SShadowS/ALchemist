@@ -1,6 +1,6 @@
 import * as assert from 'assert';
 import * as path from 'path';
-import { buildTestTree, groupTestItemsByApp } from '../../src/testing/testController';
+import { buildTestTree, groupTestItemsByApp, testItemId } from '../../src/testing/testController';
 import { WorkspaceModel } from '../../src/workspace/workspaceModel';
 
 const FIX = path.resolve(__dirname, '../../../test/fixtures');
@@ -75,7 +75,7 @@ suite('TestController — multi-app id uniqueness', () => {
       for (const node of tree) {
         for (const cu of node.codeunits) {
           for (const t of cu.tests) {
-            ids.push(`test-${node.app.id}-${cu.codeunitId}-${t.name}`);
+            ids.push(testItemId(node.app.id, cu.codeunitId, t.name));
           }
         }
       }
@@ -84,6 +84,15 @@ suite('TestController — multi-app id uniqueness', () => {
     } finally {
       fsp.rmSync(tmp, { recursive: true, force: true });
     }
+  });
+});
+
+suite('TestController — testItemId', () => {
+  test('is test-<app guid>-<codeunit id>-<method>', () => {
+    assert.strictEqual(
+      testItemId('11111111-1111-1111-1111-111111111111', 50100, 'Setup'),
+      'test-11111111-1111-1111-1111-111111111111-50100-Setup',
+    );
   });
 });
 

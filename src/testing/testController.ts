@@ -3,16 +3,23 @@ import * as path from 'path';
 import { discoverTestsInWorkspaceSync, DiscoveredTestCodeunit } from './testDiscovery';
 import { classifyTest } from '../runner/testOutcome';
 import { ExecutionEngine, RunTestsRequest } from '../execution/executionEngine';
-import { ExecutionResult, CapturedValue } from '../runner/outputParser';
+import { ExecutionResult } from '../runner/outputParser';
 import { TestEvent } from '../execution/protocolV2Types';
 import { WorkspaceModel } from '../workspace/workspaceModel';
 import { AlApp } from '../workspace/types';
 import { toVsCodeCoverage, getDetails } from '../execution/coverageAdapter';
+import { CoverageModel } from '../execution/coverageModel';
 import { v2ToV1Captured } from '../execution/captureValueAdapter';
+import { adaptUpstreamLoop } from '../execution/upstreamExecuteNormalizer';
+import { TestBucket } from '../editor/decorations';
 import { buildDebugConfiguration } from '../debug/debugLaunch';
 import { LatestRun } from './latestRun';
 
-/** `Codeunit<id>.<method>` for a test item (`test-<app guid>-<codeunit id>-<method>`); undefined for any other item. */
+/** The id of a test item, and the key of its value bucket. */
+export function testItemId(appId: string, codeunit: number, method: string): string {
+  return `test-${appId}-${codeunit}-${method}`;
+}
+
 /** The ids of the test items among `items` and below them. */
 function testIdsUnder(items: readonly vscode.TestItem[]): Set<string> {
   const ids = new Set<string>();
@@ -24,6 +31,7 @@ function testIdsUnder(items: readonly vscode.TestItem[]): Set<string> {
   return ids;
 }
 
+/** `Codeunit<id>.<method>` for a test item; undefined for any other item. */
 export function exactTestName(item: { id: string } | undefined): string | undefined {
   const m = /^test-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}-(\d+)-(.+)$/i.exec(item?.id ?? '');
   return m ? `Codeunit${m[1]}.${m[2]}` : undefined;
@@ -70,20 +78,9 @@ export function groupTestItemsByApp(items: readonly { id: string }[]): Map<strin
   return groups;
 }
 
-/**
- * Decoration sink interface decoupled from the concrete DecorationManager,
- * so the testing layer doesn't pull in editor-decoration module surface area.
- *
- * `setActiveTest` is used by `handleStreamingEvent` (most-recent streaming test
- * becomes active, so its captures win at run end) and by extension.ts cursor-driven
- * selection (Plan E2.1 task 4: cursor position determines which test's captures
- * are displayed).
- */
+/** Takes the value bucket of each test when its app result lands. */
 export interface TestControllerDecorationSink {
-  applyResults(editor: vscode.TextEditor, result: ExecutionResult, wsPath: string): unknown;
-  setCapturedValuesForTest(testName: string, values: CapturedValue[]): void;
-  clearCapturedValueScopes(): void;
-  setActiveTest(testName: string | undefined): void;
+  setTestValues(bucket: TestBucket): void;
 }
 
 /** Told about every run, whatever started it. */
@@ -99,25 +96,16 @@ export class AlchemistTestController {
   readonly gate = new LatestRun();
   private readonly controller: vscode.TestController;
   private readonly testItemsById = new Map<string, vscode.TestItem>();
+  /** The 0-based `procedure` line of each test item. */
+  private readonly procedureLines = new Map<string, number>();
   private decorationManager?: TestControllerDecorationSink;
 
-  /** The app whose tests are running, so a test line resolves to that app's item. Undefined outside a run. */
-  private currentAppId: string | undefined;
-
-  /**
-   * Item ids reported (passed/failed/errored) during the current run.
-   * Cleared at the start of each `runTests` invocation. Used by the
-   * cancel-cleanup path to mark unreported items as `skipped` per
-   * spec §471. Tracked inside `handleStreamingEvent` (v2) and
-   * `applyV1Result` (v1 fallback).
-   */
-  private reportedItemIds = new Set<string>();
-
-  /** The item of a v3 test line: codeunit id and method, in the app being run. */
-  private resolveTestItem(event: TestEvent): vscode.TestItem | undefined {
+  /** The item of a v3 test line: codeunit id and method, in the app that ran it. */
+  private resolveTestItem(event: TestEvent, appId: string | undefined): vscode.TestItem | undefined {
     if (event.codeunit === undefined || !event.method) { return undefined; }
-    const tail = `-${event.codeunit}-${event.method}`;
-    if (this.currentAppId) { return this.testItemsById.get(`test-${this.currentAppId}${tail}`); }
+    if (appId) { return this.testItemsById.get(testItemId(appId, event.codeunit, event.method)); }
+    // No workspace model, so no app id: the first item of that codeunit and method.
+    const tail = testItemId('', event.codeunit, event.method).slice('test-'.length);
     for (const [id, item] of this.testItemsById) {
       if (id.endsWith(tail)) { return item; }
     }
@@ -214,20 +202,12 @@ export class AlchemistTestController {
     return depPaths.length > 0 ? depPaths : [app.path];
   }
 
-  /**
-   * Wire the decoration manager so both streaming runs and fallback paths
-   * can update inline decorations consistently (Plan E2.1).
-   */
+  /** Where the value buckets of each app result go. */
   setDecorationManager(dm: TestControllerDecorationSink): void {
     this.decorationManager = dm;
   }
 
-  /**
-   * Read-only access to the compound-id TestItem map. Used by the cursor-driven
-   * active-test selector (extension.ts). The map updates on
-   * `refreshTestsFromModel`; the returned reference reflects the current state
-   * but is not stable across refreshes.
-   */
+  /** The test items by id, as the last `refreshTestsFromModel` left them. The focus order reads their declarations. */
   getTestItemsById(): ReadonlyMap<string, vscode.TestItem> {
     return this.testItemsById;
   }
@@ -287,12 +267,8 @@ export class AlchemistTestController {
     const allTokens = [...tokens, run.token];
     const cancelled = () => allTokens.some(t => t.isCancellationRequested);
 
-    // Clear captured value scopes at the start of each run.
-    this.decorationManager?.clearCapturedValueScopes();
-
-    // Reset per-run reporting bookkeeping. C1: required so the cancel
-    // cleanup path can compute the set of *unreported* items.
-    this.reportedItemIds.clear();
+    // The items this run reported, so a cancel marks only the others skipped.
+    const reported = new Set<string>();
 
     // One handler for every token: the engine is cancelled at most once, and never after the run ended.
     let cancelSent = false;
@@ -313,9 +289,9 @@ export class AlchemistTestController {
         if (cancelled()) { return; }
         const result = await engine.runTests(
           { sourcePaths: [wsf.uri.fsPath], captureValues: true, iterationTracking: true, coverage: true },
-          (event) => this.handleStreamingEvent(run, event),
+          (event) => this.report(run, event, undefined, reported),
         );
-        this.applyFinalResult(run, result);
+        this.applyFinalResult(run, result, undefined, wsf.uri.fsPath);
         this.listener.onResult?.(result, undefined);
         return;
       }
@@ -328,15 +304,9 @@ export class AlchemistTestController {
       // launching new runtests invocations after the user clicked
       // cancel. The current iteration's await may still be in flight,
       // but no new app is started.
-      //
-      // currentAppId is set per-iteration so handleStreamingEvent and
-      // applyV1Result can scope name lookups to the running app — same
-      // bare procedure name across two apps must resolve to the right
-      // TestItem.
       const appsToRun = this.resolveAppsForRequest(request);
       for (const app of appsToRun) {
         if (cancelled()) { break; }
-        this.currentAppId = app.id;
         const depPaths = this.model.getDependencies(app.id).map(a => a.path);
         const sourcePaths = depPaths.length > 0 ? depPaths : [app.path];
         // The runner picks the tests of an affected run itself and refuses a selection with it.
@@ -344,15 +314,15 @@ export class AlchemistTestController {
         if (!selection) { continue; }
         const result = await engine.runTests(
           { sourcePaths, captureValues: true, iterationTracking: true, coverage: true, ...selection },
-          (event) => this.handleStreamingEvent(run, event),
+          // A test line resolves within the app that ran it: two apps may share a codeunit id and method.
+          (event) => this.report(run, event, app.id, reported),
         );
-        // Nothing was affected: the coverage of this run is all zero, so the last one stays.
-        if (result.summary?.affected?.ran !== 0) { this.applyFinalResult(run, result); }
+        // Nothing was affected: the coverage of this run is all zero, so the last one and every bucket stay.
+        if (result.summary?.affected?.ran !== 0) { this.applyFinalResult(run, result, app.id, app.path); }
         this.listener.onResult?.(result, app);
         if (result.cancelled) { break; }
       }
     } finally {
-      this.currentAppId = undefined;
       cancelSent = true;
       cancelSubs.forEach(s => s.dispose());
       const wasCancelled = cancelled();
@@ -365,7 +335,7 @@ export class AlchemistTestController {
           ? Array.from(request.include)
           : Array.from(this.testItemsById.values());
         for (const item of candidateItems) {
-          if (!this.reportedItemIds.has(item.id)) {
+          if (!reported.has(item.id)) {
             run.skipped(item);
           }
         }
@@ -395,18 +365,13 @@ export class AlchemistTestController {
     return result;
   }
 
-  /**
-   * Translates one v2 TestEvent into the appropriate run.passed/failed/
-   * errored call. Items unresolvable by the current name+app context
-   * are silently dropped — this typically means the discovered tree is
-   * stale; the next refresh will re-include them.
-   */
-  /** Reports one test line on the run. Returns its item, or undefined when the tree has none. */
-  private report(run: vscode.TestRun, event: TestEvent): vscode.TestItem | undefined {
-    const item = this.resolveTestItem(event);
-    if (!item) { return undefined; }
+  /** Reports one test line on the run. A line the tree has no item for is dropped: the tree is stale. */
+  private report(run: vscode.TestRun, event: TestEvent, appId: string | undefined, reported: Set<string>): void {
+    if (event.type !== 'test') { return; }
+    const item = this.resolveTestItem(event, appId);
+    if (!item) { return; }
     // Before dispatching, so cancel cleanup does not also mark it skipped.
-    this.reportedItemIds.add(item.id);
+    reported.add(item.id);
     const outcome = classifyTest(event);
     switch (outcome.state) {
       case 'passed':
@@ -427,17 +392,6 @@ export class AlchemistTestController {
       default:
         run.errored(item, this.buildTestMessage(event), event.durationMs);
     }
-    return item;
-  }
-
-  private handleStreamingEvent(run: vscode.TestRun, event: TestEvent): void {
-    if (event.type !== 'test') { return; }
-    const item = this.report(run, event);
-    if (!item) { return; }
-
-    // The most recent test is the active one until the cursor picks another (extension.ts).
-    // The decoration manager is keyed by procedure name, the Test Explorer label.
-    this.decorationManager?.setActiveTest(item.label);
   }
 
   /**
@@ -478,13 +432,8 @@ export class AlchemistTestController {
     return message;
   }
 
-  /**
-   * Applies the per-app summary's residual data to the run:
-   * - emits `addCoverage` per FileCoverage when v2 coverage is present
-   * - falls back to v1-shape per-test rendering when streaming events
-   *   weren't carried (i.e. v1 server, or future v2 protocol regression)
-   */
-  private applyFinalResult(run: vscode.TestRun, result: ExecutionResult): void {
+  /** One app's result: its coverage to the run, and a value bucket per test to the decoration sink. */
+  private applyFinalResult(run: vscode.TestRun, result: ExecutionResult, appId: string | undefined, appPath: string): void {
     // Each FileCoverage goes straight to VS Code's own coverage view.
     if (result.coverageV2 && typeof (run as unknown as { addCoverage?: (fc: vscode.FileCoverage) => void }).addCoverage === 'function') {
       const fcs = toVsCodeCoverage(result.coverageV2);
@@ -493,15 +442,36 @@ export class AlchemistTestController {
       }
     }
 
-    // Per-test captures go out here, not per test line: a v3 capture has no file until the
+    // Buckets go out here, not per test line: a v3 capture has no file until the
     // summary's coverage table arrives (AL Runner #9986).
-    if (this.decorationManager) {
-      for (const event of result.testEvents ?? []) {
-        const item = this.resolveTestItem(event);
-        if (!item || !event.capturedValues?.length) { continue; }
-        this.decorationManager.setCapturedValuesForTest(
-          item.label, event.capturedValues.map(cv => v2ToV1Captured(cv, event.alSourceFile)));
-      }
+    if (!this.decorationManager) { return; }
+    const model = CoverageModel.fromFileCoverage(result.coverageV2 ?? [], appPath);
+    const absolute = (file: string) => path.resolve(appPath, file);
+    for (const event of result.testEvents ?? []) {
+      const item = this.resolveTestItem(event, appId);
+      if (!item?.uri) { continue; }
+      const captured = event.capturedValues ?? [];
+      const state = classifyTest(event).state;
+      this.decorationManager.setTestValues({
+        id: item.id,
+        label: item.label,
+        failed: state === 'failed' || state === 'errored',
+        message: event.message,
+        failure: event.alSourceFile && event.alSourceLine !== undefined
+          ? { file: absolute(event.alSourceFile), line: event.alSourceLine, column: event.alSourceColumn }
+          : undefined,
+        declaration: {
+          file: item.uri.fsPath,
+          procedureLine: this.procedureLines.get(item.id) ?? item.range?.start.line ?? 0,
+        },
+        captures: captured.map(cv => {
+          const v1 = v2ToV1Captured(cv, event.alSourceFile);
+          return { ...v1, sourceFile: v1.sourceFile && absolute(v1.sourceFile) };
+        }),
+        loops: (event.loops ?? []).map(l => adaptUpstreamLoop(l, captured, [])),
+        appPath,
+        model,
+      });
     }
   }
 
@@ -518,6 +488,7 @@ export class AlchemistTestController {
     const tree = buildTestTree(model);
     this.controller.items.replace([]);
     this.testItemsById.clear();
+    this.procedureLines.clear();
     for (const node of tree) {
       const appItem = this.controller.createTestItem(
         `app-${node.app.id}`,
@@ -531,18 +502,16 @@ export class AlchemistTestController {
           vscode.Uri.file(path.join(node.app.path, codeunit.fileName)),
         );
         for (const test of codeunit.tests) {
+          const id = testItemId(node.app.id, codeunit.codeunitId, test.name);
           const testItem = this.controller.createTestItem(
-            `test-${node.app.id}-${codeunit.codeunitId}-${test.name}`,
+            id,
             test.name,
             vscode.Uri.file(path.join(node.app.path, codeunit.fileName)),
           );
           testItem.range = new vscode.Range(test.line, 0, test.line, 0);
           codeunitItem.children.add(testItem);
-          // testItemsById (compound id) is the canonical index. Name
-          // resolution at run-time goes through resolveTestItemByName,
-          // which scopes lookups to the currently-running app — no
-          // cross-app collision.
-          this.testItemsById.set(`test-${node.app.id}-${codeunit.codeunitId}-${test.name}`, testItem);
+          this.testItemsById.set(id, testItem);
+          this.procedureLines.set(id, test.procedureLine);
         }
         appItem.children.add(codeunitItem);
       }

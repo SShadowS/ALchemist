@@ -20,7 +20,8 @@ Live execution and inline feedback for AL (Business Central), like [Quokka.js](h
 | **Scratch pad** | Create standalone AL scratch files for quick experiments (`Ctrl+Shift+A N`) |
 | **Project-aware scratch** | Add `//alchemist: project` to call the tables, codeunits and enums of an app in the workspace |
 | **Run on save** | Saving a file runs the tests the change can affect. AL Runner works out which ones. One run at a time: a newer save stops the running save and runs when it has ended, and a save never stops a run you started in the Test Explorer |
-| **Inline values** | Captured variable values appear as ghost text at the statement that assigned them |
+| **Inline values** | Captured variable values appear as ghost text at the statement that assigned them. After a test run they are the values of one test: the one your cursor is in, or else the first failing test that reached the open file. Hover a line to see that test's values for it |
+| **Failure marks** | Every failed test gets a red mark and its message where it failed, or on its `procedure` line when the runner gives no position |
 | **Inline Message output** | `Message()` results appear next to the calling line (scratch runs, see Known limits) |
 | **Iteration navigation** | Step through loop iterations with the CodeLens stepper, hover links and keyboard shortcuts |
 | **Iteration table panel** | A panel listing every iteration with its variable snapshot |

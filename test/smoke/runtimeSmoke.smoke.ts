@@ -2,7 +2,6 @@ import * as assert from 'assert';
 import * as fs from 'fs';
 import * as path from 'path';
 import type { TestHooks } from '../../src/extension';
-import type { ExecutionResult } from '../../src/runner/outputParser';
 import { resolveReleasedRunner, pinRunnerViaEnv } from '../helpers/releasedRunner';
 
 /**
@@ -57,9 +56,7 @@ suite('Runtime smoke — full extension activation against real ALProject4', fun
     //    above this resolves promptly (no NuGet install).
     await hooks.awaitEngineReady();
 
-    // 4. Open CU1.al so `vscode.window.activeTextEditor` is set inside
-    //    handleResult — without it, applyResults is skipped and the
-    //    DecorationManager never receives captures.
+    // 4. Open CU1.al: its path names the app to run.
     const doc = await vscode.workspace.openTextDocument(CU1_PATH);
     await vscode.window.showTextDocument(doc);
 
@@ -68,29 +65,19 @@ suite('Runtime smoke — full extension activation against real ALProject4', fun
     //    The document's own path: VS Code writes the drive letter in lower case, and so does the model.
     const app = hooks.getWorkspaceModel().getAppContaining(doc.uri.fsPath);
     assert.ok(app, `ALProject4 must be an app of the workspace model (launchArgs in runSmokeTests.ts): ${ALPROJECT4}`);
-    const result = await hooks.runApp(app.id);
-    assert.ok(result, 'the run must leave a result');
+    await hooks.runApp(app.id);
 
-    // 7. Inspect the runtime data — this is where every prior bug stage lived.
-    assert.strictEqual(result.exitCode, 0, `runner exited with non-zero (${result.exitCode})`);
-    assert.ok(result.tests.length > 0, 'tests array must be non-empty');
-    assert.strictEqual(result.tests[0].status, 'passed', 'TestProc must pass');
+    // 6. Every test of the run left a value bucket, and none failed.
+    const buckets = hooks.getDecorationManager().getBuckets();
+    assert.ok(buckets.length > 0, 'the run must leave a value bucket per test');
+    assert.deepStrictEqual(buckets.filter(b => b.failed).map(b => `${b.label}: ${b.message}`), [], 'TestProc must pass');
 
-    // 8. coverageV2 must include CU1.al with recorded hits. The released runner
-    //    reports per-STATEMENT coverage; `lines` is not emitted (the retired fork
-    //    did emit it, which is what the previous assertion here relied on).
-    const coverageV2 = (result as ExecutionResult & {
-      coverageV2?: { file: string; statements?: { hits: number }[] }[];
-    }).coverageV2 ?? [];
-    assert.ok(coverageV2.length > 0, 'coverageV2 must be present from --server protocol v2');
-    const cu1Coverage = coverageV2.find(fc => fc.file.toLowerCase().endsWith('cu1.al'));
-    assert.ok(cu1Coverage, 'coverageV2 must include CU1.al');
-    assert.ok(
-      (cu1Coverage.statements ?? []).some(s => s.hits > 0),
-      'CU1.al must have at least one covered statement',
-    );
+    // 7. The statement table of the run covers CU1.al, with recorded hits.
+    const cu1 = buckets[0].model.forFile(doc.uri.fsPath);
+    assert.ok(cu1, 'the statement table must include CU1.al');
+    assert.ok([...cu1.lineRollup()].some(([, hits]) => hits > 0), 'CU1.al must have at least one covered line');
 
-    console.log(`[runtime smoke] ${coverageV2.length} coverage files — runtests path green`);
+    console.log(`[runtime smoke] ${buckets.length} value buckets: runtests path green`);
   });
 
   // v3 reports captures and loops on runtests too: test/contract pins that on the probe app.

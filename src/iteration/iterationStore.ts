@@ -34,7 +34,7 @@ export class IterationStore {
         iterationCount: iter.iterationCount,
         unsegmentable: iter.unsegmentable ?? null,
         closedBy: iter.closedBy ?? null,
-        // Start in "show all" mode (0) — aggregate values are already displayed by applyResults().
+        // Start in "show all" mode (0) — aggregate values are already displayed by paint().
         // User steps in via keyboard or CodeLens when they want per-iteration view.
         currentIteration: 0,
       };

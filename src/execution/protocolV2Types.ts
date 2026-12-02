@@ -159,7 +159,6 @@ export interface Summary {
   changedFiles?: string[];
   compilationErrors?: { file: string; errors: string[] }[];
   coverage?: FileCoverage[];
-  protocolVersion: 2;          // const per schema
   /** Tolerated forward-compat fields. */
   [extra: string]: unknown;
 }

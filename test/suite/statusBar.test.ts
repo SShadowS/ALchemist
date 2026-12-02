@@ -48,7 +48,7 @@ suite('StatusBarManager tooltip', () => {
       noProtocol(sb, 'when running tests');
       sb.setRunning('scratch-standalone');
       noProtocol(sb, 'when running scratch');
-      sb.setResult(makeTestResult({ protocolVersion: 2 }));
+      sb.setResult(makeTestResult());
       noProtocol(sb, 'after a test result');
       sb.setResult(makeTestResult({ mode: 'scratch' }));
       noProtocol(sb, 'after a scratch result');

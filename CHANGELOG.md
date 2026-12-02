@@ -33,9 +33,16 @@ Planned as 1.0.0. ALchemist now runs on AL Runner 3 (the Rust rewrite) and nothi
 - No runtime npm dependencies are left (tree-sitter and the XML parser are gone), so the extension is smaller.
 - The output panel keeps every run of a session. It used to be cleared for each app, so a run over several apps showed only the last one.
 - With no usable AL Runner the status bar shows `AL Runner missing` with the reason as tooltip. A save no longer raises an error message each time, and a Test Explorer run waits for the runner lookup instead of reporting "not ready yet".
+- Inline values are those of one test, the focused one: the test the cursor is in, or else the first failing test that reached the open file, or else the first test that did. They used to be the values of every test of the last run mixed together. Every open AL editor shows the same test.
+- Values stay when another run starts. A test's values are replaced when that test runs again, and `ALchemist: Clear Results` removes them all.
+- The hover shows the focused test's values for the hovered line, names the test, and lists at most 50. It no longer has a "Statement Coverage" section; coverage is in the Test Explorer.
+- A loop's iterations belong to the focused test. They used to be loaded for every test of a run at once.
 - The status bar tooltip and the output header no longer name a protocol version, and the `Inline: ...` debug lines are gone from the output panel.
 
 ### Fixed
+- Every failed test gets its red mark and message, not only the last one. A failure the runner gives no position for is marked on the test's `procedure` line.
+- Results no longer depend on which editor has the focus when a run ends. A result that arrived while another file or panel was active used to be painted into the wrong file, or not at all.
+- An editor you open or reveal after a run is painted too.
 - `alchemist.showCapturedValues` now does what it says: set to `false`, no captured values are painted inline. It was never read before.
 - Clicks in the iteration table work: selecting a row, opening a nested loop, going back and "Show all". The panel's content security policy blocked the inline handlers they used.
 - A file is a scratch file only when it lies in ALchemist's scratch folder. A workspace path that merely contained `alchemist-scratch` used to be run as a scratch file.

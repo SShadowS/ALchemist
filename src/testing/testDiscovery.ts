@@ -5,6 +5,7 @@ import { EXCLUDED_DIR_NAMES } from '../workspace/workspaceModel';
 export interface DiscoveredTest {
   name: string;
   line: number; // 0-indexed line of the [Test] attribute
+  procedureLine: number; // 0-indexed line of the procedure
 }
 
 export interface DiscoveredTestCodeunit {
@@ -59,7 +60,7 @@ export function discoverTestsFromContent(content: string, fileName: string): Dis
       for (let j = i + 1; j < lines.length && j <= i + 3; j++) {
         const procMatch = lines[j].match(PROCEDURE_REGEX);
         if (procMatch) {
-          currentTests.push({ name: procMatch[1], line: i });
+          currentTests.push({ name: procMatch[1], line: i, procedureLine: j });
           break;
         }
       }

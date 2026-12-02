@@ -78,9 +78,6 @@ export interface ExecutionResult {
   /** True when a cancel stopped the run. */
   cancelled?: boolean;
 
-  /** The protocol version of the runner's summary. */
-  protocolVersion?: number;
-
   /** Per statement, as the runner sent it: the Test Explorer's coverage and every position lookup read this. */
   coverageV2?: import('../execution/protocolV2Types').FileCoverage[];
 }

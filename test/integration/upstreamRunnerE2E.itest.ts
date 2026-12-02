@@ -108,7 +108,8 @@ suite('Integration — the released AL.Runner renders inline in VS Code', functi
     const messageType = (dm as any).messageDecorationType;
     const captureType = (dm as any).capturedValueDecorationType;
 
-    dm.applyResults(editor, result, bundleDir);
+    dm.setScratchResult(result, doc.uri.fsPath, bundleDir);
+    dm.paint(editor);
 
     const msgLine = lineOf(doc, "Message('sum=");
     const msgDecos = calls.filter(c => c.type === messageType).flatMap(c => c.ranges);
@@ -134,8 +135,8 @@ suite('Integration — the released AL.Runner renders inline in VS Code', functi
     // capturedValues as {scopeName, statementId, variableName, value} with no
     // alSourceFile — file provenance comes from loops[].file / coverage instead.
     // The old smoke assertion on alSourceFile only held for the retired fork.
-    const dmCaptures = dm.getCapturedValues();
-    assert.ok(dmCaptures.length > 0, 'DecorationManager must hold captures after applyResults');
+    const dmCaptures = dm.getValueSource(doc.uri.fsPath)?.captures ?? [];
+    assert.ok(dmCaptures.length > 0, 'DecorationManager must hold the captures of the scratch run');
     assert.ok(
       dmCaptures.some(cv => cv.variableName.toLowerCase() === 'total'),
       'DecorationManager captures must include the loop accumulator',

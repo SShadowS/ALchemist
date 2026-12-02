@@ -1,6 +1,10 @@
 import * as vscode from 'vscode';
 import { DecorationManager } from './decorations';
 import { IterationStore } from '../iteration/iterationStore';
+import { pathsEqual } from '../iteration/iterationViewSync';
+
+/** A loop can capture thousands of values; a hover that long is unusable. */
+const HOVER_CAPTURE_LIMIT = 50;
 
 function cmdUri(command: string, loopId: string): string {
   return `command:${command}?${encodeURIComponent(JSON.stringify([loopId]))}`;
@@ -165,79 +169,31 @@ export class CoverageHoverProvider implements vscode.HoverProvider {
     return new vscode.Hover(markdown);
   }
 
-  /**
-   * Hover in aggregate mode (show-all or no iteration data) — existing behavior.
-   */
+  /** The values of the focused test (or the scratch run) for the statements on the hovered line of this file. */
   private buildAggregateHover(
     filePath: string,
     hoveredWord: string,
     lineNumber: number,
   ): vscode.Hover | undefined {
-    const statements = this.decorationManager.getCoverageModel()
-      ?.forFile(filePath)
-      ?.statementsOnLine(lineNumber) ?? [];
-    const capturedValues = this.decorationManager.getCapturedValues();
+    const source = this.decorationManager.getValueSource(filePath);
+    const index = source?.model.forFile(filePath);
+    if (!source || !index) return undefined;
 
-    const matchingValues = hoveredWord
-      ? capturedValues.filter((cv) => cv.variableName.toLowerCase() === hoveredWord.toLowerCase())
-      : [];
-
-    if (statements.length === 0 && matchingValues.length === 0) return undefined;
+    const onLine = source.captures.filter(cv =>
+      pathsEqual(cv.sourceFile, filePath) && index.lookup(cv.scopeName, cv.statementId)?.line === lineNumber);
+    // Narrowed to the hovered word when it names one of them.
+    const named = onLine.filter(cv => cv.variableName.toLowerCase() === hoveredWord.toLowerCase());
+    const values = named.length > 0 ? named : onLine;
+    if (values.length === 0) return undefined;
 
     const markdown = new vscode.MarkdownString();
-    markdown.isTrusted = true;
-
-    // Show captured variable values. v0.3.0 hovers exposed the full series
-    // for loops (every iteration's value); v0.5.0 collapsed to the last
-    // value, losing information. Restore the full series — single-value
-    // hovers still render plain.
-    if (matchingValues.length > 0) {
-      markdown.appendMarkdown(`**ALchemist: ${hoveredWord}**\n\n`);
-      if (matchingValues.length === 1) {
-        markdown.appendCodeblock(`${hoveredWord} = ${matchingValues[0].value}`, 'al');
-      } else {
-        // Full series, one assignment per line. Cap at HOVER_CAPTURE_LIMIT
-        // for hover legibility — real loops can produce thousands of
-        // captures and rendering them all makes the hover unusable.
-        const HOVER_CAPTURE_LIMIT = 50;
-        const visible = matchingValues.slice(0, HOVER_CAPTURE_LIMIT);
-        const omitted = matchingValues.length - visible.length;
-        const block = visible
-          .map((cv, i) => `${hoveredWord} = ${cv.value}  // capture #${i + 1}`)
-          .join('\n');
-        markdown.appendCodeblock(block, 'al');
-        if (omitted > 0) {
-          markdown.appendMarkdown(`\n_${matchingValues.length} captures total — showing first ${HOVER_CAPTURE_LIMIT}, ${omitted} omitted_\n`);
-        } else {
-          markdown.appendMarkdown(`\n_${matchingValues.length} captures total_\n`);
-        }
-      }
-      markdown.appendMarkdown('\n');
+    markdown.appendMarkdown(`**ALchemist: ${source.label}**\n\n`);
+    markdown.appendCodeblock(
+      values.slice(0, HOVER_CAPTURE_LIMIT).map(cv => `${cv.variableName} = ${cv.value}`).join('\n'), 'al');
+    if (values.length > 1) {
+      const capped = values.length > HOVER_CAPTURE_LIMIT ? `, first ${HOVER_CAPTURE_LIMIT} shown` : '';
+      markdown.appendMarkdown(`\n_${values.length} values${capped}_\n`);
     }
-
-    // Coverage, from AL.Runner's per-statement table. A line's hit count is
-    // the MAX across its statements — summing would report a line with three
-    // statements each hit once as three executions.
-    if (statements.length > 0) {
-      const lineHits = Math.max(...statements.map(s => s.hits));
-      markdown.appendMarkdown(`**Statement Coverage**\n\n`);
-      markdown.appendMarkdown(`Status: ${lineHits > 0 ? 'Covered' : 'Not Covered'}\n\n`);
-      markdown.appendMarkdown(`Hits: ${lineHits}\n`);
-
-      // Break the line down only when the rollup hides something: several
-      // statements share the line. A single statement's Hits line above
-      // already is its own count — a breakdown bullet would just repeat it.
-      if (statements.length > 1) {
-        markdown.appendMarkdown('\n');
-        for (const s of statements) {
-          const span = s.endColumn !== undefined && s.endLine === s.line
-            ? `col ${s.column}–${s.endColumn}`
-            : `col ${s.column}`;
-          markdown.appendMarkdown(`- ${span}: ${s.hits}×\n`);
-        }
-      }
-    }
-
     return new vscode.Hover(markdown);
   }
 }

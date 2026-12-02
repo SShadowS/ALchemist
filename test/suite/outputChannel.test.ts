@@ -65,7 +65,6 @@ suite('AlchemistOutputChannel', () => {
     output.displayResult(makeResult({
       mode: 'scratch',
       durationMs: 37,
-      protocolVersion: 2,
       messages: ['first message', 'second message'],
       stderrOutput: ['compiler error'],
       unresolvedScopes: ['Codeunit 50100.Run', 'Page 50101.Open'],

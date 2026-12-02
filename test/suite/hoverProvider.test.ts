@@ -2,46 +2,9 @@ import * as assert from 'assert';
 import * as path from 'path';
 import { IterationStore } from '../../src/iteration/iterationStore';
 import { IterationData } from '../../src/iteration/types';
-import { CoverageModel } from '../../src/execution/coverageModel';
+import { DecorationManager } from '../../src/editor/decorations';
 import { CoverageHoverProvider } from '../../src/editor/hoverProvider';
-
-suite('HoverProvider', () => {
-  // Test the deduplication logic directly
-  test('last captured value wins when multiple exist for same variable', () => {
-    // Simulate what buildHover does: filter by variable name, take last
-    const capturedValues = [
-      { scopeName: 'Scope1', variableName: 'Txt2', value: 'Hello', statementId: 1 },
-      { scopeName: 'Scope2', variableName: 'Txt2', value: 'World', statementId: 0 },
-    ];
-    const hoveredWord = 'Txt2';
-    const matching = capturedValues.filter(
-      cv => cv.variableName.toLowerCase() === hoveredWord.toLowerCase()
-    );
-    const lastValue = matching[matching.length - 1].value;
-    assert.strictEqual(lastValue, 'World');
-    assert.strictEqual(matching.length, 2); // two matches
-  });
-
-  test('variable matching is case-insensitive', () => {
-    const capturedValues = [
-      { scopeName: 'Scope', variableName: 'MyVar', value: '42', statementId: 0 },
-    ];
-    const matching = capturedValues.filter(
-      cv => cv.variableName.toLowerCase() === 'myvar'
-    );
-    assert.strictEqual(matching.length, 1);
-  });
-
-  test('no match for unknown variable', () => {
-    const capturedValues = [
-      { scopeName: 'Scope', variableName: 'X', value: '1', statementId: 0 },
-    ];
-    const matching = capturedValues.filter(
-      cv => cv.variableName.toLowerCase() === 'y'
-    );
-    assert.strictEqual(matching.length, 0);
-  });
-});
+import { WS, FILE, capture, coverageOf, makeBucket, scratchResult } from '../helpers/decorationFakes';
 
 suite('HoverProvider — iteration-aware', () => {
   function makeLoopData(): IterationData[] {
@@ -86,7 +49,6 @@ suite('HoverProvider — iteration-aware', () => {
     store.showAll('L0');
 
     assert.ok(store.isShowingAll('L0'));
-    // In show-all, hover falls back to aggregate — tested via existing hover tests
   });
 
   test('stepping through iterations gives correct sequence of values', () => {
@@ -100,107 +62,147 @@ suite('HoverProvider — iteration-aware', () => {
         `iteration ${i} should have myText = ${expected[i - 1]}`);
     }
   });
-
-  test('full series hover: multiple captures for same variable yield all values', () => {
-    // The new buildAggregateHover behavior emits one line per capture
-    // (with `// capture #N` index suffixes) instead of just the last value.
-    // Verify the data shape that drives that rendering: matching.length > 1.
-    const capturedValues = [
-      { scopeName: 'Scope', variableName: 'sum', value: '1', statementId: 0 },
-      { scopeName: 'Scope', variableName: 'sum', value: '3', statementId: 0 },
-      { scopeName: 'Scope', variableName: 'sum', value: '6', statementId: 0 },
-      { scopeName: 'Scope', variableName: 'sum', value: '10', statementId: 0 },
-      { scopeName: 'Scope', variableName: 'sum', value: '15', statementId: 0 },
-    ];
-    const matching = capturedValues.filter(
-      cv => cv.variableName.toLowerCase() === 'sum'
-    );
-    assert.strictEqual(matching.length, 5, 'all five captures present');
-    // Hover would render: 'sum = 1  // capture #1' through 'sum = 15  // capture #5'.
-    // We don't drive provideHover here (existing test pattern); we just
-    // confirm the data filter returns the FULL series so the renderer has
-    // material to display.
-    assert.deepStrictEqual(
-      matching.map(cv => cv.value),
-      ['1', '3', '6', '10', '15'],
-    );
-  });
 });
 
-suite('CoverageHoverProvider — statement breakdown', () => {
-  const WS = path.resolve('/ws');
-  const FILE = path.join(WS, 'src', 'Foo.al');
+suite('CoverageHoverProvider: values of the focused test on the hovered line', () => {
+  const OTHER = path.join(WS, 'src', 'Other.al');
+  // Foo.al: statement 0 on line 4, statements 1 and 2 on line 9. Other.al: statement 3 on line 4.
+  const coverage = [
+    ...coverageOf([
+      { id: 0, scope: 'S', line: 4, column: 5, hits: 3 },
+      { id: 1, scope: 'S', line: 9, column: 5, hits: 1 },
+      { id: 2, scope: 'S', line: 9, column: 20, hits: 1 },
+      { id: 5, scope: 'S', line: 20, column: 5, hits: 1 },
+    ]),
+    ...coverageOf([{ id: 3, scope: 'S', line: 4, column: 5, hits: 1 }], 'src/Other.al'),
+  ];
+  let dm: DecorationManager;
 
-  function providerFor(statements: any[], captured: any[] = []) {
-    const model = CoverageModel.fromFileCoverage([{
-      file: 'src/Foo.al', lines: [], totalStatements: statements.length,
-      hitStatements: statements.filter(s => s.hits > 0).length, statements,
-    }], WS);
-    const dm: any = {
-      getCoverageModel: () => model,
-      getCapturedValues: () => captured,
-    };
-    return new CoverageHoverProvider(dm);
-  }
+  setup(() => {
+    dm = new DecorationManager(__dirname);
+    dm.setTestValues(makeBucket({
+      id: 'a', label: 'TestPostInvoice',
+      captures: [
+        capture('i', '1', 0), capture('i', '2', 0), capture('i', '3', 0),
+        capture('i', 'line nine', 1), capture('total', '6', 2),
+        capture('i', 'other file', 3, 'S', OTHER),
+      ],
+    }, coverage));
+    dm.setTestValues(makeBucket({ id: 'b', label: 'TestB', captures: [capture('i', 'from B', 0)] }, coverage));
+    dm.setFocusedTest('a');
+  });
+  teardown(() => dm.dispose());
 
-  function docAt(line0: number, word: string): [any, any] {
+  /** The hover text on a 1-based line of a file, with the cursor on `word`. */
+  function hoverText(line: number, word: string, file = FILE): string | undefined {
     const document: any = {
-      uri: { fsPath: FILE },
-      getWordRangeAtPosition: () => (word ? { start: { line: line0, character: 0 } } : undefined),
+      uri: { fsPath: file },
+      getWordRangeAtPosition: () => (word ? {} : undefined),
       getText: () => word,
     };
-    return [document, { line: line0, character: 0 }];
+    const hover: any = new CoverageHoverProvider(dm).provideHover(document, { line: line - 1, character: 0 } as any);
+    return hover?.contents?.[0]?.value;
   }
 
-  function hoverText(hover: any): string {
-    return (hover?.contents?.[0]?.value ?? hover?.contents?.value ?? '') as string;
-  }
-
-  test('multi-statement line lists each statement with its column span and count', () => {
-    const provider = providerFor([
-      { id: 0, scope: 'S', line: 4, column: 5, endLine: 4, endColumn: 20, hits: 10 },
-      { id: 1, scope: 'S', line: 4, column: 22, endLine: 4, endColumn: 40, hits: 1 },
-    ]);
-    const [document, position] = docAt(3, '');
-    const text = hoverText(provider.provideHover(document, position));
-
-    assert.ok(text.includes('col 5–20'), `expected first span, got: ${text}`);
-    assert.ok(text.includes('10×'), `expected first count, got: ${text}`);
-    assert.ok(text.includes('col 22–40'), `expected second span, got: ${text}`);
-    assert.ok(text.includes('Hits: 10'), `expected rollup to be MAX(10, 1), not SUM, got: ${text}`);
+  test('hovering a variable lists only the captures whose statement is on that line of that file', () => {
+    const text = hoverText(4, 'i')!;
+    assert.ok(text.includes('i = 1') && text.includes('i = 2') && text.includes('i = 3'), text);
+    assert.ok(!text.includes('line nine'), 'same name on another line is not listed');
+    assert.ok(!text.includes('other file'), 'same name in another file is not listed');
+    assert.ok(!text.includes('from B'), 'another test is not listed');
   });
 
-  test('single statement hit once renders status without a breakdown list', () => {
-    const provider = providerFor([{ id: 0, scope: 'S', line: 4, column: 5, hits: 1 }]);
-    const [document, position] = docAt(3, '');
-    const text = hoverText(provider.provideHover(document, position));
-
-    assert.ok(text.includes('Covered'), `expected coverage status, got: ${text}`);
-    assert.ok(!text.includes('col 5'), `did not expect a breakdown, got: ${text}`);
+  test('the same line of another file shows that file own captures', () => {
+    const text = hoverText(4, 'i', OTHER)!;
+    assert.ok(text.includes('i = other file'), text);
+    assert.ok(!text.includes('i = 1'), text);
   });
 
-  test('uncovered statement reports Not Covered', () => {
-    const provider = providerFor([{ id: 0, scope: 'S', line: 4, column: 5, hits: 0 }]);
-    const [document, position] = docAt(3, '');
-    const text = hoverText(provider.provideHover(document, position));
-
-    assert.ok(text.includes('Not Covered'), `got: ${text}`);
+  test('the header carries the label of the test', () => {
+    assert.ok(hoverText(4, 'i')!.includes('TestPostInvoice'));
   });
 
-  test('line with no statements and no captures yields no hover', () => {
-    const provider = providerFor([{ id: 0, scope: 'S', line: 4, column: 5, hits: 1 }]);
-    const [document, position] = docAt(30, '');
-    assert.strictEqual(provider.provideHover(document, position), undefined);
+  test('each capture is listed once', () => {
+    const text = hoverText(4, 'i')!;
+    for (const v of ['i = 1', 'i = 2', 'i = 3']) {
+      assert.strictEqual(text.split(v).length - 1, 1, `${v} in: ${text}`);
+    }
   });
 
-  test('statement without end position falls back to the start column alone', () => {
-    const provider = providerFor([
-      { id: 0, scope: 'S', line: 4, column: 5, hits: 3 },
-      { id: 1, scope: 'S', line: 4, column: 22, hits: 2 },
-    ]);
-    const [document, position] = docAt(3, '');
-    const text = hoverText(provider.provideHover(document, position));
+  test('a single value is listed without a count', () => {
+    const text = hoverText(9, 'total')!;
+    assert.ok(text.includes('total = 6'), text);
+    assert.ok(!/\d+ values/.test(text), text);
+  });
 
-    assert.ok(text.includes('col 5:'), `expected bare column form, got: ${text}`);
+  test('narrowed to the hovered word when it names a capture of the line, whatever its case', () => {
+    const text = hoverText(9, 'TOTAL')!;
+    assert.ok(text.includes('total = 6'), text);
+    assert.ok(!text.includes('line nine'), text);
+  });
+
+  test('a word that names no capture of the line lists every capture of the line', () => {
+    for (const word of ['begin', '']) {
+      const text = hoverText(9, word)!;
+      assert.ok(text.includes('i = line nine') && text.includes('total = 6'), text);
+    }
+  });
+
+  test('a covered line with no capture gives no hover', () => {
+    assert.strictEqual(hoverText(20, 'i'), undefined);
+  });
+
+  test('a line with no statement gives no hover', () => {
+    assert.strictEqual(hoverText(30, 'i'), undefined);
+  });
+
+  test('a file the model does not know gives no hover', () => {
+    assert.strictEqual(hoverText(4, 'i', path.join(WS, 'src', 'Unknown.al')), undefined);
+  });
+
+  test('there is no Statement Coverage section', () => {
+    assert.ok(!hoverText(4, 'i')!.includes('Statement Coverage'));
+  });
+
+  test('with no focused test there is no hover', () => {
+    dm.setFocusedTest(undefined);
+    assert.strictEqual(hoverText(4, 'i'), undefined);
+  });
+
+  test('the focused test decides whose values are listed', () => {
+    dm.setFocusedTest('b');
+    const text = hoverText(4, 'i')!;
+    assert.ok(text.includes('i = from B') && text.includes('TestB'), text);
+    assert.ok(!text.includes('i = 1'), text);
+  });
+
+  test('a long series is capped at 50 and says so', () => {
+    dm.setTestValues(makeBucket({
+      id: 'loop', label: 'Loop', captures: Array.from({ length: 60 }, (_, n) => capture('i', `v${n + 1};`, 0)),
+    }, coverage));
+    dm.setFocusedTest('loop');
+    const text = hoverText(4, 'i')!;
+    assert.ok(text.includes('v50;') && !text.includes('v51;'), text);
+    assert.ok(text.includes('60 values, first 50 shown'), text);
+  });
+
+  test('a series of 50 is shown whole', () => {
+    dm.setTestValues(makeBucket({
+      id: 'loop', label: 'Loop', captures: Array.from({ length: 50 }, (_, n) => capture('i', `v${n + 1};`, 0)),
+    }, coverage));
+    dm.setFocusedTest('loop');
+    const text = hoverText(4, 'i')!;
+    assert.ok(text.includes('v50;') && text.includes('50 values') && !text.includes('shown'), text);
+  });
+
+  test('in a scratch file the values come from the scratch result', () => {
+    const scratchFile = path.join(WS, 'scratch1', 'scratch1.al');
+    dm.setScratchResult(scratchResult({
+      capturedValues: [capture('s', '5', 0, 'Run', 'scratch1.al')],
+      coverageV2: coverageOf([{ id: 0, scope: 'Run', line: 2, column: 1, hits: 1 }], 'scratch1.al'),
+    }), scratchFile, path.dirname(scratchFile));
+    const text = hoverText(2, 's', scratchFile)!;
+    assert.ok(text.includes('s = 5') && text.includes('Scratch run'), text);
+    assert.ok(hoverText(4, 'i')!.includes('i = 1'), 'a project file still shows the focused test');
   });
 });

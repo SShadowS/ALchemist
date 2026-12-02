@@ -2,7 +2,7 @@ import { ExecutionEngine, RunTestsRequest, ExecuteScratchRequest } from './execu
 import { ExecutionResult, TestResult } from '../runner/outputParser';
 import { TestEvent, FileCoverage, ProtocolLine } from './protocolV2Types';
 import { v2ToV1Captured } from './captureValueAdapter';
-import { normalizeExecuteResponse, adaptUpstreamLoop } from './upstreamExecuteNormalizer';
+import { normalizeExecuteResponse } from './upstreamExecuteNormalizer';
 import { statementFiles, lineCoverage } from './coverageModel';
 import { classifyTest } from '../runner/testOutcome';
 
@@ -69,10 +69,6 @@ export class ServerExecutionEngine implements ExecutionEngine {
     for (const e of testEvents) {
       for (const cv of e.capturedValues ?? []) { cv.alSourceFile ??= files.get(cv.statementId); }
     }
-    // ponytail: the loops of every test are loaded together; filter by active test if that gets noisy.
-    const iterations = testEvents.flatMap((e, i) =>
-      (e.loops ?? []).map(l => adaptUpstreamLoop(l, e.capturedValues ?? [], [], `${i}.`)));
-
     const tests = testEvents.map(e => this.mapTestEvent(e));
     return {
       mode: 'test',
@@ -105,8 +101,8 @@ export class ServerExecutionEngine implements ExecutionEngine {
         (t.capturedValues ?? []).map(cv => v2ToV1Captured(cv, t.alSourceFile))),
       cached: response.cached ?? false,
       cancelled: response.cancelled === true,
-      protocolVersion: typeof response.protocolVersion === 'number' ? response.protocolVersion : undefined,
-      iterations,
+      // The loops stay on each test line: a value bucket holds one test's.
+      iterations: [],
     };
   }
 

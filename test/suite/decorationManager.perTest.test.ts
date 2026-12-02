@@ -1,573 +1,252 @@
 import * as assert from 'assert';
+import * as path from 'path';
+import * as vscode from 'vscode';
 import { DecorationManager, formatCaptureGroup } from '../../src/editor/decorations';
-import { CapturedValue } from '../../src/runner/outputParser';
-import { ExecutionResult } from '../../src/runner/outputParser';
+import {
+  WS, FILE, DecorationCall, fakeEditor, callsFor, lastRanges, lastTexts, capture, coverageOf, makeBucket, scratchResult,
+} from '../helpers/decorationFakes';
 
-/**
- * Tests for the per-test captured-values scope and v2-coverage retirement
- * gating introduced in Plan E2 / T9.
- *
- * The DecorationManager constructor calls vscode.window.createTextEditorDecorationType
- * for each decoration kind. The unit-test vscode mock returns spy objects
- * (MockTextEditorDecorationType) so we can match decoration types by reference
- * identity and inspect setDecorations calls without a live VS Code host.
- */
-suite('DecorationManager — per-test capturedValues', () => {
-  function v1(scopeName: string, sourceFile: string, variableName: string, value: string, statementId: number): CapturedValue {
-    return { scopeName, sourceFile, variableName, value, statementId };
+const A = 'test-11111111-1111-1111-1111-111111111111-50100-Setup';
+const B = 'test-11111111-1111-1111-1111-111111111111-50200-Setup';
+
+/** Statement 0 of scope S on the given 1-based line of Foo.al. */
+const stmtOn = (line: number, hits = 1) => coverageOf([{ id: 0, scope: 'S', line, column: 5, hits }]);
+
+suite('DecorationManager: one bucket per test item id', () => {
+  let dm: DecorationManager;
+  let calls: DecorationCall[];
+  const captured = () => (dm as any).capturedValueDecorationType;
+
+  setup(() => {
+    dm = new DecorationManager(__dirname);
+    calls = [];
+  });
+  teardown(() => dm.dispose());
+
+  /** Two codeunits with a test of the same name; both reach Foo.al, through different statement tables. */
+  function setAB(): void {
+    dm.setTestValues(makeBucket({ id: A, label: 'Setup', captures: [capture('x', '1', 0)] }, stmtOn(3)));
+    dm.setTestValues(makeBucket({ id: B, label: 'Setup', captures: [capture('x', '2', 0)] }, stmtOn(9)));
   }
 
-  test('setCapturedValuesForTest stores per-test', () => {
-    const dm = new DecorationManager(__dirname);
-    dm.setCapturedValuesForTest('TestA', [v1('s', 'a.al', 'x', '1', 0)]);
-    dm.setCapturedValuesForTest('TestB', [v1('s', 'b.al', 'y', '2', 0)]);
-    dm.setActiveTest('TestA');
-
-    const active = dm.getCapturedValues();
-    assert.strictEqual(active.length, 1);
-    assert.strictEqual(active[0].variableName, 'x');
-    assert.strictEqual(active[0].value, '1');
-
-    dm.dispose();
+  test('two codeunits with a same-named test keep separate buckets', () => {
+    setAB();
+    assert.deepStrictEqual(dm.getBuckets().map(b => b.id), [A, B]);
+    assert.deepStrictEqual(dm.getBuckets().map(b => b.captures[0].value), ['1', '2']);
   });
 
-  test('setActiveTest(undefined) returns union across tests', () => {
-    const dm = new DecorationManager(__dirname);
-    dm.setCapturedValuesForTest('TestA', [v1('s', 'a.al', 'x', '1', 0)]);
-    dm.setCapturedValuesForTest('TestB', [v1('s', 'a.al', 'y', '2', 0)]);
-    dm.setActiveTest(undefined);
-
-    const all = dm.getCapturedValues();
-    assert.strictEqual(all.length, 2);
-    const names = all.map(cv => cv.variableName).sort();
-    assert.deepStrictEqual(names, ['x', 'y']);
-
-    dm.dispose();
+  test('with A focused, paint shows only A values in a file both reach', () => {
+    setAB();
+    dm.setFocusedTest(A);
+    dm.paint(fakeEditor(FILE, calls));
+    assert.deepStrictEqual(lastTexts(calls, captured()), ['  x = 1']);
   });
 
-  test('clearCapturedValueScopes wipes both maps', () => {
-    const dm = new DecorationManager(__dirname);
-    dm.setCapturedValuesForTest('TestA', [v1('s', 'a.al', 'x', '1', 0)]);
-    dm.setActiveTest('TestA');
-
-    dm.clearCapturedValueScopes();
-    assert.strictEqual(dm.getCapturedValues().length, 0);
-    // After clearing, setting an unknown active test stays empty too.
-    dm.setActiveTest('TestA');
-    assert.strictEqual(dm.getCapturedValues().length, 0);
-
-    dm.dispose();
+  test('switching to B shows only B values', () => {
+    setAB();
+    dm.setFocusedTest(A);
+    dm.paint(fakeEditor(FILE, calls));
+    dm.setFocusedTest(B);
+    dm.paint(fakeEditor(FILE, calls));
+    assert.deepStrictEqual(lastTexts(calls, captured()), ['  x = 2']);
   });
 
-  test('setActiveTest naming a non-existent test returns empty', () => {
-    const dm = new DecorationManager(__dirname);
-    dm.setCapturedValuesForTest('TestA', [v1('s', 'a.al', 'x', '1', 0)]);
-    dm.setActiveTest('TestC');
-
-    assert.deepStrictEqual(dm.getCapturedValues(), []);
-
-    dm.dispose();
+  test('with no focused test no value is painted: never the union', () => {
+    setAB();
+    dm.paint(fakeEditor(FILE, calls));
+    assert.deepStrictEqual(lastRanges(calls, captured()), []);
   });
 
-  test('switching active test alternates which set is returned', () => {
-    const dm = new DecorationManager(__dirname);
-    dm.setCapturedValuesForTest('TestA', [v1('s', 'a.al', 'x', '1', 0)]);
-    dm.setCapturedValuesForTest('TestB', [v1('s', 'b.al', 'y', '2', 0)]);
-
-    dm.setActiveTest('TestA');
-    assert.strictEqual(dm.getCapturedValues()[0].variableName, 'x');
-
-    dm.setActiveTest('TestB');
-    assert.strictEqual(dm.getCapturedValues()[0].variableName, 'y');
-
-    dm.setActiveTest(undefined);
-    assert.strictEqual(dm.getCapturedValues().length, 2);
-
-    dm.dispose();
+  test('a focused id with no bucket paints no value', () => {
+    setAB();
+    dm.setFocusedTest('test-none');
+    dm.paint(fakeEditor(FILE, calls));
+    assert.deepStrictEqual(lastRanges(calls, captured()), []);
   });
 
-  test('setCapturedValuesForTest replaces a previous bucket for the same test', () => {
-    const dm = new DecorationManager(__dirname);
-    dm.setCapturedValuesForTest('TestA', [v1('s', 'a.al', 'x', '1', 0)]);
-    dm.setCapturedValuesForTest('TestA', [v1('s', 'a.al', 'z', '99', 0)]);
-    dm.setActiveTest('TestA');
-
-    const captured = dm.getCapturedValues();
-    assert.strictEqual(captured.length, 1);
-    assert.strictEqual(captured[0].variableName, 'z');
-    assert.strictEqual(captured[0].value, '99');
-
-    dm.dispose();
+  test('a capture is placed with the model of its own bucket, whatever another result has at that id', () => {
+    setAB();
+    dm.setFocusedTest(A);
+    dm.paint(fakeEditor(FILE, calls));
+    // A's table has statement 0 on line 3; B's has it on line 9.
+    assert.strictEqual(lastRanges(calls, captured())[0].range.start.line, 2);
+    dm.setFocusedTest(B);
+    dm.paint(fakeEditor(FILE, calls));
+    assert.strictEqual(lastRanges(calls, captured())[0].range.start.line, 8);
   });
 
-  test('legacy applyResults populates union (v1 path) — getCapturedValues sees them', () => {
-    const dm = new DecorationManager(__dirname);
-    const fakeEditor = makeFakeEditor('/some/workspace/Foo.al');
-
-    const v1Result = makeV1Result([
-      v1('s', 'Foo.al', 'a', '11', 0),
-      v1('s', 'Foo.al', 'b', '22', 1),
-    ]);
-    dm.applyResults(fakeEditor, v1Result, '/some/workspace');
-
-    const all = dm.getCapturedValues();
-    assert.strictEqual(all.length, 2);
-    const names = all.map(cv => cv.variableName).sort();
-    assert.deepStrictEqual(names, ['a', 'b']);
-
-    dm.dispose();
+  test('a capture in another file is not painted here', () => {
+    dm.setTestValues(makeBucket({ id: A, captures: [capture('x', '1', 0, 'S', path.join(WS, 'src', 'Other.al'))] }, stmtOn(3)));
+    dm.setFocusedTest(A);
+    dm.paint(fakeEditor(FILE, calls));
+    assert.deepStrictEqual(lastRanges(calls, captured()), []);
   });
 
-  test('v2 applyResults flattens per-test capturedValues into union (legacy bucket)', () => {
-    const dm = new DecorationManager(__dirname);
-    const fakeEditor = makeFakeEditor('/some/workspace/Foo.al');
-
-    const v2Result = makeV2Result([
-      {
-        name: 'T1', status: 'passed', durationMs: 1, message: undefined,
-        stackTrace: undefined, alSourceLine: undefined, alSourceColumn: undefined,
-        capturedValues: [
-          { scopeName: 's', objectName: 'Codeunit Foo', variableName: 'x', value: 42, statementId: 0 },
-        ],
-      },
-      {
-        name: 'T2', status: 'passed', durationMs: 1, message: undefined,
-        stackTrace: undefined, alSourceLine: undefined, alSourceColumn: undefined,
-        capturedValues: [
-          { scopeName: 's', objectName: 'Codeunit Foo', variableName: 'y', value: 'hello', statementId: 0 },
-        ],
-      },
-    ]);
-
-    dm.applyResults(fakeEditor, v2Result, '/some/workspace');
-
-    const all = dm.getCapturedValues();
-    assert.strictEqual(all.length, 2, 'union should contain both flattened captures');
-    const byName = new Map(all.map(cv => [cv.variableName, cv]));
-    // Numeric value gets JSON-stringified; string stays as-is.
-    assert.strictEqual(byName.get('x')!.value, '42');
-    assert.strictEqual(byName.get('y')!.value, 'hello');
-    // sourceFile fell back from objectName (lossy translation).
-    assert.strictEqual(byName.get('x')!.sourceFile, 'Codeunit Foo');
-
-    dm.dispose();
+  test('setFocusedTest says whether the focus changed', () => {
+    assert.strictEqual(dm.getFocusedTest(), undefined);
+    assert.strictEqual(dm.setFocusedTest(undefined), false);
+    assert.strictEqual(dm.setFocusedTest(A), true);
+    assert.strictEqual(dm.setFocusedTest(A), false);
+    assert.strictEqual(dm.getFocusedTest(), A);
+    assert.strictEqual(dm.setFocusedTest(B), true);
+    assert.strictEqual(dm.setFocusedTest(undefined), true);
   });
 
-  test('clearCapturedValueScopes after applyResults wipes the legacy bucket too', () => {
-    const dm = new DecorationManager(__dirname);
-    const fakeEditor = makeFakeEditor('/some/workspace/Foo.al');
-    const v1Result = makeV1Result([v1('s', 'Foo.al', 'a', '1', 0)]);
-    dm.applyResults(fakeEditor, v1Result, '/some/workspace');
-
-    assert.strictEqual(dm.getCapturedValues().length, 1);
-    dm.clearCapturedValueScopes();
-    assert.strictEqual(dm.getCapturedValues().length, 0);
-
-    dm.dispose();
+  test('buckets survive a run that only ran B again, and B is replaced', () => {
+    setAB();
+    dm.setTestValues(makeBucket({ id: B, label: 'Setup', captures: [capture('x', '22', 0)] }, stmtOn(9)));
+    const byId = new Map(dm.getBuckets().map(b => [b.id, b]));
+    assert.strictEqual(byId.size, 2);
+    assert.strictEqual(byId.get(A)!.captures[0].value, '1');
+    assert.strictEqual(byId.get(B)!.captures[0].value, '22');
   });
-});
 
-suite('DecorationManager — coverageV2 retires custom gutter', () => {
-  test('v2 coverageV2 present → custom coverage decoration types cleared, not painted', () => {
-    const dm = new DecorationManager(__dirname);
-    const calls: Array<{ type: any; ranges: any[] }> = [];
-    const fakeEditor = makeFakeEditor('/some/workspace/Foo.al', calls);
+  test('clearAll empties buckets, the scratch result and the focus', () => {
+    const scratchFile = path.join(WS, 'scratch1', 'scratch1.al');
+    setAB();
+    dm.setFocusedTest(A);
+    dm.setScratchResult(scratchResult({
+      capturedValues: [capture('s', '5', 0, 'S', 'scratch1.al')],
+      coverageV2: coverageOf([{ id: 0, scope: 'S', line: 2, column: 1, hits: 1 }], 'scratch1.al'),
+    }), scratchFile, path.dirname(scratchFile));
 
-    const v2Result: ExecutionResult = {
-      ...makeV2Result([]),
-      coverage: [{
-        className: 'Foo', filename: 'Foo.al', lineRate: 1,
-        lines: [{ number: 1, hits: 1 }],
-      }],
-      coverageV2: [{
-        file: 'Foo.al', lines: [{ line: 1, hits: 1 }],
-        totalStatements: 1, hitStatements: 1,
-      }],
-    };
+    dm.clearAll();
 
-    dm.applyResults(fakeEditor, v2Result, '/some/workspace');
+    assert.deepStrictEqual(dm.getBuckets(), []);
+    assert.strictEqual(dm.getFocusedTest(), undefined);
+    dm.paint(fakeEditor(scratchFile, calls));
+    dm.paint(fakeEditor(FILE, calls));
+    assert.ok(calls.every(c => c.ranges.length === 0), 'nothing is painted after Clear Results');
+  });
 
-    // Identify the covered + uncovered decoration types — they're the first
-    // two TextEditorDecorationType instances created by the constructor.
-    const types = (dm as any);
-    const covered = types.coveredDecorationType;
-    const uncovered = types.uncoveredDecorationType;
-
-    const coveredCalls = calls.filter(c => c.type === covered);
-    const uncoveredCalls = calls.filter(c => c.type === uncovered);
-
-    // Each type should have been called only with empty arrays (clear), never
-    // with painted ranges.
-    assert.ok(coveredCalls.length >= 1, 'covered decoration type was set at least once');
-    assert.ok(uncoveredCalls.length >= 1, 'uncovered decoration type was set at least once');
-    for (const c of coveredCalls) {
-      assert.strictEqual(c.ranges.length, 0, 'covered should be cleared, not painted');
+  test('clearAll clears every visible editor', () => {
+    const editor = fakeEditor(FILE, calls);
+    const original = vscode.window.visibleTextEditors;
+    (vscode.window as any).visibleTextEditors = [editor];
+    try {
+      dm.clearAll();
+    } finally {
+      (vscode.window as any).visibleTextEditors = original;
     }
-    for (const c of uncoveredCalls) {
-      assert.strictEqual(c.ranges.length, 0, 'uncovered should be cleared, not painted');
-    }
-
-    dm.dispose();
-  });
-
-  test('a scratch run has no Test Explorer coverage: its gutters and dimming are painted', () => {
-    const dm = new DecorationManager(__dirname);
-    const calls: Array<{ type: any; ranges: any[] }> = [];
-    const fakeEditor = makeFakeEditor('/some/workspace/Foo.al', calls);
-    const scratch: ExecutionResult = {
-      ...makeV2Result([]),
-      mode: 'scratch',
-      coverage: [{ className: '', filename: 'Foo.al', lineRate: 0.5, lines: [{ number: 1, hits: 3 }, { number: 2, hits: 0 }] }],
-      coverageV2: [{ file: 'Foo.al', statements: [] }],
-    };
-
-    dm.applyResults(fakeEditor, scratch, '/some/workspace');
-
-    const last = (type: any) => [...calls].reverse().find(c => c.type === type)!;
-    assert.strictEqual(last((dm as any).coveredDecorationType).ranges.length, 1);
-    assert.strictEqual(last((dm as any).uncoveredDecorationType).ranges.length, 1);
-    assert.strictEqual(last((dm as any).dimmedDecorationType).ranges.length, 1, 'the line that did not run is dimmed');
-    dm.dispose();
-  });
-
-  test('v1 (no coverageV2) → custom coverage decorations applied normally', () => {
-    const dm = new DecorationManager(__dirname);
-    const calls: Array<{ type: any; ranges: any[] }> = [];
-    const fakeEditor = makeFakeEditor('/some/workspace/Foo.al', calls);
-
-    const v1Result: ExecutionResult = {
-      ...makeV1Result([]),
-      coverage: [{
-        className: 'Foo', filename: 'Foo.al', lineRate: 1,
-        lines: [{ number: 1, hits: 3 }, { number: 2, hits: 0 }],
-      }],
-    };
-
-    dm.applyResults(fakeEditor, v1Result, '/some/workspace');
-
-    const types = (dm as any);
-    const covered = types.coveredDecorationType;
-    const uncovered = types.uncoveredDecorationType;
-
-    // The last set call for each type should be the painted ranges (not [] from clearDecorations).
-    const lastCovered = [...calls].reverse().find(c => c.type === covered);
-    const lastUncovered = [...calls].reverse().find(c => c.type === uncovered);
-    assert.ok(lastCovered, 'covered decoration type was set');
-    assert.ok(lastUncovered, 'uncovered decoration type was set');
-    assert.strictEqual(lastCovered.ranges.length, 1, 'covered painted for line 1 (hits=3)');
-    assert.strictEqual(lastUncovered.ranges.length, 1, 'uncovered painted for line 2 (hits=0)');
-
-    dm.dispose();
-  });
-
-  test('v2 applyResults with coverageV2 + per-capture alSourceFile renders inline captures (regression for the bug we shipped)', () => {
-    // The bug: applyResults passed result.coverage (empty for v2) into
-    // applyInlineCapturedValues, which uses it to map statementId→line.
-    // Empty coverage → early return → no decorations. After the fix,
-    // coverageV2 is translated on-the-fly so the v1 codepath inside
-    // applyInlineCapturedValues sees real line data.
-    const dm = new DecorationManager(__dirname);
-    const calls: DecorationCall[] = [];
-    const path = require('path') as typeof import('path');
-    const workspacePath = path.resolve(__dirname, 'fixture-ws');
-    const filePath = path.join(workspacePath, 'CU1.al');
-    const fakeEditor = makeFakeEditor(filePath, calls);
-
-    const v2Result: ExecutionResult = {
-      ...makeV2Result([
-        {
-          name: 'TestProc', status: 'passed', durationMs: 1,
-          message: undefined, stackTrace: undefined,
-          alSourceLine: undefined, alSourceColumn: undefined,
-          alSourceFile: 'TestCU1.al',
-          capturedValues: [
-            // Each capture carries its own alSourceFile (the new f2d2bb3
-            // shape). The translator should pick this up regardless of
-            // the test event's alSourceFile.
-            { scopeName: 's', objectName: 'CU1', alSourceFile: 'CU1.al', variableName: 'myint', value: '1', statementId: 0 },
-            { scopeName: 's', objectName: 'CU1', alSourceFile: 'CU1.al', variableName: 'myint', value: '2', statementId: 1 },
-          ],
-        } as any,
-      ]),
-      // v2 results route coverage to coverageV2; the legacy `coverage` array stays empty.
-      coverage: [],
-      coverageV2: [
-        {
-          file: 'CU1.al',
-          lines: [
-            { line: 1, hits: 1 },   // statementId 0 → line 1 (within fake editor's 5 lines)
-            { line: 3, hits: 1 },   // statementId 1 → line 3
-          ],
-          totalStatements: 2,
-          hitStatements: 2,
-          statements: [
-            { id: 0, scope: 's', line: 1, column: 1, hits: 1 },
-            { id: 1, scope: 's', line: 3, column: 1, hits: 1 },
-          ],
-        },
-      ],
-    };
-
-    dm.applyResults(fakeEditor, v2Result, workspacePath);
-
-    // The captured-value decoration type should have been set with at least
-    // one range. If the bug regresses, this stays empty (early return inside
-    // applyInlineCapturedValues because coverage was empty).
-    const captureDecorationCalls = calls.filter(c =>
-      c.type && c.type.options && (c.type.options.after || c.type.options.before),
-    );
-    const nonEmptyCaptureCalls = captureDecorationCalls.filter(c => c.ranges.length > 0);
-    assert.ok(
-      nonEmptyCaptureCalls.length > 0,
-      `expected at least one captured-value decoration call with non-empty ranges; got ${captureDecorationCalls.length} call(s) total, all empty. ` +
-      `If you see this, the v2 → v1 coverage translation in applyResults regressed (Plan E2.1 v0.5.3 fix).`,
-    );
-
-    dm.dispose();
-  });
-
-  test('v2 applyResults with ABSOLUTE-path coverage + captures (server emits absolute paths) renders inline captures', () => {
-    // Real-world bug: AL.Runner --server emits absolute paths with forward
-    // slashes for both `coverage[].file` and `capturedValues[].alSourceFile`.
-    // findCoverageForFile compared `e.filename` (absolute fwd-slashes) against
-    // either `relativePath` (always relative) or `filePath.endsWith(...)`
-    // (Windows backslashes). Neither matched → silent no-op render.
-    const dm = new DecorationManager(__dirname);
-    const calls: DecorationCall[] = [];
-    const path = require('path') as typeof import('path');
-    const workspacePath = path.resolve(__dirname, 'fixture-ws');
-    const filePath = path.join(workspacePath, 'CU1.al');
-    const fakeEditor = makeFakeEditor(filePath, calls);
-
-    // Mimic the server's actual wire shape: absolute paths, forward slashes.
-    const absoluteFwdSlash = filePath.replace(/\\/g, '/');
-
-    const v2Result: ExecutionResult = {
-      ...makeV2Result([
-        {
-          name: 'TestProc', status: 'passed', durationMs: 1,
-          alSourceFile: absoluteFwdSlash,
-          capturedValues: [
-            { scopeName: 's', objectName: 'CU1', alSourceFile: absoluteFwdSlash, variableName: 'myint', value: '1', statementId: 0 },
-            { scopeName: 's', objectName: 'CU1', alSourceFile: absoluteFwdSlash, variableName: 'myint', value: '2', statementId: 1 },
-          ],
-        } as any,
-      ]),
-      coverage: [],
-      coverageV2: [
-        {
-          file: absoluteFwdSlash,
-          lines: [
-            { line: 1, hits: 1 },
-            { line: 3, hits: 1 },
-          ],
-          totalStatements: 2,
-          hitStatements: 2,
-          statements: [
-            { id: 0, scope: 's', line: 1, column: 1, hits: 1 },
-            { id: 1, scope: 's', line: 3, column: 1, hits: 1 },
-          ],
-        },
-      ],
-    };
-
-    dm.applyResults(fakeEditor, v2Result, workspacePath);
-
-    const captureDecorationCalls = calls.filter(c =>
-      c.type && c.type.options && (c.type.options.after || c.type.options.before),
-    );
-    const nonEmpty = captureDecorationCalls.filter(c => c.ranges.length > 0);
-    assert.ok(
-      nonEmpty.length > 0,
-      `expected non-empty capture decoration with absolute-path coverage entries; got ${captureDecorationCalls.length} call(s), all empty. ` +
-      `CoverageModel must accept absolute paths emitted by the AL.Runner --server protocol.`,
-    );
-
-    dm.dispose();
-  });
-
-  test('v2 applyResults with COMPUTED-RELATIVE sourceFile (runner spawned from a foreign cwd) renders inline captures', () => {
-    // Real-world bug: AL.Runner emits source paths via
-    //   `Path.GetRelativePath(Directory.GetCurrentDirectory(), file)`.
-    // When the runner is spawned by VS Code's extension host, its cwd is
-    // typically the VS Code install dir (deep under `C:\Users\<user>\AppData\
-    // Local\Programs\Microsoft VS Code`). The AL file lives under
-    // `C:\Users\<user>\Documents\AL\<project>`. The relative path that
-    // results goes up several levels (e.g. `../../../../Documents/AL/<...>`).
-    // The capture-filter does `path.resolve(workspacePath, sourceFile)` which
-    // anchors against workspacePath, NOT the runner's cwd — so without a
-    // matching cwd the resolve walks to the wrong absolute path and the
-    // filter drops every capture. The runtime fix pins the runner's cwd to
-    // the workspace folder; this test guards the alternative scenario where
-    // the runner emits paths relative to *some* directory we know about and
-    // the filter must still match when that directory equals workspacePath.
-    const dm = new DecorationManager(__dirname);
-    const calls: DecorationCall[] = [];
-    const path = require('path') as typeof import('path');
-    const workspacePath = path.resolve(__dirname, 'fixture-ws');
-    const filePath = path.join(workspacePath, 'CU1.al');
-    const fakeEditor = makeFakeEditor(filePath, calls);
-
-    // Simulate the runner having been spawned with cwd = workspacePath.
-    // SourceFileMapper.GetFile returns `Path.GetRelativePath(workspacePath, filePath)` = "CU1.al".
-    const relativeSourceFile = 'CU1.al';
-
-    const v2Result: ExecutionResult = {
-      ...makeV2Result([
-        {
-          name: 'TestProc', status: 'passed', durationMs: 1,
-          alSourceFile: relativeSourceFile,
-          capturedValues: [
-            { scopeName: 's', objectName: 'CU1', alSourceFile: relativeSourceFile, variableName: 'myint', value: '1', statementId: 0 },
-            { scopeName: 's', objectName: 'CU1', alSourceFile: relativeSourceFile, variableName: 'myint', value: '2', statementId: 1 },
-          ],
-        } as any,
-      ]),
-      coverage: [],
-      coverageV2: [
-        {
-          file: relativeSourceFile,
-          lines: [{ line: 1, hits: 1 }, { line: 3, hits: 1 }],
-          totalStatements: 2,
-          hitStatements: 2,
-          statements: [
-            { id: 0, scope: 's', line: 1, column: 1, hits: 1 },
-            { id: 1, scope: 's', line: 3, column: 1, hits: 1 },
-          ],
-        },
-      ],
-    };
-
-    dm.applyResults(fakeEditor, v2Result, workspacePath);
-
-    const captureDecorationCalls = calls.filter(c =>
-      c.type && c.type.options && (c.type.options.after || c.type.options.before),
-    );
-    const nonEmpty = captureDecorationCalls.filter(c => c.ranges.length > 0);
-    assert.ok(
-      nonEmpty.length > 0,
-      `expected non-empty capture decoration when sourceFile is workspace-relative (runner spawned with cwd=workspace); ` +
-      `got ${captureDecorationCalls.length} call(s), all empty. The capture-file filter must accept this shape.`,
-    );
-
-    dm.dispose();
+    assert.strictEqual(callsFor(calls, captured()).length, 1);
+    assert.ok(calls.every(c => c.ranges.length === 0));
   });
 });
 
-// --- Test helpers ---------------------------------------------------------
+suite('DecorationManager: the scratch result', () => {
+  const scratchFile = path.join(WS, 'scratch1', 'scratch1.al');
+  let dm: DecorationManager;
+  let calls: DecorationCall[];
 
-interface DecorationCall { type: any; ranges: any[] }
+  setup(() => {
+    dm = new DecorationManager(__dirname);
+    calls = [];
+    dm.setScratchResult(scratchResult({
+      capturedValues: [capture('s', '5', 0, 'Run', 'scratch1.al')],
+      coverage: [{ className: '', filename: 'scratch1.al', lineRate: 0.5, lines: [{ number: 2, hits: 3 }, { number: 4, hits: 0 }] }],
+      coverageV2: coverageOf([
+        { id: 0, scope: 'Run', line: 2, column: 1, hits: 3 },
+        { id: 1, scope: 'Run', line: 3, column: 1, hits: 1 },
+        { id: 2, scope: 'Run', line: 4, column: 1, hits: 0 },
+      ], 'scratch1.al'),
+      structuredMessages: [{ text: 'hello', scopeName: 'Run', statementId: 1 }],
+    }), scratchFile, path.dirname(scratchFile));
+  });
+  teardown(() => dm.dispose());
 
-function makeFakeEditor(fsPath: string, calls?: DecorationCall[]): any {
-  const lineCount = 5;
-  return {
-    document: {
-      uri: { fsPath },
-      lineCount,
-      lineAt: (i: number) => ({
-        text: '',
-        range: { start: { line: i, character: 0 }, end: { line: i, character: 0 } },
-      }),
-    },
-    setDecorations: (type: any, ranges: any[]) => {
-      if (calls) { calls.push({ type, ranges }); }
-    },
-  };
-}
+  test('paints values, messages, hit counts, gutters and dimming into the editor of that scratch file', () => {
+    dm.paint(fakeEditor(scratchFile, calls));
+    const d = dm as any;
+    assert.deepStrictEqual(lastTexts(calls, d.capturedValueDecorationType), ['  s = 5']);
+    assert.deepStrictEqual(lastTexts(calls, d.messageDecorationType), ['  \u2192 hello']);
+    assert.deepStrictEqual(lastTexts(calls, d.hitCountDecorationType), ['  \u00D73']);
+    assert.strictEqual(lastRanges(calls, d.coveredDecorationType).length, 1);
+    assert.strictEqual(lastRanges(calls, d.uncoveredDecorationType).length, 1);
+    assert.strictEqual(lastRanges(calls, d.dimmedDecorationType).length, 1, 'the line that did not run is dimmed');
+  });
 
-function makeV1Result(capturedValues: CapturedValue[]): ExecutionResult {
-  return {
-    mode: 'test',
-    tests: [],
-    messages: [],
-    stderrOutput: [],
-    summary: { passed: 0, failed: 0, errors: 0, total: 0 },
-    coverage: [],
-    exitCode: 0,
-    durationMs: 1,
-    capturedValues,
-    cached: false,
-    iterations: [],
-  };
-}
+  test('the scratch file is matched whatever the drive-letter case', () => {
+    dm.paint(fakeEditor(scratchFile.toUpperCase(), calls));
+    assert.deepStrictEqual(lastTexts(calls, (dm as any).capturedValueDecorationType), ['  s = 5']);
+  });
 
-function makeV2Result(tests: any[]): ExecutionResult {
-  return {
-    mode: 'test',
-    tests,
-    messages: [],
-    stderrOutput: [],
-    summary: { passed: tests.length, failed: 0, errors: 0, total: tests.length },
-    coverage: [],
-    exitCode: 0,
-    durationMs: 1,
-    capturedValues: [],
-    cached: false,
-    iterations: [],
-    protocolVersion: 2,
-  };
-}
+  test('never paints into a project file, even with no bucket at all', () => {
+    dm.paint(fakeEditor(FILE, calls));
+    assert.ok(calls.length > 0, 'the editor is cleared');
+    assert.ok(calls.every(c => c.ranges.length === 0));
+  });
 
-suite('applyResults — case-insensitive variable lookup (G8 fix)', () => {
-  test('case-insensitive variable lookup — declaration case differs from source-text usage case', () => {
-    // Plan E5 Group D (fixes G8 consumer-side): AL is case-insensitive
-    // for identifiers. The runner emits captures with the variable's
-    // declaration case, but source code may use a different case (e.g.,
-    // declared `myint` but used as `myInt`). The inline-render lookup
-    // must match regardless of case.
-    const dm = new DecorationManager(__dirname);
-    const calls: DecorationCall[] = [];
-    const path = require('path') as typeof import('path');
-    const workspacePath = path.resolve(__dirname, 'fixture-ws');
-    const filePath = path.join(workspacePath, 'CU1.al');
-    const fakeEditor = makeFakeEditor(filePath, calls);
+  test('a project file is painted from the focused bucket, not from the scratch result', () => {
+    dm.setTestValues(makeBucket({ id: A, captures: [capture('x', '1', 0)] }, stmtOn(3)));
+    dm.setFocusedTest(A);
+    dm.paint(fakeEditor(FILE, calls));
+    assert.deepStrictEqual(lastTexts(calls, (dm as any).capturedValueDecorationType), ['  x = 1']);
+    assert.deepStrictEqual(lastRanges(calls, (dm as any).coveredDecorationType), [], 'no custom gutter for a test run');
+    assert.deepStrictEqual(lastRanges(calls, (dm as any).dimmedDecorationType), [], 'no dimming for a test run');
+  });
 
-    // Capture has lowercase variable name (as runner emits per declaration).
-    const v2Result: ExecutionResult = {
-      ...makeV2Result([
-        {
-          name: 'TestProc', status: 'passed', durationMs: 1,
-          alSourceFile: 'CU1.al',
-          capturedValues: [
-            { scopeName: 's', objectName: 'CU1', alSourceFile: 'CU1.al',
-              variableName: 'myint', value: '42', statementId: 0 },
-          ],
-        } as any,
-      ]),
-      coverage: [],
-      coverageV2: [{
-        file: 'CU1.al',
-        lines: [{ line: 1, hits: 1 }],
-        totalStatements: 1, hitStatements: 1,
-        statements: [{ id: 0, scope: 's', line: 1, column: 1, hits: 1 }],
-      }],
-    };
+  test('the scratch editor is not painted from the focused bucket', () => {
+    dm.setTestValues(makeBucket({ id: A, captures: [capture('x', '1', 0, 'S', scratchFile)] }, stmtOn(3)));
+    dm.setFocusedTest(A);
+    dm.paint(fakeEditor(scratchFile, calls));
+    assert.deepStrictEqual(lastTexts(calls, (dm as any).capturedValueDecorationType), ['  s = 5']);
+  });
 
-    // Override the fake editor's lineAt to provide source text with mixed case.
-    const origLineAt = fakeEditor.document.lineAt;
-    fakeEditor.document.lineAt = (i: number) => i === 0
-      ? ({ text: '        myInt := 42;', range: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } } } as any)
-      : origLineAt(i);
-
-    dm.applyResults(fakeEditor, v2Result, workspacePath);
-
-    const captureCalls = calls.filter(c =>
-      c.type && c.type.options && c.type.options.after,
-    );
-    const contentTexts = captureCalls.flatMap(c =>
-      (c.ranges).map(r => r.renderOptions?.after?.contentText as string)
-    ).filter(Boolean);
-
-    assert.ok(
-      contentTexts.some(t => /myInt\s*=\s*42\b/.test(t) || /myint\s*=\s*42\b/.test(t)),
-      `case-insensitive lookup must succeed even when declaration case (myint) differs from source-text case (myInt); got ${JSON.stringify(contentTexts)}`,
-    );
-
-    dm.dispose();
+  test('a newer scratch result replaces the old one', () => {
+    dm.setScratchResult(scratchResult(), scratchFile, path.dirname(scratchFile));
+    dm.paint(fakeEditor(scratchFile, calls));
+    assert.ok(calls.every(c => c.ranges.length === 0));
   });
 });
 
-// --- formatCaptureGroup unit tests ----------------------------------------
+suite('DecorationManager: how values render', () => {
+  function textsFor(values: string[], variableName = 'myInt'): string[] {
+    const dm = new DecorationManager(__dirname);
+    const calls: DecorationCall[] = [];
+    dm.setTestValues(makeBucket({ id: A, captures: values.map(v => capture(variableName, v, 0)) }, stmtOn(1, values.length)));
+    dm.setFocusedTest(A);
+    dm.paint(fakeEditor(FILE, calls));
+    const texts = lastTexts(calls, (dm as any).capturedValueDecorationType);
+    dm.dispose();
+    return texts;
+  }
+
+  test('one value renders plain', () => {
+    assert.deepStrictEqual(textsFor(['1']), ['  myInt = 1']);
+  });
+
+  test('two values are joined by a pipe', () => {
+    assert.deepStrictEqual(textsFor(['2', '5']), ['  myInt = 2 | 5']);
+  });
+
+  test('a loop renders as first, last and the count', () => {
+    assert.deepStrictEqual(textsFor(['2', '3', '4', '5', '6', '7', '8', '9', '10', '56']), ['  myInt = 2 \u2025 56  (\u00D710)']);
+  });
+
+  test('captures of one statement that differ only in the case of the name are one group', () => {
+    const dm = new DecorationManager(__dirname);
+    const calls: DecorationCall[] = [];
+    dm.setTestValues(makeBucket({ id: A, captures: [capture('myint', '1', 0), capture('myInt', '2', 0)] }, stmtOn(1)));
+    dm.setFocusedTest(A);
+    dm.paint(fakeEditor(FILE, calls));
+    assert.deepStrictEqual(lastTexts(calls, (dm as any).capturedValueDecorationType), ['  myint = 1 | 2']);
+    dm.dispose();
+  });
+
+  test('a statement table with absolute forward-slash paths places the capture', () => {
+    const dm = new DecorationManager(__dirname);
+    const calls: DecorationCall[] = [];
+    const abs = FILE.replace(/\\/g, '/');
+    dm.setTestValues(makeBucket(
+      { id: A, captures: [capture('x', '1', 0, 'S', abs)] },
+      coverageOf([{ id: 0, scope: 'S', line: 3, column: 1, hits: 1 }], abs),
+    ));
+    dm.setFocusedTest(A);
+    dm.paint(fakeEditor(FILE, calls));
+    assert.deepStrictEqual(lastTexts(calls, (dm as any).capturedValueDecorationType), ['  x = 1']);
+    dm.dispose();
+  });
+});
 
 suite('formatCaptureGroup', () => {
   test('empty array returns empty string', () => {
@@ -587,180 +266,6 @@ suite('formatCaptureGroup', () => {
   });
 
   test('four or more values use compact form', () => {
-    const result = formatCaptureGroup(['2', '3', '4', '56']);
-    assert.ok(result.includes('‥'), `expected ‥ in compact form; got ${result}`);
-    assert.ok(result.includes('×4'), `expected ×4; got ${result}`);
-    assert.ok(result.startsWith('2'), `expected to start with first value; got ${result}`);
-    assert.ok(result.includes('56'), `expected to include last value; got ${result}`);
-  });
-
-  test('ten values use compact form with correct count', () => {
-    const values = ['2', '3', '4', '5', '6', '7', '8', '9', '10', '56'];
-    const result = formatCaptureGroup(values);
-    assert.strictEqual(result, '2 ‥ 56  (×10)');
-  });
-});
-
-// --- compact loop rendering integration tests -------------------------------
-
-suite('applyInlineCapturedValues — compact loop rendering', () => {
-  test('multiple values per (statementId, variable) render as compact loop summary', () => {
-    const dm = new DecorationManager(__dirname);
-    const calls: DecorationCall[] = [];
-    const path = require('path') as typeof import('path');
-    const workspacePath = path.resolve(__dirname, 'fixture-ws');
-    const filePath = path.join(workspacePath, 'CU1.al');
-    const fakeEditor = makeFakeEditor(filePath, calls);
-
-    // 10 captures of `myInt` at statementId 0, mimicking a `for` loop.
-    // statementId 0 maps to the first covered line (line 1 in fixture below).
-    const v2Captures = [];
-    const computedValues: string[] = [];
-    // Generate 10 arbitrary distinct values. The exact numeric sequence is
-    // not asserted (the regex only checks `first ‥ last  (×10)` SHAPE), so
-    // these don't need to match a real AL `for i := 1 to 10 do myInt += i`
-    // sequence. The test asserts compact-form rendering, not value content.
-    for (let v = 2, sum = 1; computedValues.length < 10; v++) {
-      sum += v;
-      computedValues.push(String(sum));
-    }
-    for (const value of computedValues) {
-      v2Captures.push({
-        scopeName: 's', objectName: 'CU1',
-        alSourceFile: 'CU1.al', variableName: 'myInt',
-        value, statementId: 0,
-      });
-    }
-
-    const v2Result: ExecutionResult = {
-      ...makeV2Result([
-        {
-          name: 'TestProc', status: 'passed', durationMs: 1,
-          alSourceFile: 'CU1.al',
-          capturedValues: v2Captures,
-        } as any,
-      ]),
-      coverage: [],
-      coverageV2: [{
-        file: 'CU1.al',
-        lines: [{ line: 1, hits: 10 }, { line: 3, hits: 1 }],
-        totalStatements: 2,
-        hitStatements: 2,
-        statements: [
-          { id: 0, scope: 's', line: 1, column: 1, hits: 10 },
-          { id: 1, scope: 's', line: 3, column: 1, hits: 1 },
-        ],
-      }],
-    };
-
-    dm.applyResults(fakeEditor, v2Result, workspacePath);
-
-    // Find the captured-value decoration(s) and inspect their contentText.
-    const captureCalls = calls.filter(c =>
-      c.type && c.type.options && c.type.options.after,
-    );
-    const contentTexts = captureCalls.flatMap(c =>
-      (c.ranges).map(r => r.renderOptions?.after?.contentText as string)
-    ).filter(Boolean);
-
-    // Compact-form expected: "myInt = first ‥ last  (×10)"
-    const compact = contentTexts.find(t => /myInt\s*=.*‥.*\(×10\)/.test(t));
-    assert.ok(
-      compact,
-      `expected "myInt = first ‥ last  (×10)"-style decoration; got ${JSON.stringify(contentTexts)}`,
-    );
-
-    dm.dispose();
-  });
-
-  test('single value per (statementId, variable) renders plain (no compact form)', () => {
-    const dm = new DecorationManager(__dirname);
-    const calls: DecorationCall[] = [];
-    const path = require('path') as typeof import('path');
-    const workspacePath = path.resolve(__dirname, 'fixture-ws');
-    const filePath = path.join(workspacePath, 'CU1.al');
-    const fakeEditor = makeFakeEditor(filePath, calls);
-
-    const v2Result: ExecutionResult = {
-      ...makeV2Result([
-        {
-          name: 'TestProc', status: 'passed', durationMs: 1,
-          alSourceFile: 'CU1.al',
-          capturedValues: [{
-            scopeName: 's', objectName: 'CU1',
-            alSourceFile: 'CU1.al', variableName: 'myInt',
-            value: '1', statementId: 0,
-          }],
-        } as any,
-      ]),
-      coverage: [],
-      coverageV2: [{
-        file: 'CU1.al',
-        lines: [{ line: 1, hits: 1 }],
-        totalStatements: 1, hitStatements: 1,
-        statements: [{ id: 0, scope: 's', line: 1, column: 1, hits: 1 }],
-      }],
-    };
-
-    dm.applyResults(fakeEditor, v2Result, workspacePath);
-
-    const captureCalls = calls.filter(c =>
-      c.type && c.type.options && c.type.options.after,
-    );
-    const contentTexts = captureCalls.flatMap(c =>
-      (c.ranges).map(r => r.renderOptions?.after?.contentText as string)
-    ).filter(Boolean);
-
-    assert.ok(
-      contentTexts.some(t => /myInt\s*=\s*1\b/.test(t) && !t.includes('×')),
-      `single-value capture must NOT use compact form; got ${JSON.stringify(contentTexts)}`,
-    );
-
-    dm.dispose();
-  });
-
-  test('two values render as joined-by-pipe (no compact)', () => {
-    const dm = new DecorationManager(__dirname);
-    const calls: DecorationCall[] = [];
-    const path = require('path') as typeof import('path');
-    const workspacePath = path.resolve(__dirname, 'fixture-ws');
-    const filePath = path.join(workspacePath, 'CU1.al');
-    const fakeEditor = makeFakeEditor(filePath, calls);
-
-    const v2Result: ExecutionResult = {
-      ...makeV2Result([
-        {
-          name: 'TestProc', status: 'passed', durationMs: 1,
-          alSourceFile: 'CU1.al',
-          capturedValues: [
-            { scopeName: 's', objectName: 'CU1', alSourceFile: 'CU1.al', variableName: 'myInt', value: '2', statementId: 0 },
-            { scopeName: 's', objectName: 'CU1', alSourceFile: 'CU1.al', variableName: 'myInt', value: '5', statementId: 0 },
-          ],
-        } as any,
-      ]),
-      coverage: [],
-      coverageV2: [{
-        file: 'CU1.al',
-        lines: [{ line: 1, hits: 2 }],
-        totalStatements: 1, hitStatements: 1,
-        statements: [{ id: 0, scope: 's', line: 1, column: 1, hits: 2 }],
-      }],
-    };
-
-    dm.applyResults(fakeEditor, v2Result, workspacePath);
-
-    const captureCalls = calls.filter(c =>
-      c.type && c.type.options && c.type.options.after,
-    );
-    const contentTexts = captureCalls.flatMap(c =>
-      (c.ranges).map(r => r.renderOptions?.after?.contentText as string)
-    ).filter(Boolean);
-
-    assert.ok(
-      contentTexts.some(t => /myInt\s*=\s*2\s\|\s5\b/.test(t) && !t.includes('×')),
-      `two values must render joined-by-pipe; got ${JSON.stringify(contentTexts)}`,
-    );
-
-    dm.dispose();
+    assert.strictEqual(formatCaptureGroup(['2', '3', '4', '56']), '2 \u2025 56  (\u00D74)');
   });
 });

@@ -11,7 +11,7 @@ import { AlchemistOutputChannel } from './output/outputChannel';
 import { StatusBarManager } from './output/statusBar';
 import { ScratchManager, isScratchFile, isProjectAware, resolveScratchProjectApp, prepareScratchApp } from './scratch/scratchManager';
 import { AlchemistTestController } from './testing/testController';
-import { findTestItemAtPosition } from './testing/testFinder';
+import { testAtCursor, pickFocusedTest, DeclaredTest } from './editor/focus';
 import { IterationStore } from './iteration/iterationStore';
 import { IterationCodeLensProvider, IterationStepperDecoration } from './iteration/iterationCodeLensProvider';
 import { registerIterationCommands, findLoopAtCursor } from './iteration/iterationCommands';
@@ -50,6 +50,44 @@ export async function stopRun(deps: {
   deps.notify('The test did not stop. AL Runner was restarted, so the next run compiles again (about a minute).');
 }
 
+/** What `refocus` reads and drives. */
+export interface RefocusDeps {
+  manager: Pick<DecorationManager, 'getBuckets' | 'getFocusedTest' | 'setFocusedTest' | 'paint'>;
+  /** Every test declaration, with the id of its test item. */
+  tests: () => Iterable<DeclaredTest & { id: string }>;
+  window: { activeTextEditor: vscode.TextEditor | undefined; visibleTextEditors: readonly vscode.TextEditor[] };
+  iterationStore: IterationStore;
+  setContext: (key: string, value: boolean) => void;
+}
+
+/** Repaints every visible AL editor. */
+export function paintVisibleEditors(deps: Pick<RefocusDeps, 'manager' | 'window'>): void {
+  for (const editor of deps.window.visibleTextEditors) {
+    if (editor.document.languageId === 'al') { deps.manager.paint(editor); }
+  }
+}
+
+/** Works out the focused test from the active editor. Only when it changed (or `force`: a result landed) repaints and reloads its loops. */
+export function refocus(deps: RefocusDeps, force = false): void {
+  const { manager, iterationStore } = deps;
+  const editor = deps.window.activeTextEditor;
+  const al = editor?.document.languageId === 'al' ? editor : undefined;
+  if (!al && !force) { return; }
+  const next = al ? pickFocusedTest({
+    cursorTestId: testAtCursor(deps.tests(), al.document.uri.fsPath, al.selection.active.line)?.id,
+    currentId: manager.getFocusedTest(),
+    buckets: manager.getBuckets(),
+    activeFile: al.document.uri.fsPath,
+  }) : manager.getFocusedTest();
+  if (!manager.setFocusedTest(next) && !force) { return; }
+
+  paintVisibleEditors(deps);
+  // ponytail: one loop store, so a focus change drops the loops of a scratch run until it runs again.
+  const bucket = manager.getBuckets().find(b => b.id === next);
+  if (bucket?.loops.length) { iterationStore.load(bucket.loops, bucket.appPath); } else { iterationStore.clear(); }
+  deps.setContext('alchemist.hasIterationData', iterationStore.getLoops().some(l => iterationStore.isNavigable(l.loopId)));
+}
+
 let runnerManager: RunnerLocator;
 let serverProcess: ServerProcess | undefined;
 let executionEngine: ExecutionEngine | undefined;
@@ -61,7 +99,6 @@ let scratchManager: ScratchManager;
 let testController: AlchemistTestController;
 let iterationStore: IterationStore;
 let iterationTablePanel: IterationTablePanel;
-let lastExecutionResult: import('./runner/outputParser').ExecutionResult | undefined;
 let workspaceModel: WorkspaceModel;
 let modelBinding: { dispose(): void } | undefined;
 let treeRefreshTimer: NodeJS.Timeout | undefined;
@@ -92,13 +129,12 @@ async function withEngine<T>(fn: (engine: ExecutionEngine) => Promise<T>, quiet 
  * inert. Do NOT consume from production code or other extensions.
  */
 export interface TestHooks {
-  getLastExecutionResult(): import('./runner/outputParser').ExecutionResult | undefined;
   getDecorationManager(): DecorationManager;
   getWorkspaceModel(): WorkspaceModel;
   /** Resolves once `executionEngineReady` has settled (engine spawned or failed). */
   awaitEngineReady(): Promise<void>;
-  /** Runs every test of one app through the test controller, as Run All does, and returns the last result. */
-  runApp(appId: string): Promise<import('./runner/outputParser').ExecutionResult | undefined>;
+  /** Runs every test of one app through the test controller, as Run All does. */
+  runApp(appId: string): Promise<void>;
 }
 
 export async function activate(context: vscode.ExtensionContext): Promise<TestHooks | undefined> {
@@ -215,15 +251,27 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
         statusBar.setRunning(app ? 'scratch-project' : 'scratch-standalone');
         return eng.executeScratch({ sourcePaths, captureValues: true, iterationTracking: true });
       }, quiet);
-      if (result) { handleResult(result); }
+      if (result) { handleScratchResult(result, filePath); }
     } finally {
       statusBar.clearRunning();
     }
   }
 
-  // --- Result handler (shared between on-save and runNow) ---
+  const setContext = (key: string, value: boolean) => { void vscode.commands.executeCommand('setContext', key, value); };
+  const refocusDeps: RefocusDeps = {
+    manager: decorationManager,
+    tests: function* () {
+      for (const [id, item] of testController.getTestItemsById()) {
+        if (item.uri && item.range) { yield { id, file: item.uri.fsPath, line: item.range.start.line }; }
+      }
+    },
+    window: vscode.window,
+    iterationStore,
+    setContext,
+  };
 
-  function handleResult(result: import('./runner/outputParser').ExecutionResult): void {
+  /** One app's test result. The controller has already handed its value buckets to the decoration manager. */
+  function handleResult(result: import('./runner/outputParser').ExecutionResult, app?: import('./workspace/types').AlApp): void {
     const note = nothingAffectedNote(result);
     if (note) {
       // The last results stay on screen: this run has no values and no coverage to show.
@@ -232,59 +280,43 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
       return;
     }
     statusBar.setResult(result);
+    outputChannel.displayResult(result, app?.name ?? 'tests');
+    refocus(refocusDeps, true);
+  }
 
-    const activeFile = vscode.window.activeTextEditor?.document.fileName || 'unknown';
-    outputChannel.displayResult(result, path.basename(activeFile));
+  /** A scratch result belongs to the scratch file that ran, whatever editor is active now. */
+  function handleScratchResult(result: import('./runner/outputParser').ExecutionResult, filePath: string): void {
+    statusBar.setResult(result);
+    outputChannel.displayResult(result, path.basename(filePath));
+    const wsPath = path.dirname(filePath);
+    decorationManager.setScratchResult(result, filePath, wsPath);
+    paintVisibleEditors(refocusDeps);
+    if (result.iterations.length > 0) { iterationStore.load(result.iterations, wsPath); } else { iterationStore.clear(); }
+    setContext('alchemist.hasIterationData', iterationStore.getLoops().some(l => iterationStore.isNavigable(l.loopId)));
+  }
 
-    lastExecutionResult = result;
-
-    const editor = vscode.window.activeTextEditor;
-    if (editor) {
-      const containingApp = workspaceModel.getAppContaining(editor.document.uri.fsPath);
-      const wsPath = containingApp?.path ?? path.dirname(editor.document.uri.fsPath);
-      decorationManager.applyResults(editor, result, wsPath);
-    }
-
-    if (result.iterations && result.iterations.length > 0) {
-      const editorFile = vscode.window.activeTextEditor?.document.uri.fsPath;
-      const wsPath = (editorFile && workspaceModel.getAppContaining(editorFile)?.path) ?? '';
-      iterationStore.load(result.iterations, wsPath);
-      // Enable iteration keybindings/UI only when at least one loop can actually be
-      // stepped; an all-unsegmentable result loads but must not arm navigation.
-      const navigable = iterationStore.getLoops().some(l => iterationStore.isNavigable(l.loopId));
-      vscode.commands.executeCommand('setContext', 'alchemist.hasIterationData', navigable);
-      const loops = iterationStore.getLoops().filter(l => l.iterationCount >= 2);
-      if (loops.length > 0) {
-        statusBar.showIterationStepper(0, loops[0].iterationCount);
-      }
-    } else if (result.exitCode === 0) {
-      iterationStore.clear();
-      vscode.commands.executeCommand('setContext', 'alchemist.hasIterationData', false);
-      statusBar.hideIterationStepper();
+  /** A loop that was being stepped keeps its iteration view after a repaint. */
+  function repaintVisibleEditors(): void {
+    paintVisibleEditors(refocusDeps);
+    for (const loop of iterationStore.getLoops()) {
+      if (!iterationStore.isShowingAll(loop.loopId)) { onIterationChanged(loop.loopId); }
     }
   }
 
-  // --- Cursor-driven active-test selection (Plan E2.1 Task 4) ---
-  //
-  // When the user moves the cursor into a [Test] proc, that test becomes
-  // active in DecorationManager and we re-apply decorations so only that
-  // test's captures are shown inline. This complements the streaming-order
-  // heuristic (Option A) wired in TestController.handleStreamingEvent.
   context.subscriptions.push(
     vscode.window.onDidChangeTextEditorSelection((e) => {
-      if (!testController || !decorationManager) { return; }
-      const editor = e.textEditor;
-      if (editor.document.languageId !== 'al') { return; }
-      const items = testController.getTestItemsById();
-      const item = findTestItemAtPosition(items, editor.document.uri, editor.selection.active);
-      decorationManager.setActiveTest(item?.label);
-      // Re-apply decorations to reflect the new active test's captures.
-      if (lastExecutionResult) {
-        const wsPath = workspaceModel.getAppContaining(editor.document.uri.fsPath)?.path
-          ?? path.dirname(editor.document.uri.fsPath);
-        decorationManager.applyResults(editor, lastExecutionResult, wsPath);
-      }
-    })
+      if (e.textEditor === vscode.window.activeTextEditor) { refocus(refocusDeps); }
+    }),
+    vscode.window.onDidChangeActiveTextEditor(() => refocus(refocusDeps)),
+    // An editor that just became visible has no decorations yet.
+    vscode.window.onDidChangeVisibleTextEditors(() => repaintVisibleEditors()),
+    // The stepper follows the loops that are loaded: the focused test's, or the scratch run's.
+    iterationStore.onDidChange((event) => {
+      if (event.kind === 'cleared') { statusBar.hideIterationStepper(); }
+      if (event.kind !== 'loaded') { return; }
+      const loop = iterationStore.getLoops().find(l => l.iterationCount >= 2);
+      if (loop) { statusBar.showIterationStepper(0, loop.iterationCount); } else { statusBar.hideIterationStepper(); }
+    }),
   );
 
   // --- On-save handler ---
@@ -373,8 +405,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
     vscode.commands.registerCommand('alchemist.clearDecorations', () => {
       decorationManager.clearAll();
       iterationStore.clear();
-      vscode.commands.executeCommand('setContext', 'alchemist.hasIterationData', false);
-      statusBar.hideIterationStepper();
+      setContext('alchemist.hasIterationData', false);
       if (!runnerMissingReason) { statusBar.setIdle(); }
     }),
     vscode.commands.registerCommand('alchemist.showOutput', () => {
@@ -399,7 +430,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
 
   // --- Iteration navigation ---
 
-  const onIterationChanged = (loopId: string) => {
+  function onIterationChanged(loopId: string): void {
     try {
       // Use the loop's sourceFile to find the relevant editor(s) — NOT
       // vscode.window.activeTextEditor. When the user steps via the
@@ -425,13 +456,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
       }
 
       if (iterationStore.isShowingAll(loopId)) {
-        if (lastExecutionResult) {
-          for (const editor of editors) {
-            const wsPath = workspaceModel.getAppContaining(editor.document.uri.fsPath)?.path
-              ?? path.dirname(editor.document.uri.fsPath);
-            decorationManager.applyResults(editor, lastExecutionResult, wsPath);
-          }
-        }
+        for (const editor of editors) { decorationManager.paint(editor); }
         statusBar.showIterationStepper(0, loop.iterationCount);
         return;
       }
@@ -451,7 +476,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
     } catch (err: any) {
       console.error('ALchemist: iteration change error:', err);
     }
-  };
+  }
 
   registerIterationCommands(context, iterationStore);
 
@@ -526,20 +551,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
     iterationTablePanel
   );
 
-  // Test seam: only returned when running under @vscode/test-electron with
-  // ALCHEMIST_TEST_HOOKS=1. Lets the integration suite inspect runtime state
-  // (lastExecutionResult, decoration manager, workspace model) without
-  // exposing internals to production consumers.
+  // Test seam: only returned when running under @vscode/test-electron with ALCHEMIST_TEST_HOOKS=1.
   if (process.env.ALCHEMIST_TEST_HOOKS === '1') {
     return {
-      getLastExecutionResult: () => lastExecutionResult,
       getDecorationManager: () => decorationManager,
       getWorkspaceModel: () => workspaceModel,
       awaitEngineReady: () => executionEngineReady,
-      runApp: async (appId) => {
-        await runViaController([appId]);
-        return lastExecutionResult;
-      },
+      runApp: (appId) => runViaController([appId]),
     };
   }
   return undefined;

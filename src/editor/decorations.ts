@@ -1,41 +1,48 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
 import { ExecutionResult, CoverageEntry, CapturedValue } from '../runner/outputParser';
-import { v2ToV1Captured } from '../execution/captureValueAdapter';
 import { CoverageModel, FileStatementIndex } from '../execution/coverageModel';
+import { IterationData } from '../iteration/types';
+import { pathsEqual } from '../iteration/iterationViewSync';
 
-// Re-export so legacy importers (`import { v2ToV1Captured } from '../editor/decorations'`)
-// keep compiling. New code should import from `../execution/captureValueAdapter`
-// directly — that's the canonical location and carries the full lossiness JSDoc.
-export { v2ToV1Captured };
-
-/** Internal sentinel for the union bucket populated by v1 applyResults. */
-const LEGACY_SCOPE_KEY = '__legacy__';
-
-/** Diagnostic stats returned by `applyResults` so callers can log what landed. */
-export interface RenderStats {
-  /** Total captured values seen in the result (across all tests, all files). */
-  captureCount: number;
-  /** Captures that matched the active editor's file path. */
-  capturesForActiveFile: number;
-  /** True when the statement-table model has an entry for the active file. */
-  coverageMatched: boolean;
-  /** Number of inline-decoration ranges painted (== `setDecorations(..., decorations)` length). */
-  inlineDecorationsPainted: number;
-  /** Active editor's file path at apply time. */
-  filePath: string;
-  /** Workspace root used for path resolution. */
-  workspacePath: string;
-  /** Sample capture sourceFile (first one), surfaced when the filter dropped everything. */
-  sampleCaptureSourceFile?: string;
-  /** True when the run's coverage carried AL.Runner >= 2.7.0 statement records. */
-  statementsAvailable: boolean;
+/** What one test did the last time it ran, keyed by its test item id. */
+export interface TestBucket {
+  id: string;
+  label: string;
+  failed: boolean;
+  message?: string;
+  /** Where the runner said it failed (1-based). Only when it sent a file and a line. */
+  failure?: { file: string; line: number; column?: number };
+  /** The test file and the 0-based line of its `procedure`. */
+  declaration: { file: string; procedureLine: number };
+  /** `sourceFile` is absolute. */
+  captures: CapturedValue[];
+  loops: IterationData[];
+  /** The app folder the paths of `loops` are relative to. */
+  appPath: string;
+  /** The statement index of the app result this came from: ids are unique per runner response only. */
+  model: CoverageModel;
 }
 
-interface InlineRenderStats {
-  capturesForActiveFile: number;
-  coverageMatched: boolean;
-  inlineDecorationsPainted: number;
+/** The values to show in one file: of the scratch run in its scratch file, of the focused test elsewhere. */
+export interface ValueSource {
+  label: string;
+  captures: CapturedValue[];
+  model: CoverageModel;
+}
+
+/** A failed test's mark; `line` and `column` are 0-based. */
+interface FailureMark {
+  line: number;
+  column: number;
+  message: string;
+}
+
+interface ScratchRun {
+  result: ExecutionResult;
+  filePath: string;
+  wsPath: string;
+  source: ValueSource;
 }
 
 /** Message texts per 1-based line of one file, placed by the statement that sent them. */
@@ -134,13 +141,10 @@ export class DecorationManager {
   private readonly hitCountDecorationType: vscode.TextEditorDecorationType;
   private flashTimeout: ReturnType<typeof setTimeout> | undefined;
 
-  // Track captured variable values per test (v2 streaming wires via setCapturedValuesForTest;
-  // v1 / save-on-save fallback stores into the LEGACY_SCOPE_KEY union bucket).
-  private capturedValuesByTest = new Map<string, CapturedValue[]>();
-  private activeTestName?: string;
-  // Statement index for the most recent run. Undefined until a run with a
-  // statement table lands; consumed by the hover provider via getCoverageModel().
-  private coverageModel: CoverageModel | undefined;
+  /** By test item id, oldest result first. Kept between runs; a test's bucket is replaced when it runs again. */
+  private readonly buckets = new Map<string, TestBucket>();
+  private focusedId: string | undefined;
+  private scratch: ScratchRun | undefined;
 
   constructor(private readonly extensionPath: string) {
     this.coveredDecorationType = vscode.window.createTextEditorDecorationType({
@@ -219,93 +223,79 @@ export class DecorationManager {
     });
   }
 
-  applyResults(editor: vscode.TextEditor, result: ExecutionResult, workspacePath: string): RenderStats {
-    const stats: RenderStats = {
-      captureCount: 0,
-      capturesForActiveFile: 0,
-      coverageMatched: false,
-      inlineDecorationsPainted: 0,
-      filePath: editor.document.uri.fsPath,
-      workspacePath,
-      statementsAvailable: false,
+  /** Replaces the bucket of one test. It becomes the newest. */
+  setTestValues(bucket: TestBucket): void {
+    this.buckets.delete(bucket.id);
+    this.buckets.set(bucket.id, bucket);
+  }
+
+  /** Keeps the result of a scratch run with the scratch file it belongs to. */
+  setScratchResult(result: ExecutionResult, filePath: string, wsPath: string): void {
+    this.scratch = {
+      result, filePath, wsPath,
+      source: {
+        label: 'Scratch run',
+        captures: result.capturedValues.map(cv => ({ ...cv, sourceFile: cv.sourceFile && path.resolve(wsPath, cv.sourceFile) })),
+        model: CoverageModel.fromFileCoverage(result.coverageV2 ?? [], wsPath),
+      },
     };
+  }
+
+  getBuckets(): TestBucket[] {
+    return [...this.buckets.values()];
+  }
+
+  /** Sets the test whose values are painted. True when it changed. */
+  setFocusedTest(id: string | undefined): boolean {
+    if (id === this.focusedId) { return false; }
+    this.focusedId = id;
+    return true;
+  }
+
+  getFocusedTest(): string | undefined {
+    return this.focusedId;
+  }
+
+  /** The values a file shows, or undefined when it shows none. */
+  getValueSource(filePath: string): ValueSource | undefined {
+    if (this.scratch && pathsEqual(this.scratch.filePath, filePath)) { return this.scratch.source; }
+    return this.focusedId === undefined ? undefined : this.buckets.get(this.focusedId);
+  }
+
+  /** Paints one editor: the scratch result into its scratch file, the focused test into any other. */
+  paint(editor: vscode.TextEditor): void {
     this.clearDecorations(editor);
 
     const config = vscode.workspace.getConfiguration('alchemist');
     const filePath = editor.document.uri.fsPath;
+    const scratch = this.scratch && pathsEqual(this.scratch.filePath, filePath) ? this.scratch : undefined;
+    const source = this.getValueSource(filePath);
 
-    // A test run shows its coverage through the Test Explorer (TestRun.addCoverage), so the custom
-    // gutter would paint it twice. A scratch run has no test run: the custom gutter is all it gets.
-    const v2CoverageActive = result.mode === 'test' && !!(result.coverageV2 && result.coverageV2.length > 0);
-
-    // Apply gutter coverage (legacy/v1 path only)
-    if (config.get<boolean>('showGutterCoverage', true) && !v2CoverageActive) {
-      this.applyCoverageGutters(editor, result.coverage, filePath, workspacePath);
-    } else if (v2CoverageActive) {
-      // Clear any leftover custom gutter decorations from a prior v1 run so
-      // the editor doesn't render both custom SVGs and VS Code-native gutter.
-      editor.setDecorations(this.coveredDecorationType, []);
-      editor.setDecorations(this.uncoveredDecorationType, []);
-    }
-
-    // Apply dimming for uncovered lines (still keyed off legacy CoverageEntry)
-    if (config.get<boolean>('dimUncoveredLines', true) && !v2CoverageActive) {
-      this.applyDimming(editor, result.coverage, filePath, workspacePath);
-    }
-
-    // Apply inline error messages from test failures. Inline error decoration
-    // continues to land at result.tests[i].alSourceLine, which T6 populated
-    // from the deepest user-frame in the v2 stack — so v2 gets correct
-    // positions without changes here.
-    if (config.get<boolean>('showInlineMessages', true)) {
-      this.applyInlineErrors(editor, result);
-      this.applyInlineMessages(editor, result, workspacePath);
-    }
-
-    // Captured variable values:
-    // - v1 (no protocolVersion / undefined): top-level result.capturedValues holds the union.
-    // - v2 (protocolVersion === 2): per-test arrays live on result.tests[i].capturedValues
-    //   and use the v2 shape (objectName instead of sourceFile, value: unknown).
-    //   We flatten + translate to v1 shape so applyInlineCapturedValues and the
-    //   hover union path stay backward-compatible.
-    //
-    // Per-test scoping (Plan E2.1): Cursor-driven selection via `setActiveTest` +
-    // streaming wiring via `setCapturedValuesForTest` now drive the Test-Explorer path
-    // and save-triggered path equally. The LEGACY_SCOPE_KEY union bucket remains as
-    // the safety-net fallback when neither active test nor streaming context resolves.
-    let captured: CapturedValue[];
-    if (result.protocolVersion === 2) {
-      captured = result.tests.flatMap(t =>
-        (t.capturedValues ?? []).map(cv => v2ToV1Captured(cv, t.alSourceFile))
-      );
-    } else {
-      captured = result.capturedValues;
-    }
-
-    // AL.Runner >= 2.7.0 sends a per-statement table; it is the only source of
-    // capture positions. Older runners are refused at install time
-    // (MIN_AL_RUNNER_VERSION) and render no captures rather than guessed ones.
-    this.coverageModel = result.coverageV2
-      ? CoverageModel.fromFileCoverage(result.coverageV2, workspacePath)
-      : undefined;
-    stats.statementsAvailable = this.coverageModel?.hasStatements ?? false;
-
-    if (config.get<boolean>('showHitCounts', true) && this.coverageModel !== undefined) {
-      this.applyHitCounts(editor, this.coverageModel, filePath);
-    }
-
-    this.capturedValuesByTest.set(LEGACY_SCOPE_KEY, captured);
-    stats.captureCount = captured.length;
-    if (config.get<boolean>('showCapturedValues', true) && captured.length > 0 && this.coverageModel !== undefined) {
-      const inlineStats = this.applyInlineCapturedValues(editor, captured, this.coverageModel, workspacePath);
-      stats.capturesForActiveFile = inlineStats.capturesForActiveFile;
-      stats.coverageMatched = inlineStats.coverageMatched;
-      stats.inlineDecorationsPainted = inlineStats.inlineDecorationsPainted;
-      if (inlineStats.capturesForActiveFile === 0) {
-        stats.sampleCaptureSourceFile = captured[0].sourceFile;
+    // A test run shows its coverage through the Test Explorer, so the custom gutter and the dimming are scratch only.
+    if (scratch) {
+      if (config.get<boolean>('showGutterCoverage', true)) {
+        this.applyCoverageGutters(editor, scratch.result.coverage, filePath, scratch.wsPath);
+      }
+      if (config.get<boolean>('dimUncoveredLines', true)) {
+        this.applyDimming(editor, scratch.result.coverage, filePath, scratch.wsPath);
       }
     }
-    return stats;
+
+    if (config.get<boolean>('showInlineMessages', true)) {
+      this.applyFailureMarks(editor, scratch ? this.scratchFailures(scratch.result) : this.bucketFailures(filePath));
+      if (scratch) { this.applyInlineMessages(editor, scratch.result, scratch.wsPath); }
+    }
+
+    if (config.get<boolean>('showHitCounts', true)) {
+      // Counts cover every test of a run, so a file no focused test reached still shows the newest ones.
+      const index = source?.model.forFile(filePath)
+        ?? (scratch ? undefined : this.getBuckets().reverse().map(b => b.model.forFile(filePath)).find(i => i));
+      this.applyHitCounts(editor, index);
+    }
+
+    if (source && config.get<boolean>('showCapturedValues', true)) {
+      this.applyInlineCapturedValues(editor, source.captures, source.model);
+    }
   }
 
   clearDecorations(editor: vscode.TextEditor): void {
@@ -320,66 +310,14 @@ export class DecorationManager {
     editor.setDecorations(this.hitCountDecorationType, []);
   }
 
+  /** Clear Results: every visible editor, every bucket, the scratch result and the focus. */
   clearAll(): void {
     for (const editor of vscode.window.visibleTextEditors) {
       this.clearDecorations(editor);
     }
-    this.coverageModel = undefined;
-  }
-
-  /**
-   * Returns captured values for hover/inline display.
-   *
-   * - When an active test is set (cursor-driven via setActiveTest from
-   *   extension.ts, or most-recent streaming test from handleStreamingEvent),
-   *   returns ONLY that test's captures.
-   * - When no active test, returns the union across all tests (preserves
-   *   pre-v2 "show all captures" behaviour).
-   * - Both applyResults and streaming clients populate this map:
-   *   applyResults via LEGACY_SCOPE_KEY union bucket; v2 streaming via
-   *   setCapturedValuesForTest(testName, ...) per-test wiring.
-   */
-  getCapturedValues(): CapturedValue[] {
-    if (this.activeTestName !== undefined) {
-      return this.capturedValuesByTest.get(this.activeTestName) ?? [];
-    }
-    const all: CapturedValue[] = [];
-    for (const arr of this.capturedValuesByTest.values()) {
-      for (const cv of arr) { all.push(cv); }
-    }
-    return all;
-  }
-
-  /**
-   * Statement index for the most recent run, or undefined when none landed.
-   * The hover provider reads positions and hit counts from here.
-   */
-  getCoverageModel(): CoverageModel | undefined {
-    return this.coverageModel;
-  }
-
-  /**
-   * Record per-test captured values from a v2 streaming TestEvent.
-   * Called by TestController.handleStreamingEvent (v2 streaming path).
-   */
-  setCapturedValuesForTest(testName: string, values: CapturedValue[]): void {
-    this.capturedValuesByTest.set(testName, values);
-  }
-
-  /**
-   * Set which test's captured values to display in editor decorations.
-   * Pass `undefined` to fall back to the union (show-all) view.
-   * Caller is responsible for re-triggering applyResults / applyInlineCapturedValues
-   * to refresh visible decorations.
-   */
-  setActiveTest(testName: string | undefined): void {
-    this.activeTestName = testName;
-  }
-
-  /** Clear all per-test scope (e.g. when starting a new test run). */
-  clearCapturedValueScopes(): void {
-    this.capturedValuesByTest.clear();
-    this.activeTestName = undefined;
+    this.buckets.clear();
+    this.scratch = undefined;
+    this.focusedId = undefined;
   }
 
   private applyCoverageGutters(editor: vscode.TextEditor, coverage: CoverageEntry[], filePath: string, workspacePath: string): void {
@@ -427,46 +365,43 @@ export class DecorationManager {
     editor.setDecorations(this.dimmedDecorationType, dimmed);
   }
 
-  private applyInlineErrors(editor: vscode.TextEditor, result: ExecutionResult): void {
-    // Parse AL line references from stderr and test failure messages
-    const errorDecorations: vscode.DecorationOptions[] = [];
-    const alLineRegex = /\[AL line ~?(\d+) in (\w+)\]/;
-
-    for (const test of result.tests) {
-      if (test.status === 'failed' && test.message) {
-        let lineNumber: number | undefined;
-
-        // Prefer alSourceLine from JSON output (exact mapping)
-        if (test.alSourceLine !== undefined) {
-          lineNumber = test.alSourceLine - 1; // Convert to 0-based
-        } else {
-          // Fallback: parse from stack trace
-          const fullText = [test.message, test.stackTrace || ''].join('\n');
-          const match = fullText.match(alLineRegex);
-          if (match) {
-            lineNumber = parseInt(match[1], 10) - 1;
-          }
-        }
-
-        if (lineNumber !== undefined && lineNumber >= 0 && lineNumber < editor.document.lineCount) {
-          // Use column for precise positioning if available
-          const col = test.alSourceColumn !== undefined ? test.alSourceColumn - 1 : 0;
-          const startPos = new vscode.Position(lineNumber, col);
-          const range = new vscode.Range(startPos, editor.document.lineAt(lineNumber).range.end);
-          errorDecorations.push({
-            range,
-            renderOptions: {
-              after: { contentText: `  \u2717 ${test.message}` },
-            },
-          });
-
-          // Also set red gutter for this line
-          editor.setDecorations(this.errorLineDecorationType, [{ range: new vscode.Range(lineNumber, 0, lineNumber, 0) }]);
-        }
-      }
+  /** The mark of every failed test that belongs in this file: where the runner said, else on its procedure line. */
+  private bucketFailures(filePath: string): FailureMark[] {
+    const marks: FailureMark[] = [];
+    for (const b of this.buckets.values()) {
+      if (!b.failed) { continue; }
+      const at = b.failure
+        ? { file: b.failure.file, line: b.failure.line - 1, column: (b.failure.column ?? 1) - 1 }
+        : { file: b.declaration.file, line: b.declaration.procedureLine, column: 0 };
+      if (pathsEqual(at.file, filePath)) { marks.push({ line: at.line, column: at.column, message: b.message ?? 'Test failed' }); }
     }
+    return marks;
+  }
 
-    editor.setDecorations(this.errorMessageDecorationType, errorDecorations);
+  /** A scratch failure is marked on the line the runner gave; one with no line is not marked. */
+  private scratchFailures(result: ExecutionResult): FailureMark[] {
+    const marks: FailureMark[] = [];
+    for (const t of result.tests) {
+      if (t.status !== 'failed' || !t.message || t.alSourceLine === undefined) { continue; }
+      marks.push({ line: t.alSourceLine - 1, column: (t.alSourceColumn ?? 1) - 1, message: t.message });
+    }
+    return marks;
+  }
+
+  private applyFailureMarks(editor: vscode.TextEditor, marks: FailureMark[]): void {
+    const texts: vscode.DecorationOptions[] = [];
+    const gutters: vscode.DecorationOptions[] = [];
+    for (const m of marks) {
+      if (m.line < 0 || m.line >= editor.document.lineCount) { continue; }
+      texts.push({
+        range: new vscode.Range(new vscode.Position(m.line, m.column), editor.document.lineAt(m.line).range.end),
+        renderOptions: { after: { contentText: `  \u2717 ${m.message}` } },
+      });
+      gutters.push({ range: new vscode.Range(m.line, 0, m.line, 0) });
+    }
+    // One call per type: a second call would replace the ranges of the first.
+    editor.setDecorations(this.errorLineDecorationType, gutters);
+    editor.setDecorations(this.errorMessageDecorationType, texts);
   }
 
   /** Each message goes on the line of the statement that sent it; one it cannot place is not shown inline. */
@@ -503,28 +438,12 @@ export class DecorationManager {
     editor.setDecorations(this.messageDecorationType, messageDecorations);
   }
 
-  private applyInlineCapturedValues(
-    editor: vscode.TextEditor,
-    capturedValues: CapturedValue[],
-    model: CoverageModel,
-    workspacePath: string,
-  ): InlineRenderStats {
-    const stats: InlineRenderStats = { capturesForActiveFile: 0, coverageMatched: false, inlineDecorationsPainted: 0 };
-    if (capturedValues.length === 0) return stats;
-
+  /** Places the captures of this file by their statement, read through the model they came with. */
+  private applyInlineCapturedValues(editor: vscode.TextEditor, capturedValues: CapturedValue[], model: CoverageModel): void {
     const filePath = editor.document.uri.fsPath;
-    const filePathNorm = path.normalize(filePath).toLowerCase();
-    const fileValues = capturedValues.filter(cv => {
-      if (!cv.sourceFile) return false;
-      const resolved = path.resolve(workspacePath, cv.sourceFile);
-      return path.normalize(resolved).toLowerCase() === filePathNorm;
-    });
-    stats.capturesForActiveFile = fileValues.length;
-    if (fileValues.length === 0) return stats;
-
+    const fileValues = capturedValues.filter(cv => cv.sourceFile && pathsEqual(cv.sourceFile, filePath));
     const index = model.forFile(filePath);
-    if (!index) return stats;
-    stats.coverageMatched = true;
+    if (fileValues.length === 0 || !index) return;
 
     // Group by (statementId, lowercased variable), preserving the ordered
     // series so loops render compactly via formatCaptureGroup. Grouping is
@@ -564,8 +483,6 @@ export class DecorationManager {
     }
 
     editor.setDecorations(this.capturedValueDecorationType, decorations);
-    stats.inlineDecorationsPainted = decorations.length;
-    return stats;
   }
 
   /**
@@ -576,12 +493,9 @@ export class DecorationManager {
    * N is the MAX across the line's statements, not the sum: three statements
    * on one line each hit once means the line ran once.
    */
-  private applyHitCounts(editor: vscode.TextEditor, model: CoverageModel, filePath: string): void {
-    const index = model.forFile(filePath);
-    if (!index) { editor.setDecorations(this.hitCountDecorationType, []); return; }
-
+  private applyHitCounts(editor: vscode.TextEditor, index: FileStatementIndex | undefined): void {
     const decorations: vscode.DecorationOptions[] = [];
-    for (const [line, hits] of index.lineRollup()) {
+    for (const [line, hits] of index?.lineRollup() ?? []) {
       if (hits <= 1) continue;
       const lineIndex = line - 1;
       if (lineIndex < 0 || lineIndex >= editor.document.lineCount) continue;
@@ -760,6 +674,5 @@ export class DecorationManager {
     if (this.flashTimeout) {
       clearTimeout(this.flashTimeout);
     }
-    this.coverageModel = undefined;
   }
 }

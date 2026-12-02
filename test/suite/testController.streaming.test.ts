@@ -2,7 +2,8 @@ import * as vscode from 'vscode';
 import * as assert from 'assert';
 import * as fs from 'fs';
 import * as path from 'path';
-import { AlchemistTestController, RunListener } from '../../src/testing/testController';
+import { AlchemistTestController, RunListener, testItemId } from '../../src/testing/testController';
+import { TestBucket } from '../../src/editor/decorations';
 import { ExecutionEngine, RunTestsRequest, ExecuteScratchRequest } from '../../src/execution/executionEngine';
 import { ExecutionResult } from '../../src/runner/outputParser';
 import { TestEvent, FileCoverage as ProtoFileCoverage } from '../../src/execution/protocolV2Types';
@@ -61,7 +62,6 @@ function makeEmpty(overrides: Partial<ExecutionResult> = {}): ExecutionResult {
     capturedValues: [],
     cached: false,
     iterations: [],
-    protocolVersion: 2,
     ...overrides,
   };
 }
@@ -374,9 +374,8 @@ suite('TestController streaming (v2)', () => {
     assert.strictEqual((controller as any).updateFromResult, undefined);
   });
 
-  test('a result without protocolVersion is not replayed from result.tests', async () => {
+  test('a result is not replayed from result.tests', async () => {
     const summary = makeEmpty({
-      protocolVersion: undefined,
       tests: [{ name: 'ComputeDoubles', status: 'passed', durationMs: 8, message: undefined, stackTrace: undefined, alSourceLine: undefined, alSourceColumn: undefined }],
     });
     const engine = new StubEngine([[], []], [summary, summary]);
@@ -507,16 +506,6 @@ suite('TestController streaming (v2)', () => {
         assert.ok(fs.statSync(p).isDirectory(), `expected an existing directory, got ${p}`);
       }
     }
-  });
-
-  test('setDecorationManager seam exists (used by T10)', async () => {
-    const engine = new StubEngine([[]], [makeEmpty()]);
-    const { controller } = await makeController(engine);
-    // The seam need not do anything yet; it just needs to exist so T10
-    // can wire DecorationManager.
-    assert.strictEqual(typeof (controller as any).setDecorationManager, 'function');
-    // Calling with a stub object should not throw.
-    (controller as any).setDecorationManager({ applyResults: () => {} });
   });
 
   // C1: cancellation mid-loop. The first app's runTests fires the cancel,
@@ -694,64 +683,7 @@ suite('TestController streaming (v2)', () => {
     assert.strictEqual(run1.passedCalls.length, 1);
   });
 
-  test('per-test capturedValues route to DecorationManager when set (T10)', async () => {
-    // Build a fake DecorationManager with spy methods to track calls.
-    const dmCalls: { method: string; args: any[] }[] = [];
-    const fakeDm: any = {
-      clearCapturedValueScopes: () => dmCalls.push({ method: 'clear', args: [] }),
-      setCapturedValuesForTest: (name: string, values: any[]) =>
-        dmCalls.push({ method: 'set', args: [name, values] }),
-      setActiveTest: (name: string | undefined) =>
-        dmCalls.push({ method: 'setActive', args: [name] }),
-    };
-
-    const engine = new StubEngine(
-      [
-        [],
-        [
-          {
-            type: 'test',
-            codeunit: 50100, method: 'ComputeDoubles', name: 'Codeunit50100.ComputeDoubles',
-            status: 'pass',
-            durationMs: 12,
-            capturedValues: [
-              {
-                scopeName: 'local',
-                objectName: 'Test.al',
-                variableName: 'result',
-                value: '42',
-                statementId: 0,
-              },
-            ],
-          },
-        ],
-      ],
-      [makeEmpty(), makeEmpty()],
-    );
-    const { controller, mockController } = await makeController(engine);
-
-    // Wire the fake DecorationManager.
-    controller.setDecorationManager(fakeDm);
-
-    const tokenSrc = new vscode.CancellationTokenSource();
-    await triggerRun(mockController, new vscode.TestRunRequest(), tokenSrc.token);
-
-    // Verify clearCapturedValueScopes was called once at the start of the run.
-    const clearCalls = dmCalls.filter(c => c.method === 'clear');
-    assert.strictEqual(clearCalls.length, 1, 'clearCapturedValueScopes should be called once per run');
-
-    // Verify setCapturedValuesForTest was called with the right test name and values.
-    const setCalls = dmCalls.filter(c => c.method === 'set');
-    assert.strictEqual(setCalls.length, 1, 'setCapturedValuesForTest should be called once');
-    assert.strictEqual(setCalls[0].args[0], 'ComputeDoubles', 'should record values for the correct test');
-    assert.strictEqual(setCalls[0].args[1].length, 1, 'should have one captured value');
-    const v1Value = setCalls[0].args[1][0];
-    assert.strictEqual(v1Value.variableName, 'result');
-    assert.strictEqual(v1Value.value, '42');
-    assert.strictEqual(v1Value.scopeName, 'local');
-  });
-
-  test('handleStreamingEvent skips DecorationManager when manager not set', async () => {
+  test('a run with no decoration sink still reports its tests', async () => {
     const engine = new StubEngine(
       [
         [],
@@ -791,135 +723,182 @@ suite('TestController streaming (v2)', () => {
     assert.strictEqual(run.passedCalls[0].item.label, 'ComputeDoubles');
   });
 
-  // Option A heuristic: setActiveTest fires on every streaming `test` event
-  // (matched to a known test item) so the most-recent test becomes the
-  // visible scope at run end. The test drives multiple events and asserts
-  // call order + that the last call wins. Only events whose `name` matches
-  // an item in the discovered tree drive setActive — phantom tests are
-  // dropped at the same gate that drops them from run.passed/failed.
-  test('setActiveTest fires on each streaming event; last test wins (Option A)', async () => {
-    const dmCalls: { method: string; args: any[] }[] = [];
-    const fakeDm: any = {
-      clearCapturedValueScopes: () => dmCalls.push({ method: 'clear', args: [] }),
-      setCapturedValuesForTest: (name: string, values: any[]) =>
-        dmCalls.push({ method: 'set', args: [name, values] }),
-      setActiveTest: (name: string | undefined) =>
-        dmCalls.push({ method: 'setActive', args: [name] }),
-    };
+});
 
-    // Use known test item names from the multi-app fixture
-    // (ComputeDoubles, ComputeZero). Drive ComputeDoubles first, then
-    // ComputeZero (with captures, and with no captures to prove
-    // setActive fires regardless of capture presence), then
-    // ComputeDoubles again to prove repeat-name events also drive
-    // setActive (LRU-style).
-    const events: TestEvent[] = [
-      { type: 'test', codeunit: 50100, method: 'ComputeDoubles', name: 'Codeunit50100.ComputeDoubles', status: 'pass', durationMs: 1 },
-      {
-        type: 'test',
-        codeunit: 50100, method: 'ComputeZero', name: 'Codeunit50100.ComputeZero',
-        status: 'fail',
-        durationMs: 2,
-        message: 'boom',
-        capturedValues: [
-          { scopeName: 'local', objectName: 'Test.al', variableName: 'x', value: '0', statementId: 0 },
-        ],
-      },
-      { type: 'test', codeunit: 50100, method: 'ComputeDoubles', name: 'Codeunit50100.ComputeDoubles', status: 'pass', durationMs: 3 },
-    ];
-    // Two apps in the fixture; events fire on the test-owning app's
-    // iteration (slot 1, MainApp.Test) so resolveTestItemByName can
-    // find them via currentAppId scope.
-    const engine = new StubEngine([[], events], [makeEmpty(), makeEmpty()]);
-    const { controller, mockController } = await makeController(engine);
-    controller.setDecorationManager(fakeDm);
+suite('TestController: value buckets', () => {
+  const TEST_APP = '22222222-2222-2222-2222-222222222222';
+  const TEST_APP_PATH = path.join(FIX, 'multi-app', 'MainApp.Test');
+  const TEST_FILE = path.join(TEST_APP_PATH, 'src', 'SomeTest.Codeunit.al');
+  const LIB_FILE = path.join(FIX, 'multi-app', 'MainApp', 'src', 'SomeCodeunit.Codeunit.al');
+  const coverage: ProtoFileCoverage[] = [
+    { file: LIB_FILE.replace(/\\/g, '/'), statements: [{ id: 7, scope: 'Compute', line: 9, column: 9, hits: 2 }] },
+  ];
+  const loop = { id: 0, scope: 'Compute', file: LIB_FILE, line: 8, endLine: 10, iterationCount: 1, iterations: [{ index: 1, statements: [7], lines: [9] }] };
+  const doubles: TestEvent = {
+    type: 'test', codeunit: 50100, method: 'ComputeDoubles', name: 'Codeunit50100.ComputeDoubles', status: 'pass', durationMs: 1,
+    capturedValues: [{ scopeName: 'Compute', alSourceFile: LIB_FILE.replace(/\\/g, '/'), variableName: 'n', value: 6, statementId: 7, loop: 0, iteration: 1 }],
+    loops: [loop],
+  };
+  const zero: TestEvent = {
+    type: 'test', codeunit: 50100, method: 'ComputeZero', name: 'Codeunit50100.ComputeZero', status: 'fail', durationMs: 2, message: 'expected 0',
+  };
 
-    const tokenSrc = new vscode.CancellationTokenSource();
-    await triggerRun(mockController, new vscode.TestRunRequest(), tokenSrc.token);
+  /** Runs every app; the test app streams `events`. Returns the buckets the sink was handed, and every other call on it. */
+  async function bucketsOf(events: TestEvent[], summary: ExecutionResult = makeEmpty({ coverageV2: coverage })) {
+    const buckets: TestBucket[] = [];
+    const otherCalls: string[] = [];
+    const sink: any = new Proxy({ setTestValues: (b: TestBucket) => { buckets.push(b); } }, {
+      get: (target: any, prop: string) => target[prop] ?? (() => { otherCalls.push(prop); }),
+    });
+    const engine = new StubEngine([[], events], [makeEmpty(), summary]);
+    const made = await makeController(engine);
+    made.controller.setDecorationManager(sink);
+    await triggerRun(made.mockController, new vscode.TestRunRequest(), new vscode.CancellationTokenSource().token);
+    return { buckets, otherCalls, ...made };
+  }
 
-    // Expect three setActive calls — one per event — in declared order.
-    const setActiveCalls = dmCalls.filter(c => c.method === 'setActive');
-    assert.strictEqual(setActiveCalls.length, 3,
-      `expected 3 setActive calls (one per streaming test event); got ${setActiveCalls.length}`);
-    assert.strictEqual(setActiveCalls[0].args[0], 'ComputeDoubles');
-    assert.strictEqual(setActiveCalls[1].args[0], 'ComputeZero');
-    assert.strictEqual(setActiveCalls[2].args[0], 'ComputeDoubles');
-
-    // The last call MUST be for the most-recent test — Option A's core
-    // guarantee: at run end, the most-recent streaming test is the
-    // active scope so its captures are what shows.
-    const lastSetActive = setActiveCalls[setActiveCalls.length - 1];
-    assert.strictEqual(lastSetActive.args[0], 'ComputeDoubles',
-      'last setActiveTest call must be for the third (most-recent) test event');
-
-    // Verify clear was called once at run start (resets activeTestName).
-    const clearCalls = dmCalls.filter(c => c.method === 'clear');
-    assert.strictEqual(clearCalls.length, 1,
-      'clearCapturedValueScopes should fire exactly once per run');
-    // And clear preceded all setActive calls.
-    const clearIdx = dmCalls.findIndex(c => c.method === 'clear');
-    const firstSetActiveIdx = dmCalls.findIndex(c => c.method === 'setActive');
-    assert.ok(clearIdx < firstSetActiveIdx,
-      'clear must fire before any setActiveTest call');
+  test('every test line of the app result becomes a bucket keyed by its item id', async () => {
+    const { buckets, controller } = await bucketsOf([doubles, zero]);
+    assert.deepStrictEqual(buckets.map(b => b.id), [
+      testItemId(TEST_APP, 50100, 'ComputeDoubles'),
+      testItemId(TEST_APP, 50100, 'ComputeZero'),
+    ]);
+    assert.deepStrictEqual(buckets.map(b => b.label), ['ComputeDoubles', 'ComputeZero']);
+    for (const b of buckets) { assert.ok(controller.getTestItemsById().has(b.id), b.id); }
   });
 
-  // Defensive: an event for a name not in the discovered tree must not
-  // drive setActiveTest (the same gate that drops it from run.passed).
-  test('streaming event for unknown test name does NOT fire setActiveTest', async () => {
-    const dmCalls: { method: string; args: any[] }[] = [];
-    const fakeDm: any = {
-      clearCapturedValueScopes: () => dmCalls.push({ method: 'clear', args: [] }),
-      setCapturedValuesForTest: (name: string, values: any[]) =>
-        dmCalls.push({ method: 'set', args: [name, values] }),
-      setActiveTest: (name: string | undefined) =>
-        dmCalls.push({ method: 'setActive', args: [name] }),
-    };
-
-    const events: TestEvent[] = [
-      { type: 'test', codeunit: 50100, method: 'NotInTree', name: 'Codeunit50100.NotInTree', status: 'pass', durationMs: 1 },
-      { type: 'test', codeunit: 50100, method: 'ComputeDoubles', name: 'Codeunit50100.ComputeDoubles', status: 'pass', durationMs: 2 },
-    ];
-    // Events on the test-owning app's iteration (slot 1).
-    const engine = new StubEngine([[], events], [makeEmpty(), makeEmpty()]);
-    const { controller, mockController } = await makeController(engine);
-    controller.setDecorationManager(fakeDm);
-
-    const tokenSrc = new vscode.CancellationTokenSource();
-    await triggerRun(mockController, new vscode.TestRunRequest(), tokenSrc.token);
-
-    const setActiveCalls = dmCalls.filter(c => c.method === 'setActive');
-    assert.strictEqual(setActiveCalls.length, 1,
-      'only the recognised test should drive setActiveTest');
-    assert.strictEqual(setActiveCalls[0].args[0], 'ComputeDoubles');
+  test('a bucket carries captures with absolute files, loops, the app folder and the model of its result', async () => {
+    const { buckets } = await bucketsOf([doubles, zero]);
+    const [b] = buckets;
+    assert.strictEqual(b.appPath, TEST_APP_PATH);
+    assert.deepStrictEqual(b.captures, [
+      { scopeName: 'Compute', sourceFile: path.resolve(LIB_FILE), variableName: 'n', value: '6', statementId: 7 },
+    ]);
+    assert.strictEqual(b.loops.length, 1);
+    assert.strictEqual(b.loops[0].loopId, '0', 'no id prefix: a bucket holds one test');
+    assert.strictEqual(b.loops[0].steps[0].capturedValues[0].value, '6');
+    assert.strictEqual(b.model.forFile(LIB_FILE)!.lookup('Compute', 7)!.line, 9);
+    assert.strictEqual(buckets[1].model, b.model, 'the tests of one result share its statement index');
+    assert.deepStrictEqual(buckets[1].captures, []);
+    assert.deepStrictEqual(buckets[1].loops, []);
   });
 
-  test('setActiveTest is NOT fired on non-test events (no spurious activations)', async () => {
-    // Defensive: handleStreamingEvent early-returns on event.type !== 'test'.
-    // Ensure that contract holds — only 'test' events should drive setActive.
-    const dmCalls: { method: string; args: any[] }[] = [];
-    const fakeDm: any = {
-      clearCapturedValueScopes: () => dmCalls.push({ method: 'clear', args: [] }),
-      setCapturedValuesForTest: (name: string, values: any[]) =>
-        dmCalls.push({ method: 'set', args: [name, values] }),
-      setActiveTest: (name: string | undefined) =>
-        dmCalls.push({ method: 'setActive', args: [name] }),
-    };
+  test('a capture file relative to the app folder is stored absolute', async () => {
+    const ev: TestEvent = { ...doubles, loops: undefined, capturedValues: [{ scopeName: 'S', alSourceFile: 'src/SomeTest.Codeunit.al', variableName: 'x', value: 'v', statementId: 1 }] };
+    const { buckets } = await bucketsOf([ev]);
+    assert.strictEqual(buckets[0].captures[0].sourceFile, TEST_FILE);
+  });
 
-    const events: TestEvent[] = [
-      { type: 'test', codeunit: 50100, method: 'ComputeDoubles', name: 'Codeunit50100.ComputeDoubles', status: 'pass', durationMs: 1 },
-    ];
-    // Events on the test-owning app's iteration (slot 1).
-    const engine = new StubEngine([[], events], [makeEmpty(), makeEmpty()]);
+  test('a capture with no file keeps none', async () => {
+    const ev: TestEvent = { ...doubles, loops: undefined, capturedValues: [{ scopeName: 'S', variableName: 'x', value: 'v', statementId: 1 }] };
+    const { buckets } = await bucketsOf([ev]);
+    assert.strictEqual(buckets[0].captures[0].sourceFile, '');
+  });
+
+  test('the declaration is the test file and its procedure line', async () => {
+    const { buckets } = await bucketsOf([doubles, zero]);
+    assert.deepStrictEqual(buckets[0].declaration, { file: TEST_FILE, procedureLine: 9 });
+    // ComputeZero has an attribute between [Test] and the procedure.
+    assert.deepStrictEqual(buckets[1].declaration, { file: TEST_FILE, procedureLine: 21 });
+  });
+
+  test('failed and message come from the test line', async () => {
+    const { buckets } = await bucketsOf([doubles, zero]);
+    assert.deepStrictEqual(buckets.map(b => [b.failed, b.message]), [[false, undefined], [true, 'expected 0']]);
+  });
+
+  test('a test that was not run is not a failure', async () => {
+    const { buckets } = await bucketsOf([{ ...zero, status: 'error', notRun: true, message: 'NotRun: x' }]);
+    assert.strictEqual(buckets[0].failed, false);
+  });
+
+  test('a test that errored is a failure', async () => {
+    const { buckets } = await bucketsOf([{ ...zero, status: 'error' }]);
+    assert.strictEqual(buckets[0].failed, true);
+  });
+
+  test('the failure position is kept when the runner sent file and line', async () => {
+    const { buckets } = await bucketsOf([{ ...zero, alSourceFile: 'src/SomeTest.Codeunit.al', alSourceLine: 26, alSourceColumn: 9 }]);
+    assert.deepStrictEqual(buckets[0].failure, { file: TEST_FILE, line: 26, column: 9 });
+  });
+
+  test('a line without a file, or a file without a line, is no failure position', async () => {
+    const { buckets } = await bucketsOf([
+      { ...zero, alSourceLine: 26 },
+      { ...zero, method: 'ComputeDoubles', alSourceFile: 'src/SomeTest.Codeunit.al' },
+    ]);
+    assert.deepStrictEqual(buckets.map(b => b.failure), [undefined, undefined]);
+  });
+
+  test('a test line with no item in the tree gets no bucket', async () => {
+    const { buckets } = await bucketsOf([{ ...doubles, method: 'NotInTree' }, zero]);
+    assert.deepStrictEqual(buckets.map(b => b.label), ['ComputeZero']);
+  });
+
+  test('streaming sets no active test: the sink is only handed buckets', async () => {
+    const { otherCalls } = await bucketsOf([doubles, zero]);
+    assert.deepStrictEqual(otherCalls, []);
+  });
+
+  test('buckets are handed over when the app result lands, not per test line', async () => {
+    const buckets: TestBucket[] = [];
+    const engine = new StubEngine([[], [doubles]], [makeEmpty(), makeEmpty({ coverageV2: coverage })]);
     const { controller, mockController } = await makeController(engine);
-    controller.setDecorationManager(fakeDm);
+    controller.setDecorationManager({ setTestValues: b => { buckets.push(b); } });
+    const original = engine.runTests.bind(engine);
+    const seenWhileStreaming: number[] = [];
+    engine.runTests = async (req, onTest) => original(req, e => { onTest?.(e); seenWhileStreaming.push(buckets.length); });
+    await triggerRun(mockController, new vscode.TestRunRequest(), new vscode.CancellationTokenSource().token);
+    assert.deepStrictEqual(seenWhileStreaming, [0]);
+    assert.strictEqual(buckets.length, 1);
+  });
 
-    const tokenSrc = new vscode.CancellationTokenSource();
-    await triggerRun(mockController, new vscode.TestRunRequest(), tokenSrc.token);
+  test('a run where nothing was affected hands over no bucket', async () => {
+    const nothing = makeEmpty({ coverageV2: coverage, summary: { passed: 0, failed: 0, errors: 0, total: 0, affected: { ran: 0, skipped: 2, skippedFailing: 0 } } });
+    const { buckets } = await bucketsOf([], nothing);
+    assert.deepStrictEqual(buckets, []);
+  });
 
-    const setActiveCalls = dmCalls.filter(c => c.method === 'setActive');
-    assert.strictEqual(setActiveCalls.length, 1,
-      'exactly one setActive call expected for the single test event');
-    assert.strictEqual(setActiveCalls[0].args[0], 'ComputeDoubles');
+  test('a result with no coverage table still hands over its buckets', async () => {
+    const { buckets } = await bucketsOf([zero], makeEmpty());
+    assert.strictEqual(buckets.length, 1);
+    assert.strictEqual(buckets[0].model.hasStatements, false);
+  });
+
+  test('the bucket and the listener carry the app that ran, whatever editor is active', async () => {
+    const buckets: TestBucket[] = [];
+    const apps: Array<string | undefined> = [];
+    const engine = new StubEngine([[], [doubles]], [makeEmpty(), makeEmpty({ coverageV2: coverage })]);
+    const { controller, mockController } = await makeController(engine, { onResult: (_r, app) => apps.push(app?.name) });
+    controller.setDecorationManager({ setTestValues: b => { buckets.push(b); } });
+    const original = vscode.window.activeTextEditor;
+    // The active editor shows a file of the other app.
+    (vscode.window as any).activeTextEditor = { document: { uri: vscode.Uri.file(LIB_FILE), fileName: LIB_FILE, languageId: 'al' } };
+    try {
+      await triggerRun(mockController, new vscode.TestRunRequest(), new vscode.CancellationTokenSource().token);
+    } finally {
+      (vscode.window as any).activeTextEditor = original;
+    }
+    assert.deepStrictEqual(apps, ['MainApp', 'MainApp.Test']);
+    assert.strictEqual(buckets[0].id, testItemId(TEST_APP, 50100, 'ComputeDoubles'));
+    assert.strictEqual(buckets[0].appPath, TEST_APP_PATH);
+  });
+
+  test('without a workspace model a test line resolves by codeunit and method, against the workspace folder', async () => {
+    const buckets: TestBucket[] = [];
+    const model = new WorkspaceModel([path.join(FIX, 'multi-app')]);
+    await model.scan();
+    const engine = new StubEngine([[doubles]], [makeEmpty({ coverageV2: coverage })]);
+    const controller = new AlchemistTestController(() => engine);
+    await controller.refreshTestsFromModel(model);
+    controller.setDecorationManager({ setTestValues: b => { buckets.push(b); } });
+    (vscode as any).workspace.workspaceFolders = [{ uri: vscode.Uri.file(TEST_APP_PATH) }];
+    try {
+      await triggerRun((controller as any).controller, new vscode.TestRunRequest(), new vscode.CancellationTokenSource().token);
+    } finally {
+      (vscode as any).workspace.workspaceFolders = [];
+    }
+    assert.deepStrictEqual(buckets.map(b => [b.id, b.appPath]), [[testItemId(TEST_APP, 50100, 'ComputeDoubles'), TEST_APP_PATH]]);
   });
 });
 
