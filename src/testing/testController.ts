@@ -86,6 +86,8 @@ export interface TestControllerDecorationSink {
 /** Told about every run, whatever started it. */
 export interface RunListener {
   onRunStart(): void;
+  /** A test reported: `done` tests of this run have so far. */
+  onProgress(done: number): void;
   /** One result per app; `app` is undefined without a workspace model. */
   onResult(result: ExecutionResult, app: AlApp | undefined): void;
   onRunEnd(cancelled: boolean): void;
@@ -372,6 +374,7 @@ export class AlchemistTestController {
     if (!item) { return; }
     // Before dispatching, so cancel cleanup does not also mark it skipped.
     reported.add(item.id);
+    this.listener.onProgress?.(reported.size);
     const outcome = classifyTest(event);
     switch (outcome.state) {
       case 'passed':

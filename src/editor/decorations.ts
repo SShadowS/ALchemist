@@ -3,7 +3,7 @@ import * as path from 'path';
 import { ExecutionResult, CoverageEntry, CapturedValue } from '../runner/outputParser';
 import { CoverageModel, FileStatementIndex } from '../execution/coverageModel';
 import { CaptureRecord, IterationData, IterationStep } from '../iteration/types';
-import { pathsEqual } from '../iteration/iterationViewSync';
+import { pathsEqual, normalizePath } from '../iteration/iterationViewSync';
 
 /** What one test did the last time it ran, keyed by its test item id. */
 export interface TestBucket {
@@ -156,6 +156,10 @@ export class DecorationManager {
   private readonly buckets = new Map<string, TestBucket>();
   private focusedId: string | undefined;
   private scratch: ScratchRun | undefined;
+  /** The files edited since their last run, by normalized path, with the stamp of the last edit. */
+  private readonly stale = new Map<string, number>();
+  /** Orders edits and run starts. */
+  private clock = 0;
 
   constructor(private readonly extensionPath: string) {
     this.coveredDecorationType = vscode.window.createTextEditorDecorationType({
@@ -256,6 +260,46 @@ export class DecorationManager {
     return [...this.buckets.values()];
   }
 
+  /** True when a test or a scratch run left something to show. */
+  hasResults(): boolean {
+    return this.buckets.size > 0 || this.scratch !== undefined;
+  }
+
+  /** A point in time to compare edits with. A run takes one when it starts. */
+  stamp(): number {
+    return ++this.clock;
+  }
+
+  /** A document was edited: its inline text is old. True when it was not stale already. */
+  markStale(filePath: string): boolean {
+    const key = normalizePath(filePath);
+    const first = !this.stale.has(key);
+    this.stale.set(key, ++this.clock);
+    return first;
+  }
+
+  /** A run that started at `startedAt` ended. The files in `folders` (a scratch run: the file itself) with no later edit are fresh again. True when any was stale. */
+  clearStale(startedAt: number, folders: readonly string[]): boolean {
+    const roots = folders.map(normalizePath);
+    let cleared = false;
+    for (const [file, editedAt] of this.stale) {
+      const inside = roots.some(root => {
+        const rel = path.relative(root, file);
+        return !rel.startsWith('..') && !path.isAbsolute(rel);
+      });
+      if (editedAt > startedAt || !inside) { continue; }
+      this.stale.delete(file);
+      cleared = true;
+    }
+    return cleared;
+  }
+
+  /** The inline text of one decoration, dimmed while its file is stale. */
+  private inline(editor: vscode.TextEditor, contentText: string): vscode.DecorationInstanceRenderOptions {
+    const stale = this.stale.has(normalizePath(editor.document.uri.fsPath));
+    return { after: { contentText, ...(stale && { color: new vscode.ThemeColor('disabledForeground') }) } };
+  }
+
   /** Sets the test whose values are painted. True when it changed. */
   setFocusedTest(id: string | undefined): boolean {
     if (id === this.focusedId) { return false; }
@@ -351,6 +395,7 @@ export class DecorationManager {
     this.buckets.clear();
     this.scratch = undefined;
     this.focusedId = undefined;
+    this.stale.clear();
   }
 
   private applyCoverageGutters(editor: vscode.TextEditor, coverage: CoverageEntry[], filePath: string, workspacePath: string): void {
@@ -428,7 +473,7 @@ export class DecorationManager {
       if (m.line < 0 || m.line >= editor.document.lineCount) { continue; }
       texts.push({
         range: new vscode.Range(new vscode.Position(m.line, m.column), editor.document.lineAt(m.line).range.end),
-        renderOptions: { after: { contentText: `  \u2717 ${m.message}` } },
+        renderOptions: this.inline(editor, `  \u2717 ${m.message}`),
       });
       gutters.push({ range: new vscode.Range(m.line, 0, m.line, 0) });
     }
@@ -469,9 +514,7 @@ export class DecorationManager {
       messageDecorations.push({
         range,
         hoverMessage,
-        renderOptions: {
-          after: { contentText: `  \u2192 ${entry.display}` },
-        },
+        renderOptions: this.inline(editor, `  \u2192 ${entry.display}`),
       });
     }
 
@@ -532,7 +575,7 @@ export class DecorationManager {
       name: head.variableName.toLowerCase(),
       option: {
         range: editor.document.lineAt(line - 1).range,
-        renderOptions: { after: { contentText: `  ${head.variableName} = ${formatCaptureGroup(series)}` } },
+        renderOptions: this.inline(editor, `  ${head.variableName} = ${formatCaptureGroup(series)}`),
       },
     }));
   }
@@ -554,7 +597,7 @@ export class DecorationManager {
       if (lineIndex < 0 || lineIndex >= editor.document.lineCount) continue;
       decorations.push({
         range: editor.document.lineAt(lineIndex).range,
-        renderOptions: { after: { contentText: `  ×${hits}` } },
+        renderOptions: this.inline(editor, `  ×${hits}`),
       });
     }
     editor.setDecorations(this.hitCountDecorationType, decorations);

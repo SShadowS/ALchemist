@@ -10,7 +10,8 @@ Planned as 1.0.0. ALchemist now runs on AL Runner 3 (the Rust rewrite) and nothi
 - `alchemist.dotnetPath` is gone. AL Runner 3 needs no .NET SDK.
 - A dependency you only have as a compiled `.app` without source cannot be run against. AL Runner 3 compiles dependencies from source.
 - The precision/fallback tier in the status bar is gone, with the tree-sitter index behind it. AL Runner now decides which tests a change affects.
-- `alchemist.showOutputOnError` is gone. The output panel never opens on its own; open it with `ALchemist: Show Output` or a click on the status bar.
+- `alchemist.showOutputOnError` is gone. The output panel never opens on its own; open it with `ALchemist: Show Output` or `Show Log` in the status bar menu.
+- A click on the status bar item opens a menu. It used to open the output panel.
 - The iteration stepper is the lens above the loop and nothing else. The four status bar items, the `⟳ 3/10` text after the loop line and the links in the hover are gone.
 - `Next Iteration` is `Alt+.` and `Previous Iteration` is `Alt+,`, in AL editors. `Ctrl+Shift+A` with Left, Right, Home and End is gone, and so are the `First Iteration` and `Last Iteration` commands: click the counter to go back to all iterations, or pick a row in the table.
 - `alchemist.showIterationStepper`, `alchemist.iterationFlashDuration` and `alchemist.iterationHoverDetail` are gone. The lens is always there, and a changed value is highlighted for 600 ms.
@@ -24,6 +25,9 @@ Planned as 1.0.0. ALchemist now runs on AL Runner 3 (the Rust rewrite) and nothi
 - `ALchemist: Stop Run` stops after the current test and keeps the runner warm. The runner is restarted only when a test does not end within 5 seconds, and a message says what that costs: the next run compiles again (about a minute).
 - The stop button of Test Results stops a run that a save, `Run Now` or the run-every-test command started, not only a run started in the Test Explorer.
 - Scratch runs show coverage gutters, dimmed lines and a coverage percentage again, from the runner's statement table.
+- `ALchemist: Focus Test...` (`Ctrl+Shift+A F`) lists the tests that reached the open file, failing first, and shows the values of the one you pick. It stays until the cursor enters another test.
+- The status bar menu: Stop (while a run is on), Run Now, Run All Tests, Focus Test, Clear Results, Show Log. With no runner it has Open Install Guide and Find AL Runner Again, which looks for the runner again without a window reload.
+- After you edit a file, its inline values, messages, hit counts and failure marks are dimmed. The dimming ends when a run of that file's app, or of an app that depends on it, ends without being stopped. A scratch file's dimming ends with its own run.
 
 ### Changed
 - A project-aware scratch file runs as a small generated app that depends on the app you pick. ALchemist writes the `app.json` next to the scratch file and removes it with the file.
@@ -31,7 +35,10 @@ Planned as 1.0.0. ALchemist now runs on AL Runner 3 (the Rust rewrite) and nothi
 - "Run Wider Scope" is now "Run Every Test of This App and Its Dependents": a full run, affected or not.
 - `Run Now` does what a save does: it saves the file if it has changes and runs the affected tests of its app and the apps that depend on it, as one test run. It used to run every test of the app a second way and replay the result into the Test Explorer. In a file outside every app it says "This file is not in an AL app."
 - One run at a time. A newer save stops the running save and runs when it has ended, and of several waiting saves only the latest runs. A save never stops or drops a run you started in the Test Explorer: it waits for it.
-- While any test run is on, the status bar shows it, also for a run started in the Test Explorer.
+- While any test run is on, the status bar shows it, also for a run started in the Test Explorer: `Running`, then `12 done` as tests finish. After 3 seconds with no test finished it says the runner is compiling.
+- After a test run the status bar shows passed/total for the whole run, summed over its apps (`41/41`), and the name of the focused test. It used to show the counts of the last app only. The background is red only when a test failed or the run itself failed (`Run failed`, with the first error line as tooltip); skipped and not-run tests no longer turn it red. The tooltip no longer has a coverage percentage.
+- A scratch run shows `Scratch 120 ms` or `Scratch failed` in the status bar.
+- When a save affects no test, the note also shows in the status bar for 3 seconds, and the last result stays there.
 - A save of an AL file outside every app runs nothing, also with `testRunOnSave: all`.
 - No runtime npm dependencies are left (tree-sitter and the XML parser are gone), so the extension is smaller.
 - The output panel keeps every run of a session. It used to be cleared for each app, so a run over several apps showed only the last one.

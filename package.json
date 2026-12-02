@@ -144,8 +144,28 @@
       {
         "command": "alchemist.runWiderScope",
         "title": "ALchemist: Run Every Test of This App and Its Dependents"
+      },
+      {
+        "command": "alchemist.focusTest",
+        "title": "ALchemist: Focus Test..."
+      },
+      {
+        "command": "alchemist.showMenu",
+        "title": "ALchemist: Show Menu"
       }
     ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "alchemist.focusTest",
+          "when": "alchemist.hasResults"
+        },
+        {
+          "command": "alchemist.showMenu",
+          "when": "false"
+        }
+      ]
+    },
     "breakpoints": [
       {
         "language": "al"
@@ -218,6 +238,11 @@
       {
         "command": "alchemist.clearDecorations",
         "key": "ctrl+shift+a c"
+      },
+      {
+        "command": "alchemist.focusTest",
+        "key": "ctrl+shift+a f",
+        "when": "editorTextFocus && editorLangId == al && alchemist.hasResults"
       },
       {
         "command": "alchemist.iterationNext",

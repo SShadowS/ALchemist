@@ -33,8 +33,12 @@ export function pickFocusedTest(input: {
   const { cursorTestId, currentId, buckets, activeFile } = input;
   if (cursorTestId) { return cursorTestId; }
   if (currentId && buckets.some(b => b.id === currentId)) { return currentId; }
-  if (!activeFile) { return undefined; }
-  // A test reached a file when it has a capture there.
+  return focusChoices(buckets, activeFile)[0]?.id;
+}
+
+/** The buckets that reached `activeFile` (they have a capture there), failing first: what `Focus Test...` lists. */
+export function focusChoices<T extends FocusBucket>(buckets: readonly T[], activeFile: string | undefined): T[] {
+  if (!activeFile) { return []; }
   const reached = buckets.filter(b => b.captures.some(c => pathsEqual(c.sourceFile, activeFile)));
-  return (reached.find(b => b.failed) ?? reached[0])?.id;
+  return [...reached.filter(b => b.failed), ...reached.filter(b => !b.failed)];
 }

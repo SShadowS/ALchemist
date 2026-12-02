@@ -20,7 +20,8 @@ Live execution and inline feedback for AL (Business Central), like [Quokka.js](h
 | **Scratch pad** | Create standalone AL scratch files for quick experiments (`Ctrl+Shift+A N`) |
 | **Project-aware scratch** | Add `//alchemist: project` to call the tables, codeunits and enums of an app in the workspace |
 | **Run on save** | Saving a file runs the tests the change can affect. AL Runner works out which ones. One run at a time: a newer save stops the running save and runs when it has ended, and a save never stops a run you started in the Test Explorer |
-| **Inline values** | Captured variable values appear as ghost text at the statement that assigned them. After a test run they are the values of one test: the one your cursor is in, or else the first failing test that reached the open file. Hover a line to see that test's values for it |
+| **Inline values** | Captured variable values appear as ghost text at the statement that assigned them. After a test run they are the values of one test: the one your cursor is in, or else the first failing test that reached the open file. Hover a line to see that test's values for it. `ALchemist: Focus Test...` (`Ctrl+Shift+A F`) picks another test that reached the file. After you edit a file its inline text is dimmed until the next run of its app ends |
+| **Status bar** | One item. While a run is on it shows `Running`, then how many tests are done, or that the runner is compiling. After a run it shows passed/total for the whole run and the name of the focused test. It turns red only when a test failed or the run itself failed. A click opens a menu: Stop, Run Now, Run All Tests, Focus Test, Clear Results, Show Log. With no runner the menu has Open Install Guide and Find AL Runner Again |
 | **Failure marks** | Every failed test gets a red mark and its message where it failed, or on its `procedure` line when the runner gives no position |
 | **Inline Message output** | `Message()` results appear next to the calling line (scratch runs, see Known limits) |
 | **Iteration stepper** | A loop that ran twice or more gets a lens above it: `◀  3 of 10  ▶  Table`. Step with the arrows or `Alt+.` and `Alt+,`. Click the counter to go back to all iterations. While you step, the lines of that loop show the values of one iteration; the rest of the file keeps its values. Hover a line of the loop to see that iteration's values and what they were one iteration before |
@@ -117,7 +118,8 @@ ALchemist starts `al-runner debug --stdio`. Breakpoints, pause, `Step Over`, `St
 |---------|------------|-------------|
 | ALchemist: New Scratch File | `Ctrl+Shift+A N` | Create a new AL scratch file |
 | ALchemist: Run Now | `Ctrl+Shift+A R` | Save the file if it has changes, then run what a save runs, also when run on save is off |
-| ALchemist: Clear Results | `Ctrl+Shift+A C` | Clear all inline decorations |
+| ALchemist: Clear Results | `Ctrl+Shift+A C` | Remove every inline value, mark and loop. They stay gone until the next run |
+| ALchemist: Focus Test... | `Ctrl+Shift+A F` | Pick the test whose values are shown, from the tests that reached the open file |
 | ALchemist: Toggle Project Context | | Toggle `//alchemist: project` directive |
 | ALchemist: Delete Scratch File | | Delete the active scratch file |
 | ALchemist: Save Scratch As... | | Save scratch file to workspace |

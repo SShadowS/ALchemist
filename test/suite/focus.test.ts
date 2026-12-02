@@ -1,6 +1,6 @@
 import * as assert from 'assert';
 import * as path from 'path';
-import { testAtCursor, pickFocusedTest } from '../../src/editor/focus';
+import { testAtCursor, pickFocusedTest, focusChoices } from '../../src/editor/focus';
 
 const FILE = path.resolve('/ws/src/Tests.al');
 const OTHER = path.resolve('/ws/src/Other.al');
@@ -89,5 +89,40 @@ suite('focus: pickFocusedTest', () => {
   test('undefined with no active file and no current focus', () => {
     const buckets = [bucket('p', false, [FILE])];
     assert.strictEqual(pickFocusedTest({ cursorTestId: undefined, currentId: undefined, buckets, activeFile: undefined }), undefined);
+  });
+});
+
+suite('focus: focusChoices', () => {
+  const bucket = (id: string, failed: boolean, files: string[]) => ({ id, failed, captures: files.map(sourceFile => ({ sourceFile })) });
+  const ids = (buckets: ReturnType<typeof bucket>[], file: string | undefined) => focusChoices(buckets, file).map(b => b.id);
+
+  test('only the buckets that reached the file', () => {
+    const buckets = [bucket('o', false, [OTHER]), bucket('p', false, [OTHER, FILE]), bucket('none', false, [])];
+    assert.deepStrictEqual(ids(buckets, FILE), ['p']);
+  });
+
+  test('failing first, each group in bucket order', () => {
+    const buckets = [bucket('p1', false, [FILE]), bucket('f1', true, [FILE]), bucket('p2', false, [FILE]), bucket('f2', true, [FILE])];
+    assert.deepStrictEqual(ids(buckets, FILE), ['f1', 'f2', 'p1', 'p2']);
+  });
+
+  test('a failing test that did not reach the file is left out', () => {
+    assert.deepStrictEqual(ids([bucket('f', true, [OTHER]), bucket('p', false, [FILE])], FILE), ['p']);
+  });
+
+  test('empty for a file nothing reached, and with no file', () => {
+    const buckets = [bucket('o', true, [OTHER])];
+    assert.deepStrictEqual(ids(buckets, FILE), []);
+    assert.deepStrictEqual(ids(buckets, undefined), []);
+    assert.deepStrictEqual(ids([], FILE), []);
+  });
+
+  test('tolerant of drive-letter case and slashes', () => {
+    assert.deepStrictEqual(ids([bucket('p', false, ['C:\\ws\\src\\Tests.al'])], 'c:/ws/src/Tests.al'), ['p']);
+  });
+
+  test('returns the buckets themselves', () => {
+    const b = { ...bucket('p', false, [FILE]), label: 'P' };
+    assert.strictEqual(focusChoices([b], FILE)[0].label, 'P');
   });
 });

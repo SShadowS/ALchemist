@@ -1,108 +1,199 @@
+// The one status bar item and the menu behind it.
 import * as vscode from 'vscode';
 import { ExecutionResult } from '../runner/outputParser';
+import { classifyTest } from '../runner/testOutcome';
 
 export type RunMode = 'test' | 'scratch-standalone' | 'scratch-project';
 
+/** With no test line for this long, a run is taken to be compiling. */
+export const COMPILE_TEXT_AFTER_MS = 3000;
+
+/** What the last run left. Test counts are for the whole run, summed over its apps. */
+export type StatusResult =
+  | { kind: 'tests'; passed: number; total: number; failed: number }
+  | { kind: 'runFailed'; error: string }
+  | { kind: 'scratch'; ok: boolean; durationMs: number };
+
+export interface StatusState {
+  /** The locator's reason while there is no usable AL Runner. */
+  runnerMissing?: string;
+  /** The run that is on: test lines so far, 3 s passed with none, Stop pressed. */
+  run?: { done: number; compiling: boolean; stopping: boolean };
+  result?: StatusResult;
+  /** The label of the focused test. */
+  focus?: string;
+}
+
+/** The text of the item. */
+export function statusText(state: StatusState): string {
+  const { run, result } = state;
+  if (state.runnerMissing !== undefined) { return '$(warning) AL Runner missing'; }
+  if (run?.stopping) { return '$(sync~spin) Stopping after the current test'; }
+  if (run) {
+    const what = run.done > 0 ? `${run.done} done` : run.compiling ? 'Compiling, a first run can take a minute' : 'Running';
+    return `$(sync~spin) ${what} $(debug-stop)`;
+  }
+  if (!result) { return '$(beaker) ALchemist'; }
+  if (result.kind === 'runFailed') { return '$(error) Run failed'; }
+  if (result.kind === 'scratch') { return result.ok ? `$(check) Scratch ${result.durationMs} ms` : '$(warning) Scratch failed'; }
+  const counts = `$(${result.failed > 0 ? 'error' : 'check'}) ${result.passed}/${result.total}`;
+  return state.focus ? `${counts} $(eye) ${state.focus}` : counts;
+}
+
+export interface MenuItem {
+  label: string;
+  command: string;
+}
+
+/** The actions behind a click on the item. */
+export function menuItems(state: { running: boolean; runnerMissing: boolean; hasResults: boolean }): MenuItem[] {
+  if (state.runnerMissing) {
+    return [
+      { label: 'Open Install Guide', command: 'alchemist.openInstallGuide' },
+      { label: 'Find AL Runner Again', command: 'alchemist.findRunner' },
+    ];
+  }
+  return [
+    ...(state.running ? [{ label: 'Stop', command: 'alchemist.stopRun' }] : []),
+    { label: 'Run Now', command: 'alchemist.runNow' },
+    { label: 'Run All Tests', command: 'alchemist.runWiderScope' },
+    ...(state.hasResults ? [
+      { label: 'Focus Test...', command: 'alchemist.focusTest' },
+      { label: 'Clear Results', command: 'alchemist.clearDecorations' },
+    ] : []),
+    { label: 'Show Log', command: 'alchemist.showOutput' },
+  ];
+}
+
+/** The counts of the run that is on, summed as each app result lands. */
+interface RunTotals {
+  passed: number;
+  total: number;
+  failed: number;
+  /** The first error line of an app whose run failed. */
+  error?: string;
+}
+
 export class StatusBarManager {
   private readonly item: vscode.StatusBarItem;
+  private state: StatusState = {};
+  private totals: RunTotals = { passed: 0, total: 0, failed: 0 };
+  private mode: RunMode = 'test';
+  private compileTimer: ReturnType<typeof setTimeout> | undefined;
 
   constructor() {
     this.item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
-    this.item.command = 'alchemist.showOutput';
-    this.setIdle();
+    this.item.command = 'alchemist.showMenu';
+    this.render();
     this.item.show();
   }
 
-  /** A run is on, whatever the item shows. */
-  private running = false;
-  /** The item shows a spinner. */
-  private spinning = false;
-
-  /** `Stop Run` was pressed. Nothing to say when no run is on. */
-  setStopping(): void {
-    if (!this.running) { return; }
-    this.item.text = '$(sync~spin) Stopping after the current test';
-    this.item.color = undefined;
-    this.item.backgroundColor = undefined;
-    this.item.tooltip = 'ALchemist: stopping the run';
-    this.spinning = true;
+  /** Whether a run is on. */
+  get running(): boolean {
+    return this.state.run !== undefined;
   }
 
-  /** The run is over. A spinner that no result replaced goes back to idle. */
-  clearRunning(): void {
-    this.running = false;
-    if (this.spinning) { this.setIdle(); }
-  }
-
-  setIdle(): void {
-    this.spinning = false;
-    this.item.text = '$(beaker) ALchemist';
-    this.item.color = undefined;
-    this.item.backgroundColor = undefined;
-    this.item.tooltip = 'ALchemist: ready';
-  }
-
-  /** No usable AL Runner: `message` is the locator's reason. */
-  setRunnerMissing(message: string): void {
-    this.spinning = false;
-    this.item.text = '$(warning) AL Runner missing';
-    this.item.color = undefined;
-    this.item.backgroundColor = undefined;
-    this.item.tooltip = message;
+  /** No usable AL Runner: `reason` is the locator's message. Undefined when one was found. */
+  setRunnerMissing(reason: string | undefined): void {
+    this.state.runnerMissing = reason;
+    this.render();
   }
 
   setRunning(mode: RunMode): void {
-    this.running = true;
-    this.spinning = true;
-    this.item.text = '$(loading~spin) ALchemist';
-    this.item.color = undefined;
-    this.item.backgroundColor = undefined;
-    const modeLabel = mode === 'test' ? 'tests' : 'scratch file';
-    this.item.tooltip = `ALchemist: running ${modeLabel}`;
+    this.mode = mode;
+    this.totals = { passed: 0, total: 0, failed: 0 };
+    this.state.run = { done: 0, compiling: false, stopping: false };
+    clearTimeout(this.compileTimer);
+    this.compileTimer = setTimeout(() => {
+      if (this.state.run) { this.state.run.compiling = true; }
+      this.render();
+    }, COMPILE_TEXT_AFTER_MS);
+    this.render();
   }
 
+  /** `done` tests have reported so far. */
+  setProgress(done: number): void {
+    if (!this.state.run) { return; }
+    clearTimeout(this.compileTimer);
+    this.state.run.done = done;
+    this.render();
+  }
+
+  /** `Stop Run` was pressed. Nothing to say when no run is on. */
+  setStopping(): void {
+    if (!this.state.run) { return; }
+    this.state.run.stopping = true;
+    this.render();
+  }
+
+  /** The run is over: the item shows what it left, or what the run before it left. */
+  clearRunning(): void {
+    clearTimeout(this.compileTimer);
+    this.state.run = undefined;
+    this.render();
+  }
+
+  /** One result: of a scratch run, or of one app of a test run. */
   setResult(result: ExecutionResult): void {
-    this.spinning = false;
-    if (result.mode === 'test') {
-      this.setTestResult(result);
+    if (result.mode !== 'test') {
+      this.state.result = { kind: 'scratch', ok: result.exitCode === 0, durationMs: result.durationMs };
     } else {
-      this.setScratchResult(result);
+      const t = this.totals;
+      const lines = result.testEvents;
+      const total = result.summary?.total ?? result.tests.length;
+      // No test and a failing exit code: a compile error or a runner error.
+      if (result.exitCode !== 0 && total === 0) {
+        t.error ??= result.stderrOutput[0]?.split(/\r?\n/)[0] || 'The run failed. See the log.';
+      }
+      t.passed += result.summary?.passed ?? result.tests.filter(x => x.status === 'passed').length;
+      t.total += total;
+      // Not run, skipped and timed out are not failures.
+      t.failed += lines
+        ? lines.filter(e => ['failed', 'errored'].includes(classifyTest(e).state)).length
+        : result.summary?.failed ?? 0;
+      this.state.result = t.error !== undefined
+        ? { kind: 'runFailed', error: t.error }
+        : { kind: 'tests', passed: t.passed, total: t.total, failed: t.failed };
     }
+    this.render();
   }
 
-  private setTestResult(result: ExecutionResult): void {
-    const passed = result.summary?.passed ?? result.tests.filter((t) => t.status === 'passed').length;
-    const total = result.summary?.total ?? result.tests.length;
-    const hasFailures = result.tests.some((t) => t.status !== 'passed');
-
-    if (hasFailures) {
-      this.item.text = `$(error) ALchemist: ${passed}/${total} passed`;
-      this.item.backgroundColor = new vscode.ThemeColor('statusBarItem.errorBackground');
-    } else {
-      this.item.text = `$(check) ALchemist: ${passed}/${total} passed`;
-      this.item.backgroundColor = undefined;
-    }
-    this.item.color = undefined;
-
-    const coverageTotal = result.coverage.reduce((s, e) => s + e.lines.length, 0);
-    const coverageCovered = result.coverage.reduce((s, e) => s + e.lines.filter((l) => l.hits > 0).length, 0);
-    const pct = coverageTotal > 0 ? ((coverageCovered / coverageTotal) * 100).toFixed(1) : '\u2014';
-    this.item.tooltip = `ALchemist: ${result.durationMs}ms\nCoverage: ${pct}%`;
+  /** The label of the focused test, or undefined when none is focused. */
+  setFocus(label: string | undefined): void {
+    this.state.focus = label;
+    this.render();
   }
 
-  private setScratchResult(result: ExecutionResult): void {
-    if (result.exitCode !== 0) {
-      this.item.text = '$(warning) ALchemist: Error';
-      this.item.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
-    } else {
-      this.item.text = '$(check) ALchemist';
-      this.item.backgroundColor = undefined;
-    }
-    this.item.color = undefined;
-    this.item.tooltip = `ALchemist: scratch run, ${result.durationMs}ms`;
+  /** Clear Results: no result and no focused test. */
+  clearResult(): void {
+    this.state.result = undefined;
+    this.state.focus = undefined;
+    this.render();
+  }
+
+  private render(): void {
+    const { run, result, runnerMissing } = this.state;
+    const failed = !run && runnerMissing === undefined
+      && (result?.kind === 'runFailed' || (result?.kind === 'tests' && result.failed > 0));
+    this.item.text = statusText(this.state);
+    this.item.backgroundColor = failed ? new vscode.ThemeColor('statusBarItem.errorBackground') : undefined;
+    this.item.tooltip = this.tooltip();
+  }
+
+  private tooltip(): string {
+    const { run, result, focus, runnerMissing } = this.state;
+    if (runnerMissing !== undefined) { return runnerMissing; }
+    if (run?.stopping) { return 'ALchemist: stopping the run'; }
+    if (run) { return `ALchemist: running ${this.mode === 'test' ? 'tests' : 'a scratch file'}`; }
+    if (!result) { return 'ALchemist: ready'; }
+    if (result.kind === 'runFailed') { return result.error; }
+    if (result.kind === 'scratch') { return `ALchemist: scratch run, ${result.durationMs} ms`; }
+    const counts = `ALchemist: ${result.passed} of ${result.total} passed, ${result.failed} failed`;
+    return focus ? `${counts}\nInline values: ${focus}` : counts;
   }
 
   dispose(): void {
+    clearTimeout(this.compileTimer);
     this.item.dispose();
   }
 }

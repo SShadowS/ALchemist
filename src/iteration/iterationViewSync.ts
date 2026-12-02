@@ -13,8 +13,12 @@ import * as path from 'path';
  * on Linux and depends on the manual step.
  */
 export function pathsEqual(a: string, b: string): boolean {
-  const norm = (p: string) => path.normalize(p.replace(/\\/g, '/')).toLowerCase();
-  return norm(a) === norm(b);
+  return normalizePath(a) === normalizePath(b);
+}
+
+/** A path as `pathsEqual` compares it. */
+export function normalizePath(p: string): string {
+  return path.normalize(p.replace(/\\/g, '/')).toLowerCase();
 }
 
 /**

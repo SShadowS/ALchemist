@@ -1,0 +1,42 @@
+import * as assert from 'assert';
+import { menuItems } from '../../src/output/statusBar';
+
+const idle = { running: false, runnerMissing: false, hasResults: false };
+const labels = (state: Partial<typeof idle>) => menuItems({ ...idle, ...state }).map(i => i.label);
+const commands = (state: Partial<typeof idle>) => menuItems({ ...idle, ...state }).map(i => i.command);
+
+suite('menuItems: the status bar menu', () => {
+  test('idle with no results: run actions and the log', () => {
+    assert.deepStrictEqual(labels({}), ['Run Now', 'Run All Tests', 'Show Log']);
+  });
+
+  test('Stop is first while a run is on', () => {
+    assert.deepStrictEqual(labels({ running: true }), ['Stop', 'Run Now', 'Run All Tests', 'Show Log']);
+  });
+
+  test('Stop is there only while a run is on', () => {
+    assert.ok(!labels({}).includes('Stop'));
+    assert.ok(!labels({ hasResults: true }).includes('Stop'));
+  });
+
+  test('Focus Test and Clear Results only with results', () => {
+    assert.deepStrictEqual(labels({ hasResults: true }), ['Run Now', 'Run All Tests', 'Focus Test...', 'Clear Results', 'Show Log']);
+    assert.deepStrictEqual(
+      labels({ running: true, hasResults: true }),
+      ['Stop', 'Run Now', 'Run All Tests', 'Focus Test...', 'Clear Results', 'Show Log'],
+    );
+  });
+
+  test('with no runner: the two runner actions and no run action', () => {
+    assert.deepStrictEqual(labels({ runnerMissing: true }), ['Open Install Guide', 'Find AL Runner Again']);
+    assert.deepStrictEqual(labels({ runnerMissing: true, running: true, hasResults: true }), ['Open Install Guide', 'Find AL Runner Again']);
+  });
+
+  test('every item runs a command', () => {
+    assert.deepStrictEqual(commands({ running: true, hasResults: true }), [
+      'alchemist.stopRun', 'alchemist.runNow', 'alchemist.runWiderScope',
+      'alchemist.focusTest', 'alchemist.clearDecorations', 'alchemist.showOutput',
+    ]);
+    assert.deepStrictEqual(commands({ runnerMissing: true }), ['alchemist.openInstallGuide', 'alchemist.findRunner']);
+  });
+});

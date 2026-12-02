@@ -186,6 +186,8 @@ module.exports = {
     showInformationMessage: () => {},
     showErrorMessage: () => {},
     showSaveDialog: async () => undefined,
+    showQuickPick: async () => undefined,
+    setStatusBarMessage: () => ({ dispose() {} }),
     activeTextEditor: undefined,
     visibleTextEditors: [],
     createTextEditorDecorationType: (options) => new MockTextEditorDecorationType(options),

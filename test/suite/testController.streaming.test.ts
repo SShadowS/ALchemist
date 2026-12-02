@@ -1230,6 +1230,59 @@ suite('AlchemistTestController: the run token, one run at a time, run lifecycle'
     });
   }
 
+  suite('onProgress', () => {
+    const zero: TestEvent = { type: 'test', codeunit: 50100, method: 'ComputeZero', name: 'Codeunit50100.ComputeZero', status: 'fail' };
+    const unknown: TestEvent = { type: 'test', codeunit: 50100, method: 'NotInTheTree', name: 'Codeunit50100.NotInTheTree', status: 'pass' };
+
+    test('fires once per reported test with a running count, between onRunStart and onRunEnd', async () => {
+      const log: string[] = [];
+      const { controller } = await makeController(new StubEngine([[doubles, zero]]), {
+        onRunStart: () => log.push('start'),
+        onProgress: done => log.push(`done ${done}`),
+        onRunEnd: () => log.push('end'),
+      });
+      await controller.runTestsForRequest(new vscode.TestRunRequest());
+      assert.deepStrictEqual(log, ['start', 'done 1', 'done 2', 'end']);
+    });
+
+    test('does not fire for a test the tree has no item for', async () => {
+      const done: number[] = [];
+      const { controller } = await makeController(new StubEngine([[unknown, doubles, unknown]]), { onProgress: n => done.push(n) });
+      await controller.runTestsForRequest(new vscode.TestRunRequest());
+      assert.deepStrictEqual(done, [1]);
+    });
+
+    test('a not-run and a skipped test count as done', async () => {
+      const done: number[] = [];
+      const lines: TestEvent[] = [{ ...doubles, status: 'error', notRun: true }, { ...zero, status: 'skipped' }];
+      const { controller } = await makeController(new StubEngine([lines]), { onProgress: n => done.push(n) });
+      await controller.runTestsForRequest(new vscode.TestRunRequest());
+      assert.deepStrictEqual(done, [1, 2]);
+    });
+
+    test('the count starts again with the next run', async () => {
+      const done: number[] = [];
+      const { controller } = await makeController(new StubEngine([[doubles]]), { onProgress: n => done.push(n) });
+      await controller.runTestsForRequest(new vscode.TestRunRequest());
+      await controller.runTestsForRequest(new vscode.TestRunRequest());
+      assert.deepStrictEqual(done, [1, 1]);
+    });
+
+    test('the legacy single-folder run reports progress too', async () => {
+      const done: number[] = [];
+      const { model } = await makeController(new StubEngine());
+      const controller = new AlchemistTestController(() => new StubEngine([[doubles, zero]]), undefined, { onProgress: n => done.push(n) });
+      await controller.refreshTestsFromModel(model);
+      (vscode as any).workspace.workspaceFolders = [{ uri: { fsPath: path.join(FIX, 'multi-app', 'MainApp') }, name: 'ws', index: 0 }];
+      try {
+        await controller.runTestsForRequest(new vscode.TestRunRequest());
+      } finally {
+        (vscode as any).workspace.workspaceFolders = [];
+      }
+      assert.deepStrictEqual(done, [1, 2]);
+    });
+  });
+
   test('with no runner neither onRunStart nor onRunEnd fires', async () => {
     const log: string[] = [];
     const controller = new AlchemistTestController(() => undefined, undefined, {

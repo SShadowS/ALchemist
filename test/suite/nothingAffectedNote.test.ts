@@ -1,5 +1,8 @@
 import * as assert from 'assert';
-import { nothingAffectedNote } from '../../src/extension';
+import { nothingAffectedNote, handleTestResult } from '../../src/extension';
+import { DecorationManager } from '../../src/editor/decorations';
+import { IterationStore } from '../../src/iteration/iterationStore';
+import { capture, makeBucket } from '../helpers/decorationFakes';
 import { ExecutionResult, RunSummary } from '../../src/runner/outputParser';
 
 const resultWith = (summary: RunSummary | undefined): ExecutionResult => ({
@@ -27,5 +30,32 @@ suite('nothingAffectedNote', () => {
     assert.strictEqual(nothingAffectedNote(resultWith(counts)), undefined);
     assert.strictEqual(nothingAffectedNote(resultWith(undefined)), undefined);
     assert.strictEqual(nothingAffectedNote({ ...resultWith(undefined), mode: 'scratch' }), undefined);
+  });
+
+  test('a nothing-affected result leaves every bucket, the focus and the loops alone', () => {
+    const dm = new DecorationManager(__dirname);
+    const store = new IterationStore();
+    const logged: string[] = [];
+    const touched: string[] = [];
+    dm.setTestValues(makeBucket({ id: 'a', captures: [capture('x', '1', 0)] }));
+    dm.setFocusedTest('a');
+    const before = dm.getBuckets();
+
+    handleTestResult({
+      manager: dm,
+      tests: () => [],
+      window: { activeTextEditor: undefined, visibleTextEditors: [] },
+      iterationStore: store,
+      setContext: key => { touched.push(key); },
+      status: { setFocus: () => { touched.push('setFocus'); }, setResult: () => { touched.push('setResult'); }, clearResult: () => { touched.push('clearResult'); } },
+      log: { appendLine: text => { logged.push(text); }, displayResult: () => { touched.push('displayResult'); } },
+      model: { getDependencies: () => [] },
+    }, resultWith({ ...counts, affected: { ran: 0, skipped: 4, skippedFailing: 0 } }), undefined, dm.stamp());
+
+    assert.deepStrictEqual(dm.getBuckets(), before);
+    assert.strictEqual(dm.getFocusedTest(), 'a');
+    assert.deepStrictEqual(logged, ['No test is affected by this change: 4 not run again.']);
+    assert.deepStrictEqual(touched, []);
+    dm.dispose();
   });
 });

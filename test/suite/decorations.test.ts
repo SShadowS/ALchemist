@@ -219,6 +219,142 @@ suite('Decorations', () => {
     });
   });
 
+  suite('stale values', () => {
+    const OTHER = path.join(WS, 'src', 'Other.al');
+    const scratchFile = path.join(WS, 'scratch1', 'scratch1.al');
+    let dm: DecorationManager;
+    let calls: DecorationCall[];
+
+    /** The color id of every inline text the last paint of `file` set. */
+    function colors(file: string): Array<string | undefined> {
+      calls.length = 0;
+      dm.paint(fakeEditor(file, calls));
+      return calls.flatMap(c => c.ranges).filter(r => r.renderOptions?.after).map(r => r.renderOptions.after.color?.id);
+    }
+
+    setup(() => {
+      dm = new DecorationManager(__dirname);
+      calls = [];
+      // A value, a hit count and a failure mark in FILE; a value and a hit count in OTHER.
+      dm.setTestValues(makeBucket(
+        {
+          id: 't', failed: true, message: 'boom', failure: { file: FILE, line: 5 },
+          captures: [capture('x', '7', 0), capture('y', '8', 0, 'S', OTHER)],
+        },
+        [
+          ...coverageOf([{ id: 0, scope: 'S', line: 3, column: 1, hits: 4 }]),
+          ...coverageOf([{ id: 0, scope: 'S', line: 3, column: 1, hits: 4 }], 'src/Other.al'),
+        ],
+      ));
+      dm.setFocusedTest('t');
+    });
+    teardown(() => dm.dispose());
+
+    test('nothing is dimmed before an edit', () => {
+      assert.deepStrictEqual(colors(FILE), [undefined, undefined, undefined]);
+    });
+
+    test('after an edit every inline text of that document is dimmed, and no other document', () => {
+      dm.markStale(FILE);
+      assert.deepStrictEqual(colors(FILE), ['disabledForeground', 'disabledForeground', 'disabledForeground']);
+      assert.deepStrictEqual(colors(OTHER), [undefined, undefined]);
+    });
+
+    test('the file is matched whatever the drive-letter case and slashes', () => {
+      dm.markStale(FILE.toUpperCase().replace(/\\/g, '/'));
+      assert.deepStrictEqual(colors(FILE), ['disabledForeground', 'disabledForeground', 'disabledForeground']);
+    });
+
+    test('markStale is true on the first edit only', () => {
+      assert.strictEqual(dm.markStale(FILE), true);
+      assert.strictEqual(dm.markStale(FILE), false);
+      assert.strictEqual(dm.markStale(OTHER), true);
+    });
+
+    test('no decoration type is added for it', () => {
+      const original = vscode.window.createTextEditorDecorationType;
+      let created = 0;
+      (vscode.window as any).createTextEditorDecorationType = (o: any) => { created++; return (original as any)(o); };
+      try {
+        new DecorationManager(__dirname).dispose();
+      } finally {
+        (vscode.window as any).createTextEditorDecorationType = original;
+      }
+      assert.strictEqual(created, 9);
+    });
+
+    test('a scratch file dims its values and messages too', () => {
+      dm.setScratchResult(scratchResult({
+        capturedValues: [capture('s', '5', 0, 'Run', 'scratch1.al')],
+        coverageV2: coverageOf([{ id: 0, scope: 'Run', line: 2, column: 1, hits: 3 }], 'scratch1.al'),
+        structuredMessages: [{ text: 'hello', scopeName: 'Run', statementId: 0 }],
+      }), scratchFile, path.dirname(scratchFile));
+      dm.markStale(scratchFile);
+      assert.deepStrictEqual(colors(scratchFile), ['disabledForeground', 'disabledForeground', 'disabledForeground']);
+    });
+
+    test('a run that started after the edit, in a folder that holds the file, clears it', () => {
+      dm.markStale(FILE);
+      assert.strictEqual(dm.clearStale(dm.stamp(), [path.join(WS, 'elsewhere'), WS]), true);
+      assert.deepStrictEqual(colors(FILE), [undefined, undefined, undefined]);
+      assert.strictEqual(dm.markStale(FILE), true, 'the next edit is a first edit again');
+    });
+
+    test('a run that started before the edit does not', () => {
+      const startedAt = dm.stamp();
+      dm.markStale(FILE);
+      assert.strictEqual(dm.clearStale(startedAt, [WS]), false);
+      assert.deepStrictEqual(colors(FILE), ['disabledForeground', 'disabledForeground', 'disabledForeground']);
+    });
+
+    test('an edit during the run keeps a file stale that was stale before it', () => {
+      dm.markStale(FILE);
+      const startedAt = dm.stamp();
+      dm.markStale(FILE);
+      assert.strictEqual(dm.clearStale(startedAt, [WS]), false);
+    });
+
+    test('a run of folders that do not hold the file does not', () => {
+      dm.markStale(FILE);
+      assert.strictEqual(dm.clearStale(dm.stamp(), [path.join(WS, 'elsewhere'), `${WS}2`, path.join(WS, 'sr')]), false);
+      assert.strictEqual(dm.clearStale(dm.stamp(), []), false);
+    });
+
+    test('only the files of the run are cleared', () => {
+      dm.markStale(FILE);
+      dm.markStale(scratchFile);
+      assert.strictEqual(dm.clearStale(dm.stamp(), [path.join(WS, 'src')]), true);
+      assert.strictEqual(dm.markStale(scratchFile), false, 'still stale');
+    });
+
+    test('a scratch file is cleared by its own run', () => {
+      dm.markStale(scratchFile);
+      assert.strictEqual(dm.clearStale(dm.stamp(), [scratchFile.toUpperCase()]), true);
+    });
+
+    test('Clear Results forgets the edits', () => {
+      dm.markStale(FILE);
+      dm.clearAll();
+      assert.strictEqual(dm.markStale(FILE), true);
+    });
+  });
+
+  suite('hasResults', () => {
+    test('true with a bucket or a scratch result, false after Clear Results', () => {
+      const dm = new DecorationManager(__dirname);
+      assert.strictEqual(dm.hasResults(), false);
+      dm.setTestValues(makeBucket({ id: 't' }));
+      assert.strictEqual(dm.hasResults(), true);
+      dm.clearAll();
+      assert.strictEqual(dm.hasResults(), false);
+      dm.setScratchResult(scratchResult(), path.join(WS, 's.al'), WS);
+      assert.strictEqual(dm.hasResults(), true);
+      dm.clearAll();
+      assert.strictEqual(dm.hasResults(), false);
+      dm.dispose();
+    });
+  });
+
   suite('messagesByLine', () => {
     const index = new FileStatementIndex([
       { id: 4, scope: 'OnRun', line: 9, column: 13, hits: 3 },

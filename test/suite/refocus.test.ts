@@ -1,6 +1,11 @@
 import * as assert from 'assert';
 import * as path from 'path';
-import { refocus, paintVisibleEditors, paintLoop, RefocusDeps } from '../../src/extension';
+import * as vscode from 'vscode';
+import {
+  refocus, paintVisibleEditors, paintLoop, RefocusDeps, ResultDeps,
+  focusOn, focusTestCommand, clearResults, documentEdited, handleTestResult,
+} from '../../src/extension';
+import { ExecutionResult } from '../../src/runner/outputParser';
 import { DecorationManager } from '../../src/editor/decorations';
 import { IterationStore } from '../../src/iteration/iterationStore';
 import { IterationData } from '../../src/iteration/types';
@@ -21,8 +26,20 @@ suite('refocus', () => {
   let store: IterationStore;
   let calls: DecorationCall[];
   let contexts: Array<[string, boolean]>;
-  let deps: RefocusDeps;
+  let deps: ResultDeps;
+  let status: string[];
+  let log: string[];
   let window: { activeTextEditor: any; visibleTextEditors: any[] };
+  const mainApp: any = { id: 'main', name: 'MainApp', path: WS };
+  const testApp: any = { id: 'test', name: 'MainApp.Test', path: path.resolve('/ws-test') };
+  const unrelatedApp: any = { id: 'unrelated', name: 'Unrelated', path: path.resolve('/unrelated') };
+  /** The color id of every inline text set since `calls` was last emptied. */
+  const colors = () => calls.flatMap(c => c.ranges).filter(r => r.renderOptions?.after).map(r => r.renderOptions.after.color?.id);
+  const testResult = (over: Partial<ExecutionResult> = {}): ExecutionResult => ({
+    mode: 'test', tests: [], messages: [], stderrOutput: [], summary: { passed: 1, failed: 0, errors: 0, total: 1 },
+    coverage: [], exitCode: 0, durationMs: 1, capturedValues: [], cached: false, iterations: [], ...over,
+  });
+  const nothingAffected = () => testResult({ summary: { passed: 0, failed: 0, errors: 0, total: 0, affected: { ran: 0, skipped: 4, skippedFailing: 0 } } });
   /** How many times each visible editor was painted: one clear of the value type per paint. */
   const paints = () => calls.filter(c => c.type === (dm as any).capturedValueDecorationType && c.ranges.length === 0).length;
 
@@ -40,12 +57,27 @@ suite('refocus', () => {
     calls = [];
     contexts = [];
     window = { activeTextEditor: undefined, visibleTextEditors: [] };
+    status = [];
+    log = [];
     deps = {
       manager: dm,
       tests: () => [{ id: 'a', file: TESTS, line: 4 }, { id: 'b', file: TESTS, line: 12 }],
       window,
       iterationStore: store,
       setContext: (key, value) => { contexts.push([key, value]); },
+      status: {
+        setFocus: (label) => { status.push(`focus ${label}`); },
+        setResult: () => { status.push('result'); },
+        clearResult: () => { status.push('clearResult'); },
+      },
+      log: {
+        appendLine: (text) => { log.push(text); },
+        displayResult: (_result, name) => { log.push(`result of ${name}`); },
+      },
+      // MainApp.Test depends on MainApp; Unrelated stands alone.
+      model: {
+        getDependencies: (id) => (id === 'test' ? [testApp, mainApp] : id === 'unrelated' ? [unrelatedApp] : []) as any,
+      },
     };
     dm.setTestValues(makeBucket({ id: 'a', captures: [capture('x', '1', 0)], loops: [loopOf()] }, coverage));
     dm.setTestValues(makeBucket({ id: 'b', captures: [capture('x', '2', 0)] }, coverage));
@@ -181,6 +213,331 @@ suite('refocus', () => {
     window.visibleTextEditors = [editorAt(FILE, 0), editorAt(path.join(WS, 'app.json'), 0, 'json')];
     paintVisibleEditors(deps);
     assert.strictEqual(paints(), 1);
+  });
+
+  suite('the status bar names the focused test', () => {
+    test('a new focus sends its label; a cursor move inside the test sends nothing', () => {
+      dm.setTestValues(makeBucket({ id: 'a', label: 'TestA', captures: [capture('x', '1', 0)] }, coverage));
+      window.activeTextEditor = editorAt(TESTS, 6);
+      refocus(deps);
+      window.activeTextEditor.selection.active.line = 8;
+      refocus(deps);
+      assert.deepStrictEqual(status, ['focus TestA']);
+    });
+
+    test('a focused test with no bucket has no label', () => {
+      deps.tests = () => [{ id: 'new', file: TESTS, line: 0 }];
+      window.activeTextEditor = editorAt(TESTS, 2);
+      refocus(deps);
+      assert.deepStrictEqual(status, ['focus undefined']);
+    });
+
+    test('a forced refocus sends the label again: its bucket may be new', () => {
+      window.activeTextEditor = editorAt(TESTS, 6);
+      refocus(deps);
+      refocus(deps, true);
+      assert.deepStrictEqual(status, ['focus a', 'focus a']);
+    });
+  });
+
+  suite('focusOn: Focus Test sets the focus by hand', () => {
+    test('focuses the test, loads its loops, repaints and names it in the status bar', () => {
+      window.activeTextEditor = editorAt(FILE, 0);
+      window.visibleTextEditors = [window.activeTextEditor];
+      dm.setFocusedTest('b');
+      focusOn(deps, 'a');
+      assert.strictEqual(dm.getFocusedTest(), 'a');
+      assert.deepStrictEqual(lastTexts(calls, (dm as any).capturedValueDecorationType), ['  x = 1']);
+      assert.strictEqual(store.getLoops().length, 1);
+      assert.deepStrictEqual(status, ['focus a']);
+      assert.deepStrictEqual(contexts, [['alchemist.hasIterationData', true]]);
+    });
+
+    test('picking the test that already has the focus repaints nothing', () => {
+      window.activeTextEditor = editorAt(FILE, 0);
+      window.visibleTextEditors = [window.activeTextEditor];
+      dm.setFocusedTest('a');
+      focusOn(deps, 'a');
+      assert.strictEqual(calls.length, 0);
+    });
+
+    test('a cursor move inside the test the cursor was in keeps the hand-picked focus', () => {
+      window.activeTextEditor = editorAt(TESTS, 6);
+      window.visibleTextEditors = [window.activeTextEditor];
+      refocus(deps);
+      focusOn(deps, 'b');
+      calls.length = 0;
+
+      window.activeTextEditor.selection.active.line = 8;
+      refocus(deps);
+
+      assert.strictEqual(dm.getFocusedTest(), 'b');
+      assert.strictEqual(calls.length, 0);
+    });
+
+    test('rule 1 still wins when the cursor enters another test, and from then on', () => {
+      deps.tests = () => [{ id: 'a', file: TESTS, line: 4 }, { id: 'b', file: TESTS, line: 12 }, { id: 'c', file: TESTS, line: 20 }];
+      window.activeTextEditor = editorAt(TESTS, 6);
+      refocus(deps);
+      focusOn(deps, 'b');
+
+      window.activeTextEditor.selection.active.line = 22;
+      refocus(deps);
+      assert.strictEqual(dm.getFocusedTest(), 'c');
+
+      window.activeTextEditor.selection.active.line = 6;
+      refocus(deps);
+      assert.strictEqual(dm.getFocusedTest(), 'a', 'the hold ended when the cursor left the test');
+    });
+
+    test('the hand-picked focus survives a result that lands', () => {
+      window.activeTextEditor = editorAt(TESTS, 6);
+      refocus(deps);
+      focusOn(deps, 'b');
+      refocus(deps, true);
+      assert.strictEqual(dm.getFocusedTest(), 'b');
+    });
+
+    test('with no editor it still focuses', () => {
+      focusOn(deps, 'b');
+      assert.strictEqual(dm.getFocusedTest(), 'b');
+    });
+  });
+
+  suite('focusTestCommand', () => {
+    let picks: any[][];
+    let infos: string[];
+    let answer: (items: any[]) => any;
+    const originals = { pick: vscode.window.showQuickPick, info: vscode.window.showInformationMessage };
+
+    setup(() => {
+      picks = [];
+      infos = [];
+      answer = () => undefined;
+      (vscode.window as any).showQuickPick = async (items: any[]) => { picks.push(items); return answer(items); };
+      (vscode.window as any).showInformationMessage = (text: string) => { infos.push(text); };
+    });
+    teardown(() => {
+      (vscode.window as any).showQuickPick = originals.pick;
+      (vscode.window as any).showInformationMessage = originals.info;
+    });
+
+    test('lists the tests that reached the active file, failing first, and focuses the pick', async () => {
+      dm.setTestValues(makeBucket({ id: 'f', label: 'Fails', failed: true, captures: [capture('x', '3', 0)] }, coverage));
+      dm.setTestValues(makeBucket({ id: 'o', label: 'Elsewhere', captures: [capture('x', '4', 0, 'S', TESTS)] }, coverage));
+      window.activeTextEditor = editorAt(FILE, 0);
+      window.visibleTextEditors = [window.activeTextEditor];
+      answer = items => items[0];
+
+      await focusTestCommand(deps);
+
+      assert.deepStrictEqual(picks[0].map(i => i.label), ['Fails', 'a', 'b']);
+      assert.ok(/failed/.test(picks[0][0].description), picks[0][0].description);
+      assert.ok(!/failed/.test(picks[0][1].description));
+      assert.strictEqual(dm.getFocusedTest(), 'f');
+      assert.deepStrictEqual(lastTexts(calls, (dm as any).capturedValueDecorationType), ['  x = 3']);
+      assert.deepStrictEqual(infos, []);
+    });
+
+    test('a dismissed pick changes nothing', async () => {
+      window.activeTextEditor = editorAt(FILE, 0);
+      dm.setFocusedTest('b');
+      await focusTestCommand(deps);
+      assert.strictEqual(picks.length, 1);
+      assert.strictEqual(dm.getFocusedTest(), 'b');
+      assert.strictEqual(calls.length, 0);
+    });
+
+    test('a file no test reached says so and shows no list', async () => {
+      window.activeTextEditor = editorAt(TESTS, 0);
+      await focusTestCommand(deps);
+      assert.deepStrictEqual(infos, ['No test reached this file in the last run.']);
+      assert.strictEqual(picks.length, 0);
+    });
+
+    test('no editor says the same', async () => {
+      await focusTestCommand(deps);
+      assert.deepStrictEqual(infos, ['No test reached this file in the last run.']);
+    });
+  });
+
+  suite('clearResults', () => {
+    test('empties buckets, loops, both context keys and the status bar result', () => {
+      window.activeTextEditor = editorAt(TESTS, 6);
+      window.visibleTextEditors = [window.activeTextEditor];
+      refocus(deps);
+      contexts.length = 0;
+      status.length = 0;
+
+      clearResults(deps);
+
+      assert.deepStrictEqual(dm.getBuckets(), []);
+      assert.strictEqual(dm.getFocusedTest(), undefined);
+      assert.deepStrictEqual(store.getLoops(), []);
+      assert.deepStrictEqual(contexts, [['alchemist.hasResults', false], ['alchemist.hasIterationData', false]]);
+      assert.deepStrictEqual(status, ['clearResult']);
+    });
+
+    test('a later cursor move or editor switch paints nothing', () => {
+      const foo = editorAt(FILE, 0);
+      window.activeTextEditor = editorAt(TESTS, 6);
+      window.visibleTextEditors = [window.activeTextEditor, foo];
+      refocus(deps);
+      clearResults(deps);
+      calls.length = 0;
+
+      window.activeTextEditor.selection.active.line = 14;
+      refocus(deps);
+      window.activeTextEditor = foo;
+      refocus(deps);
+      paintVisibleEditors(deps);
+
+      assert.ok(calls.every(c => c.ranges.length === 0), 'only empty lists are set');
+      assert.deepStrictEqual(dm.getBuckets(), []);
+    });
+
+    test('it ends a hand-picked focus', () => {
+      window.activeTextEditor = editorAt(TESTS, 6);
+      refocus(deps);
+      focusOn(deps, 'b');
+      clearResults(deps);
+      refocus(deps);
+      assert.strictEqual(dm.getFocusedTest(), 'a', 'the cursor test again');
+    });
+  });
+
+  suite('documentEdited', () => {
+    test('the first edit repaints the editors of that document, dimmed, and no other editor', () => {
+      const foo = editorAt(FILE, 0);
+      const fooSplit = editorAt(FILE, 0);
+      window.activeTextEditor = editorAt(TESTS, 6);
+      window.visibleTextEditors = [window.activeTextEditor, foo, fooSplit];
+      refocus(deps);
+      calls.length = 0;
+
+      documentEdited(deps, FILE);
+
+      assert.strictEqual(paints(), 2, 'both editors of the file, not the test file');
+      assert.deepStrictEqual(colors(), Array(4).fill('disabledForeground'), 'a value and a hit count in each');
+    });
+
+    test('a second edit while stale repaints nothing', () => {
+      window.visibleTextEditors = [editorAt(FILE, 0)];
+      documentEdited(deps, FILE);
+      calls.length = 0;
+      documentEdited(deps, FILE);
+      assert.strictEqual(calls.length, 0);
+    });
+
+    test('an edit of a document no editor shows is remembered', () => {
+      documentEdited(deps, FILE);
+      assert.strictEqual(dm.markStale(FILE), false);
+    });
+  });
+
+  suite('handleTestResult', () => {
+    /** FILE is edited and shown; returns after emptying the recorded calls. */
+    function editedFile(): void {
+      window.activeTextEditor = editorAt(FILE, 0);
+      window.visibleTextEditors = [window.activeTextEditor];
+      refocus(deps);
+      documentEdited(deps, FILE);
+      calls.length = 0;
+      status.length = 0;
+      contexts.length = 0;
+    }
+    const isStale = () => !dm.markStale(FILE);
+
+    test('a result goes to the status bar and the log, repaints, and sets hasResults', () => {
+      window.activeTextEditor = editorAt(FILE, 0);
+      window.visibleTextEditors = [window.activeTextEditor];
+      handleTestResult(deps, testResult(), testApp, dm.stamp());
+      assert.deepStrictEqual(status, ['result', 'focus a']);
+      assert.deepStrictEqual(log, ['result of MainApp.Test']);
+      assert.strictEqual(paints(), 1);
+      assert.deepStrictEqual(contexts, [['alchemist.hasIterationData', true], ['alchemist.hasResults', true]]);
+    });
+
+    test('a result with no app is logged as tests', () => {
+      handleTestResult(deps, testResult(), undefined, dm.stamp());
+      assert.deepStrictEqual(log, ['result of tests']);
+    });
+
+    test('a result of the file\'s app that started after the edit ends the dimming', () => {
+      editedFile();
+      handleTestResult(deps, testResult(), mainApp, dm.stamp());
+      assert.deepStrictEqual(colors(), [undefined, undefined]);
+      assert.strictEqual(isStale(), false);
+    });
+
+    test('so does a result of an app that depends on the file\'s app', () => {
+      editedFile();
+      handleTestResult(deps, testResult(), testApp, dm.stamp());
+      assert.deepStrictEqual(colors(), [undefined, undefined]);
+    });
+
+    test('a cancelled result does not', () => {
+      editedFile();
+      handleTestResult(deps, testResult({ cancelled: true }), mainApp, dm.stamp());
+      assert.deepStrictEqual(colors(), ['disabledForeground', 'disabledForeground']);
+      assert.strictEqual(isStale(), true);
+    });
+
+    test('a result of an unrelated app does not', () => {
+      editedFile();
+      handleTestResult(deps, testResult(), unrelatedApp, dm.stamp());
+      assert.deepStrictEqual(colors(), ['disabledForeground', 'disabledForeground']);
+    });
+
+    test('a result with no app does not', () => {
+      editedFile();
+      handleTestResult(deps, testResult(), undefined, dm.stamp());
+      assert.strictEqual(isStale(), true);
+    });
+
+    test('a result of a run that started before the edit does not', () => {
+      const startedAt = dm.stamp();
+      editedFile();
+      handleTestResult(deps, testResult(), mainApp, startedAt);
+      assert.deepStrictEqual(colors(), ['disabledForeground', 'disabledForeground']);
+    });
+
+    suite('nothing affected', () => {
+      let flashes: Array<[string, number]>;
+      const original = vscode.window.setStatusBarMessage;
+      setup(() => {
+        flashes = [];
+        (vscode.window as any).setStatusBarMessage = (text: string, ms: number) => { flashes.push([text, ms]); return { dispose() { /* mock */ } }; };
+      });
+      teardown(() => { (vscode.window as any).setStatusBarMessage = original; });
+
+      test('the note goes to the log and to the status bar for 3 s; the results stay', () => {
+        const before = dm.getBuckets();
+        handleTestResult(deps, nothingAffected(), mainApp, dm.stamp());
+        const note = 'No test is affected by this change: 4 not run again.';
+        assert.deepStrictEqual(log, [note]);
+        assert.deepStrictEqual(flashes, [[note, 3000]]);
+        assert.deepStrictEqual(status, [], 'the last result stays in the status bar');
+        assert.deepStrictEqual(dm.getBuckets(), before);
+        assert.deepStrictEqual(contexts, []);
+        assert.strictEqual(calls.length, 0, 'nothing to repaint');
+      });
+
+      test('it ends the dimming, and repaints for that only', () => {
+        editedFile();
+        handleTestResult(deps, nothingAffected(), mainApp, dm.stamp());
+        assert.strictEqual(paints(), 1);
+        assert.deepStrictEqual(colors(), [undefined, undefined]);
+        assert.deepStrictEqual(lastTexts(calls, (dm as any).capturedValueDecorationType), ['  x = 1'], 'the old values, no longer dimmed');
+      });
+
+      test('cancelled, it does not end the dimming', () => {
+        editedFile();
+        handleTestResult(deps, { ...nothingAffected(), cancelled: true }, mainApp, dm.stamp());
+        assert.strictEqual(calls.length, 0);
+        assert.strictEqual(isStale(), true);
+      });
+    });
   });
 });
 
