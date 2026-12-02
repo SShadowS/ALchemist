@@ -11,6 +11,9 @@ Planned as 1.0.0. ALchemist now runs on AL Runner 3 (the Rust rewrite) and nothi
 - A dependency you only have as a compiled `.app` without source cannot be run against. AL Runner 3 compiles dependencies from source.
 - The precision/fallback tier in the status bar is gone, with the tree-sitter index behind it. AL Runner now decides which tests a change affects.
 - `alchemist.showOutputOnError` is gone. The output panel never opens on its own; open it with `ALchemist: Show Output` or a click on the status bar.
+- The iteration stepper is the lens above the loop and nothing else. The four status bar items, the `⟳ 3/10` text after the loop line and the links in the hover are gone.
+- `Next Iteration` is `Alt+.` and `Previous Iteration` is `Alt+,`, in AL editors. `Ctrl+Shift+A` with Left, Right, Home and End is gone, and so are the `First Iteration` and `Last Iteration` commands: click the counter to go back to all iterations, or pick a row in the table.
+- `alchemist.showIterationStepper`, `alchemist.iterationFlashDuration` and `alchemist.iterationHoverDetail` are gone. The lens is always there, and a changed value is highlighted for 600 ms.
 
 ### Added
 - Running a test, a codeunit or a selection from the Test Explorer runs only those tests, not the whole app.
@@ -37,6 +40,11 @@ Planned as 1.0.0. ALchemist now runs on AL Runner 3 (the Rust rewrite) and nothi
 - Values stay when another run starts. A test's values are replaced when that test runs again, and `ALchemist: Clear Results` removes them all.
 - The hover shows the focused test's values for the hovered line, names the test, and lists at most 50. It no longer has a "Statement Coverage" section; coverage is in the Test Explorer.
 - A loop's iterations belong to the focused test. They used to be loaded for every test of a run at once.
+- The loop lens reads `◀  3 of 10  ▶  Table`, or `◀  All (10)  ▶  Table`. A click on the counter switches between one iteration and all of them. Scratch files get the same lens.
+- Stepping a loop changes only the lines of that loop. The lines outside it keep their values, messages and hit counts. Per-iteration gutter marks and dimming are for scratch runs only.
+- Moving the cursor no longer resets a stepped loop. A loop goes back to all iterations when another test gets the focus or a new result arrives.
+- The hover in a stepped loop shows `Iteration 3 of 10` and that iteration's values for the hovered line, with `(was X)` for a value that changed since the iteration before.
+- The iteration table has a column for every variable the loop captured, not only those of the first iteration.
 - The status bar tooltip and the output header no longer name a protocol version, and the `Inline: ...` debug lines are gone from the output panel.
 
 ### Fixed
@@ -44,6 +52,9 @@ Planned as 1.0.0. ALchemist now runs on AL Runner 3 (the Rust rewrite) and nothi
 - Results no longer depend on which editor has the focus when a run ends. A result that arrived while another file or panel was active used to be painted into the wrong file, or not at all.
 - An editor you open or reveal after a run is painted too.
 - `alchemist.showCapturedValues` now does what it says: set to `false`, no captured values are painted inline. It was never read before.
+- A stepped loop places each value and message by the statement that produced it, as the all-iterations view does. It used to look for `:=` and `Message(` in the source text, so a `total += i` line showed nothing, a line with two assignments showed one, and a message could land on the wrong `Message` call.
+- `Next Iteration` and `Previous Iteration` step the loop of the file you are in. With loops on the same line number in two files they could step the other file's loop.
+- With the same file open in two editors, the highlight of a changed value now ends in both.
 - Clicks in the iteration table work: selecting a row, opening a nested loop, going back and "Show all". The panel's content security policy blocked the inline handlers they used.
 - A file is a scratch file only when it lies in ALchemist's scratch folder. A workspace path that merely contained `alchemist-scratch` used to be run as a scratch file.
 

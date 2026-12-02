@@ -114,19 +114,50 @@ suite('IterationStore', () => {
     assert.strictEqual(step.iteration, 5);
   });
 
-  test('firstIteration jumps to 1', () => {
-    const store = new IterationStore();
-    store.load(makeSingleLoop(), '/ws');
-    store.setIteration('L0', 4);
-    const step = store.firstIteration('L0')!;
-    assert.strictEqual(step.iteration, 1);
+  test('there is no first or last: the counter and the table cover them', () => {
+    const store: any = new IterationStore();
+    assert.strictEqual(store.firstIteration, undefined);
+    assert.strictEqual(store.lastIteration, undefined);
   });
 
-  test('lastIteration jumps to iterationCount', () => {
+  test('a step exposes its records with their statement next to the Map and the message texts', () => {
+    const store = new IterationStore();
+    store.load([{
+      ...makeSingleLoop()[0],
+      iterationCount: 1,
+      steps: [{
+        iteration: 1,
+        capturedValues: [
+          { variableName: 'total', value: '1', scopeName: 'OnRun', statementId: 4 },
+          { variableName: 'total', value: '9', scopeName: 'Calc', statementId: 7 },
+        ],
+        messages: ['hello'],
+        messageRecords: [{ text: 'hello', scopeName: 'OnRun', statementId: 5 }],
+        linesExecuted: [3],
+      }],
+    }], '/ws');
+    const step = store.getStep('L0', 1);
+    assert.deepStrictEqual(step.captureRecords, [
+      { variableName: 'total', value: '1', scopeName: 'OnRun', statementId: 4 },
+      { variableName: 'total', value: '9', scopeName: 'Calc', statementId: 7 },
+    ]);
+    assert.deepStrictEqual(step.messageRecords, [{ text: 'hello', scopeName: 'OnRun', statementId: 5 }]);
+    assert.strictEqual(step.capturedValues.get('total'), '9', 'the Map keeps the last value per name');
+    assert.deepStrictEqual(step.messages, ['hello']);
+  });
+
+  test('a step with no message records has an empty list', () => {
     const store = new IterationStore();
     store.load(makeSingleLoop(), '/ws');
-    const step = store.lastIteration('L0')!;
-    assert.strictEqual(step.iteration, 5);
+    assert.deepStrictEqual(store.getStep('L0', 1).messageRecords, []);
+    assert.strictEqual(store.getStep('L0', 1).captureRecords.length, 2);
+  });
+
+  test('changing what getStep returned does not change the store', () => {
+    const store = new IterationStore();
+    store.load(makeSingleLoop(), '/ws');
+    store.getStep('L0', 1).captureRecords.pop();
+    assert.strictEqual(store.getStep('L0', 1).captureRecords.length, 2);
   });
 
   test('showAll sets currentIteration to 0', () => {
@@ -351,8 +382,6 @@ suite('IterationStore — path resolution', () => {
         assert.strictEqual(store.setIteration('0', 1), undefined);
         assert.strictEqual(store.nextIteration('0'), undefined);
         assert.strictEqual(store.prevIteration('0'), undefined);
-        assert.strictEqual(store.firstIteration('0'), undefined);
-        assert.strictEqual(store.lastIteration('0'), undefined);
       });
     });
 

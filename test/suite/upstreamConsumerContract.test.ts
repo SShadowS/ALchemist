@@ -1,12 +1,10 @@
 import * as assert from 'assert';
 import * as path from 'path';
-import * as vscode from 'vscode';
 import { IterationStore } from '../../src/iteration/iterationStore';
 import { IterationData } from '../../src/iteration/types';
-import { buildCodeLenses, buildStepperText, IterationStepperDecoration } from '../../src/iteration/iterationCodeLensProvider';
+import { buildCodeLenses } from '../../src/iteration/iterationCodeLensProvider';
 import { findLoopAtCursor } from '../../src/iteration/iterationCommands';
 import { pathsEqual, findEditorsForLoopSourceFile } from '../../src/iteration/iterationViewSync';
-import { StatusBarManager } from '../../src/output/statusBar';
 
 /**
  * Contract tests for EVERY consumer of iteration data against the UPSTREAM wire
@@ -88,13 +86,13 @@ suite('Upstream consumer contract — IterationStore', () => {
   });
 });
 
-suite('Upstream consumer contract — CodeLens + stepper text', () => {
+suite('Upstream consumer contract — CodeLens', () => {
   test('buildCodeLenses emits stepper+Table lenses keyed by the integer loop id', () => {
     const lenses = buildCodeLenses(loadedStore(), ABS_LOOP);
     // Outer loop 0 (line 9) and nested loop 1 (line 10) both qualify (>=2); the
     // unsegmentable loop 2 is skipped.
     const forLoop0 = lenses.filter(l => (l.command?.arguments?.[0]) === '0');
-    assert.ok(forLoop0.length >= 4, 'prev, counter, next, table for loop 0');
+    assert.deepStrictEqual(forLoop0.map(l => l.command!.title), ['◀', 'All (3)', '▶', 'Table']);
     for (const l of forLoop0) assert.strictEqual(l.range.start.line, 8, 'loopLine 9 -> 0-based line 8');
     const table = forLoop0.find(l => l.command?.command === 'alchemist.iterationTable');
     assert.ok(table, 'a Table lens exists for loop 0');
@@ -103,51 +101,11 @@ suite('Upstream consumer contract — CodeLens + stepper text', () => {
     assert.ok(!lenses.some(l => l.command?.arguments?.[0] === '2'), 'unsegmentable loop produces no lenses');
   });
 
-  test('buildStepperText: show-all then stepped', () => {
+  test('stepping shows the counter of the stepped loop only', () => {
     const store = loadedStore();
-    assert.strictEqual(buildStepperText(store, '0'), '\u27F3 All');
     store.setIteration('0', 2);
-    assert.strictEqual(buildStepperText(store, '0'), '\u27F3 2/3');
-  });
-});
-
-suite('Upstream consumer contract — stepper decoration', () => {
-  function fakeEditor(fsPath: string, lineCount = 40): any {
-    const calls: { type: any; ranges: any[] }[] = [];
-    return {
-      _calls: calls,
-      document: {
-        uri: { fsPath },
-        lineCount,
-        lineAt: (i: number) => ({ range: { start: { line: i, character: 0 }, end: { line: i, character: 0 } } }),
-      },
-      setDecorations: (type: any, ranges: any[]) => calls.push({ type, ranges }),
-    };
-  }
-
-  test('refresh paints the stepper on the editor whose path matches the absolute sourceFile', () => {
-    const store = loadedStore();
-    const editor = fakeEditor(ABS_LOOP);
-    const origVisible = vscode.window.visibleTextEditors;
-    const origOnActive = (vscode.window as any).onDidChangeActiveTextEditor;
-    const origOnDoc = (vscode.workspace as any).onDidChangeTextDocument;
-    try {
-      (vscode.window as any).visibleTextEditors = [editor];
-      (vscode.window as any).onDidChangeActiveTextEditor = () => ({ dispose() {} });
-      (vscode.workspace as any).onDidChangeTextDocument = () => ({ dispose() {} });
-      const deco = new IterationStepperDecoration(store);
-      deco.refresh();
-      const painted = editor._calls.flatMap((c: any) => c.ranges);
-      assert.ok(painted.length >= 1, 'stepper decoration painted on the matching editor');
-      const onLoopLine = painted.find((d: any) => d.range.start.line === 8); // loopLine 9 -> line 8
-      assert.ok(onLoopLine, 'stepper sits on the loop line');
-      assert.ok(String(onLoopLine.renderOptions.after.contentText).includes('\u27F3'), 'shows the stepper glyph');
-      deco.dispose();
-    } finally {
-      (vscode.window as any).visibleTextEditors = origVisible;
-      (vscode.window as any).onDidChangeActiveTextEditor = origOnActive;
-      (vscode.workspace as any).onDidChangeTextDocument = origOnDoc;
-    }
+    const titles = buildCodeLenses(store, ABS_LOOP).map(l => l.command!.title);
+    assert.ok(titles.includes('2 of 3') && titles.includes('All (2)'), titles.join(', '));
   });
 });
 
@@ -174,19 +132,5 @@ suite('Upstream consumer contract — cursor + path matching', () => {
     const found = findEditorsForLoopSourceFile(editors, ABS_LOOP);
     assert.strictEqual(found.length, 1);
     assert.strictEqual(found[0].document.uri.fsPath, ABS_LOOP);
-  });
-});
-
-suite('Upstream consumer contract — status bar stepper', () => {
-  test('showIterationStepper reflects the current/total and wires the Table command', () => {
-    const bar = new StatusBarManager();
-    bar.showIterationStepper(2, 3);
-    assert.strictEqual((bar as any).counterItem.text, '2/3');
-    assert.strictEqual((bar as any).tableItem.command, 'alchemist.iterationTable');
-    bar.showIterationStepper(0, 3); // show-all
-    assert.strictEqual((bar as any).counterItem.text, 'All');
-    bar.hideIterationStepper();
-    assert.strictEqual((bar as any).counterItem.shown, false);
-    bar.dispose();
   });
 });

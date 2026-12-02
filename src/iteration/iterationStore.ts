@@ -12,15 +12,11 @@ export class IterationStore {
     for (const iter of iterations) {
       const steps: IterationStep[] = iter.steps.map((s) => ({
         iteration: s.iteration,
-        // The v2 wire format uses WhenWritingNull serialization (Plan E3
-        // Group C) — empty/null fields are OMITTED, not emitted as `null`
-        // or `[]`. Coerce to safe defaults so downstream consumers
-        // (IterationTablePanel.updateContent) can read `.length`/`.size`
-        // without first checking for undefined. Pre-Plan-E3 v1 wire format
-        // always emitted these arrays, so the coercion is also a forward
-        // upgrade path.
+        // The runner omits empty fields, so every list gets a default.
         capturedValues: new Map((s.capturedValues ?? []).map((cv) => [cv.variableName, cv.value])),
         messages: s.messages ?? [],
+        captureRecords: s.capturedValues ?? [],
+        messageRecords: s.messageRecords ?? [],
         linesExecuted: new Set(s.linesExecuted ?? []),
       }));
 
@@ -67,7 +63,13 @@ export class IterationStore {
     if (!entry) throw new Error(`Unknown loopId: ${loopId}`);
     const step = entry.steps.find((s) => s.iteration === iteration);
     if (!step) throw new Error(`No step ${iteration} for loop ${loopId}`);
-    return { ...step, capturedValues: new Map(step.capturedValues), linesExecuted: new Set(step.linesExecuted) };
+    return {
+      ...step,
+      capturedValues: new Map(step.capturedValues),
+      captureRecords: [...step.captureRecords],
+      messageRecords: [...step.messageRecords],
+      linesExecuted: new Set(step.linesExecuted),
+    };
   }
 
   getCurrentIteration(loopId: string): number {
@@ -103,15 +105,6 @@ export class IterationStore {
       return this.setIteration(loopId, this.getLoop(loopId).iterationCount);
     }
     return this.setIteration(loopId, Math.max(current - 1, 1));
-  }
-
-  firstIteration(loopId: string): IterationStep | undefined {
-    return this.setIteration(loopId, 1);
-  }
-
-  lastIteration(loopId: string): IterationStep | undefined {
-    const count = this.getLoop(loopId).iterationCount;
-    return this.setIteration(loopId, count);
   }
 
   showAll(loopId: string): void {

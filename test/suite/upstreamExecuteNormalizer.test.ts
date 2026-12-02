@@ -74,6 +74,28 @@ suite('upstreamExecuteNormalizer', () => {
       assert.deepStrictEqual(data.steps[1].messages, ['LOOP_2']);
     });
 
+    test('messageRecords keep the statement of each message, per iteration', () => {
+      const msgs: UpstreamMessage[] = [
+        { text: 'LOOP_1', scopeName: 'OnRun', statementId: 4, loop: 0, iteration: 1 },
+        { text: 'CALLEE', scopeName: 'Calc', statementId: 9, loop: 0, iteration: 1 },
+        { text: 'LOOP_2', scopeName: 'OnRun', statementId: 4, loop: 0, iteration: 2 },
+        { text: 'BARE', loop: 0, iteration: 2 },
+        { text: 'OTHER', scopeName: 'OnRun', statementId: 6, loop: 1, iteration: 1 },
+        { text: 'AFTER', scopeName: 'OnRun', statementId: 7 },
+      ];
+      const l = loop({ id: 0, iterations: [{ index: 1, statements: [], lines: [] }, { index: 2, statements: [], lines: [] }] });
+      const data = adaptUpstreamLoop(l, [], msgs);
+      assert.deepStrictEqual(data.steps[0].messageRecords, [
+        { text: 'LOOP_1', scopeName: 'OnRun', statementId: 4 },
+        { text: 'CALLEE', scopeName: 'Calc', statementId: 9 },
+      ]);
+      assert.deepStrictEqual(data.steps[1].messageRecords, [
+        { text: 'LOOP_2', scopeName: 'OnRun', statementId: 4 },
+        { text: 'BARE', scopeName: undefined, statementId: undefined },
+      ]);
+      assert.deepStrictEqual(data.steps[1].messages, ['LOOP_2', 'BARE'], 'the texts stay beside them');
+    });
+
     test('root loop, parent, unsegmentable, closedBy', () => {
       const root = adaptUpstreamLoop(loop({ id: 0, iterationCount: 2, iterations: [{ index: 1, statements: [], lines: [] }, { index: 2, statements: [], lines: [] }], closedBy: 'exit' }), [], []);
       assert.strictEqual(root.parentLoopId, null);
@@ -95,24 +117,25 @@ suite('upstreamExecuteNormalizer', () => {
     test('upstream: tests[].loops present', () => {
       const r = normalizeExecuteResponse({
         tests: [{ name: 'X.OnRun', loops: [loop({ id: 0, iterations: [{ index: 1, statements: [2], lines: [10] }] })], capturedValues: [cap({ variableName: 'i', value: 1, loop: 0, iteration: 1 })] }],
-        messages: [{ text: 'M', loop: 0, iteration: 1 }],
+        messages: [{ text: 'M', scopeName: 'OnRun', statementId: 3, loop: 0, iteration: 1 }],
       });
       assert.strictEqual(r.shape, 'upstream');
       assert.strictEqual(r.iterations.length, 1);
+      assert.deepStrictEqual(r.iterations[0].steps[0].messageRecords, [{ text: 'M', scopeName: 'OnRun', statementId: 3 }]);
       assert.strictEqual(r.capturedValues.length, 1);       // aggregate legacy projection rebuilt
       assert.deepStrictEqual(r.messages, ['M']);            // text projection
       assert.strictEqual(r.structuredMessages.length, 1);   // retained
     });
 
-    test('fork: top-level iterations, no tests[].loops', () => {
+    test('a response with only top-level iterations yields no iterations: v3 never sends them', () => {
       const r = normalizeExecuteResponse({
         tests: [{ name: 'X.OnRun' }],
         iterations: [{ loopId: 'L0', sourceFile: 'src/X.al', loopLine: 1, loopEndLine: 1, parentLoopId: null, parentIteration: null, iterationCount: 1, steps: [] }],
         capturedValues: [{ scopeName: 'OnRun', variableName: 'i', value: 1, statementId: 0 }],
         messages: ['M'],
       });
-      assert.strictEqual(r.shape, 'fork');
-      assert.strictEqual(r.iterations.length, 1);
+      assert.strictEqual(r.shape, 'none');
+      assert.deepStrictEqual(r.iterations, []);
       assert.deepStrictEqual(r.messages, ['M']);
     });
 
@@ -122,14 +145,14 @@ suite('upstreamExecuteNormalizer', () => {
       assert.strictEqual(r.iterations.length, 0);
     });
 
-    test('both shapes present: prefer upstream, flag conflict, never merge', () => {
+    test('top-level iterations beside tests[].loops are ignored, not merged and not flagged', () => {
       const r = normalizeExecuteResponse({
         tests: [{ name: 'X.OnRun', loops: [loop({ id: 0, iterations: [{ index: 1, statements: [], lines: [] }] })], capturedValues: [] }],
         iterations: [{ loopId: 'L0', sourceFile: 'src/X.al', loopLine: 1, loopEndLine: 1, parentLoopId: null, parentIteration: null, iterationCount: 5, steps: [] }],
       });
       assert.strictEqual(r.shape, 'upstream');
-      assert.strictEqual(r.conflict, true);
-      assert.strictEqual(r.iterations[0].loopId, '0'); // upstream, not the fork "L0"
+      assert.ok(!('conflict' in r));
+      assert.deepStrictEqual(r.iterations.map(i => i.loopId), ['0']);
     });
 
     test('multi-bundle: loop ids unique per response, captures filtered per test', () => {

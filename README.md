@@ -23,8 +23,8 @@ Live execution and inline feedback for AL (Business Central), like [Quokka.js](h
 | **Inline values** | Captured variable values appear as ghost text at the statement that assigned them. After a test run they are the values of one test: the one your cursor is in, or else the first failing test that reached the open file. Hover a line to see that test's values for it |
 | **Failure marks** | Every failed test gets a red mark and its message where it failed, or on its `procedure` line when the runner gives no position |
 | **Inline Message output** | `Message()` results appear next to the calling line (scratch runs, see Known limits) |
-| **Iteration navigation** | Step through loop iterations with the CodeLens stepper, hover links and keyboard shortcuts |
-| **Iteration table panel** | A panel listing every iteration with its variable snapshot |
+| **Iteration stepper** | A loop that ran twice or more gets a lens above it: `◀  3 of 10  ▶  Table`. Step with the arrows or `Alt+.` and `Alt+,`. Click the counter to go back to all iterations. While you step, the lines of that loop show the values of one iteration; the rest of the file keeps its values. Hover a line of the loop to see that iteration's values and what they were one iteration before |
+| **Iteration table panel** | A panel listing every iteration with every variable the loop captured |
 | **Inline hit counts** | A line that ran more than once shows `×N` |
 | **Coverage** | Test runs feed VS Code's own coverage view. Scratch runs get gutter dots and dimmed lines for code that did not run |
 | **Test Explorer** | Tests grouped by app and codeunit, with passed, failed, not run, skipped and timed out as separate states |
@@ -109,9 +109,6 @@ ALchemist starts `al-runner debug --stdio`. Breakpoints, pause, `Step Over`, `St
 | `alchemist.showHitCounts` | `true` | Show `×N` after lines that ran more than once. |
 | `alchemist.showCapturedValues` | `true` | Show captured variable values inline. |
 | `alchemist.dimUncoveredLines` | `true` | Reduce opacity of lines not reached. |
-| `alchemist.showIterationStepper` | `true` | Show CodeLens iteration stepper above loops (requires reload). |
-| `alchemist.iterationFlashDuration` | `600` | Duration in ms for value-change flash when stepping (0 disables). |
-| `alchemist.iterationHoverDetail` | `"rich"` | Iteration hover detail: `minimal`, `values`, or `rich`. |
 | `alchemist.scratchProjectAppId` | `""` | App id a project-aware scratch file runs against. Empty: you are asked. |
 
 ## Commands
@@ -126,11 +123,9 @@ ALchemist starts `al-runner debug --stdio`. Breakpoints, pause, `Step Over`, `St
 | ALchemist: Save Scratch As... | | Save scratch file to workspace |
 | ALchemist: Stop Run | | Stop after the current test |
 | ALchemist: Show Output | | Open the ALchemist output panel. It never opens on its own |
-| ALchemist: Next Iteration | `Ctrl+Shift+A →` | Step to next loop iteration |
-| ALchemist: Previous Iteration | `Ctrl+Shift+A ←` | Step to previous loop iteration |
-| ALchemist: First Iteration | `Ctrl+Shift+A Home` | Jump to first iteration |
-| ALchemist: Last Iteration | `Ctrl+Shift+A End` | Jump to last iteration |
-| ALchemist: Show All Iterations | `Ctrl+Shift+A A` | Show aggregate view of all iterations |
+| ALchemist: Next Iteration | `Alt+.` | Step the loop at the cursor to its next iteration |
+| ALchemist: Previous Iteration | `Alt+,` | Step the loop at the cursor to its previous iteration |
+| ALchemist: Show All Iterations | `Ctrl+Shift+A A` | Go back to the values of all iterations |
 | ALchemist: Open Iteration Table | `Ctrl+Shift+A T` | Open the iteration table panel |
 | ALchemist: Run Every Test of This App and Its Dependents | `Ctrl+Shift+A Shift+R` | A full run, affected or not |
 

@@ -2,13 +2,10 @@ import * as vscode from 'vscode';
 import { DecorationManager } from './decorations';
 import { IterationStore } from '../iteration/iterationStore';
 import { pathsEqual } from '../iteration/iterationViewSync';
+import { CaptureRecord, LoopInfo } from '../iteration/types';
 
 /** A loop can capture thousands of values; a hover that long is unusable. */
 const HOVER_CAPTURE_LIMIT = 50;
-
-function cmdUri(command: string, loopId: string): string {
-  return `command:${command}?${encodeURIComponent(JSON.stringify([loopId]))}`;
-}
 
 export class CoverageHoverProvider implements vscode.HoverProvider {
   constructor(
@@ -35,137 +32,44 @@ export class CoverageHoverProvider implements vscode.HoverProvider {
     const filePath = document.uri.fsPath;
     const lineNumber = position.line + 1; // Convert to 1-indexed
 
-    // Check if we're in per-iteration stepping mode
-    const steppingLoop = this.getActiveSteppingLoop(lineNumber);
+    const stepped = this.steppedLoopAt(filePath, lineNumber);
+    if (stepped) { return this.buildIterationHover(filePath, lineNumber, stepped); }
 
-    // Get the hovered word for variable matching
     const wordRange = document.getWordRangeAtPosition(position);
     const hoveredWord = wordRange ? document.getText(wordRange) : '';
-
-    if (steppingLoop) {
-      return this.buildIterationHover(hoveredWord, lineNumber, steppingLoop);
-    }
-
-    // Show-all mode: if hovering on a loop line, show nav-only hover
-    const loopLineHover = this.buildLoopLineHover(lineNumber);
-    if (loopLineHover) return loopLineHover;
-
     return this.buildAggregateHover(filePath, hoveredWord, lineNumber);
   }
 
-  /**
-   * Find a loop that's actively being stepped (not in "show all" mode).
-   * Prefers the innermost loop containing the given line number.
-   */
-  private getActiveSteppingLoop(lineNumber: number): { loopId: string; iteration: number } | undefined {
-    if (!this.iterationStore) return undefined;
-    const loops = this.iterationStore.getLoops();
-    // Find the innermost loop containing this line that is being stepped
-    const stepping = loops
-      .filter(l => !this.iterationStore!.isShowingAll(l.loopId) && l.currentIteration > 0)
+  /** The innermost loop of this file that is being stepped and holds the line. */
+  private steppedLoopAt(filePath: string, lineNumber: number): LoopInfo | undefined {
+    return this.iterationStore?.getLoops()
+      .filter(l => l.currentIteration > 0 && pathsEqual(l.sourceFile, filePath))
       .filter(l => lineNumber >= l.loopLine && lineNumber <= l.loopEndLine)
-      .sort((a, b) => (a.loopEndLine - a.loopLine) - (b.loopEndLine - b.loopLine));
-    if (stepping.length > 0) {
-      return { loopId: stepping[0].loopId, iteration: stepping[0].currentIteration };
-    }
-    // Fallback: any loop being stepped (for lines outside all loops)
-    for (const loop of loops) {
-      if (!this.iterationStore.isShowingAll(loop.loopId) && loop.currentIteration > 0) {
-        return { loopId: loop.loopId, iteration: loop.currentIteration };
-      }
-    }
-    return undefined;
+      .sort((a, b) => (a.loopEndLine - a.loopLine) - (b.loopEndLine - b.loopLine))[0];
   }
 
-  private buildIterationNavMarkdown(loopId: string, _loop: { currentIteration: number; iterationCount: number }): string {
-    if (this.iterationStore!.isShowingAll(loopId)) {
-      return `[\u25C0 Step in](${cmdUri('alchemist.iterationPrev', loopId)}) | ` +
-        `[Step in \u25B6](${cmdUri('alchemist.iterationNext', loopId)}) | ` +
-        `[Table](${cmdUri('alchemist.iterationTable', loopId)})`;
-    }
-    return `[\u25C0 Prev](${cmdUri('alchemist.iterationPrev', loopId)}) | ` +
-      `[Next \u25B6](${cmdUri('alchemist.iterationNext', loopId)}) | ` +
-      `[Show All](${cmdUri('alchemist.iterationShowAll', loopId)}) | ` +
-      `[Table](${cmdUri('alchemist.iterationTable', loopId)})`;
-  }
+  /** The values of the loop's current iteration for the statements on the hovered line, with what they were one iteration before. */
+  private buildIterationHover(filePath: string, lineNumber: number, loop: LoopInfo): vscode.Hover | undefined {
+    const index = this.decorationManager.getValueSource(filePath)?.model.forFile(filePath);
+    if (!index) return undefined;
 
-  /**
-   * Hover in per-iteration mode — shows values and coverage for the current iteration.
-   */
-  private buildIterationHover(
-    hoveredWord: string,
-    lineNumber: number,
-    stepping: { loopId: string; iteration: number },
-  ): vscode.Hover | undefined {
-    const step = this.iterationStore!.getStep(stepping.loopId, stepping.iteration);
-    const loop = this.iterationStore!.getLoop(stepping.loopId);
+    const store = this.iterationStore!;
+    const values = store.getStep(loop.loopId, loop.currentIteration).captureRecords.filter(r =>
+      r.scopeName !== undefined && r.statementId !== undefined && index.lookup(r.scopeName, r.statementId)?.line === lineNumber);
+    if (values.length === 0) return undefined;
 
-    const hoveredLower = hoveredWord.toLowerCase();
-    const matchingKey = hoveredWord ? Array.from(step.capturedValues.keys()).find(k => k.toLowerCase() === hoveredLower) : undefined;
-    const hasMatchingVar = !!matchingKey;
-    const lineExecuted = step.linesExecuted.has(lineNumber);
-
-    if (!hasMatchingVar && !lineExecuted) return undefined;
-
-    const detail = vscode.workspace.getConfiguration('alchemist').get<string>('iterationHoverDetail', 'rich');
-    const markdown = new vscode.MarkdownString();
-    markdown.isTrusted = true;
-
-    // Header
-    markdown.appendMarkdown(`**Iteration ${stepping.iteration} of ${loop.iterationCount}**\n\n`);
-
-    // Navigation links
-    markdown.appendMarkdown(this.buildIterationNavMarkdown(stepping.loopId, loop));
-    markdown.appendMarkdown('\n\n');
-
-    // Per-iteration variable value (for hovered word)
-    if (hasMatchingVar) {
-      const value = step.capturedValues.get(matchingKey)!;
-      markdown.appendCodeblock(`${matchingKey} = ${value}`, 'al');
-    }
-
-    // Values table (values + rich modes)
-    if (detail !== 'minimal' && step.capturedValues.size > 0) {
-      const changedVars = this.iterationStore!.getChangedValues(stepping.loopId, stepping.iteration);
-      const prevStep = stepping.iteration > 1 ? this.iterationStore!.getStep(stepping.loopId, stepping.iteration - 1) : null;
-
-      markdown.appendMarkdown('\n| Variable | Value |\n|----------|-------|\n');
-      for (const [name, value] of step.capturedValues) {
-        const changed = changedVars.includes(name);
-        const prevValue = prevStep?.capturedValues.get(name);
-        const changeNote = changed && prevValue !== undefined ? ` *(was ${prevValue})*` : '';
-        markdown.appendMarkdown(`| ${name} | \`${value}\`${changeNote} |\n`);
-      }
-    }
-
-    // Messages (rich mode only)
-    if (detail === 'rich' && step.messages.length > 0) {
-      markdown.appendMarkdown(`\nMessages: ${step.messages.map(m => `\`${m}\``).join(', ')}\n`);
-    }
-
-    return new vscode.Hover(markdown);
-  }
-
-  /**
-   * Show navigation hover when hovering on a loop line in show-all mode.
-   */
-  private buildLoopLineHover(lineNumber: number): vscode.Hover | undefined {
-    if (!this.iterationStore) return undefined;
-    const loops = this.iterationStore.getLoops();
-    const loop = loops.find(l => l.loopLine === lineNumber && l.iterationCount >= 2);
-    if (!loop) return undefined;
+    const before = loop.currentIteration > 1 ? store.getStep(loop.loopId, loop.currentIteration - 1).captureRecords : [];
+    const same = (a: CaptureRecord, b: CaptureRecord) => a.statementId === b.statementId
+      && a.scopeName?.toLowerCase() === b.scopeName?.toLowerCase()
+      && a.variableName.toLowerCase() === b.variableName.toLowerCase();
+    const lines = values.slice(0, HOVER_CAPTURE_LIMIT).map(v => {
+      const was = before.find(b => same(b, v))?.value;
+      return `${v.variableName} = ${v.value}${was !== undefined && was !== v.value ? `  (was ${was})` : ''}`;
+    });
 
     const markdown = new vscode.MarkdownString();
-    markdown.isTrusted = true;
-
-    if (this.iterationStore.isShowingAll(loop.loopId)) {
-      markdown.appendMarkdown(`**All iterations** (${loop.iterationCount} total)\n\n`);
-    } else {
-      markdown.appendMarkdown(`**Iteration ${loop.currentIteration} of ${loop.iterationCount}**\n\n`);
-    }
-    markdown.appendMarkdown(this.buildIterationNavMarkdown(loop.loopId, loop));
-    markdown.appendMarkdown('\n');
-
+    markdown.appendMarkdown(`**Iteration ${loop.currentIteration} of ${loop.iterationCount}**\n\n`);
+    markdown.appendCodeblock(lines.join('\n'), 'al');
     return new vscode.Hover(markdown);
   }
 

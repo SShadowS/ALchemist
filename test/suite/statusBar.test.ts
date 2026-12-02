@@ -1,4 +1,5 @@
 import * as assert from 'assert';
+import * as vscode from 'vscode';
 import { StatusBarManager } from '../../src/output/statusBar';
 import { ExecutionResult } from '../../src/runner/outputParser';
 
@@ -32,6 +33,28 @@ function makeTestResult(overrides: Partial<ExecutionResult> = {}): ExecutionResu
     ...overrides,
   };
 }
+
+suite('StatusBarManager: one item', () => {
+  test('creates one status bar item and has no iteration stepper', () => {
+    const original = vscode.window.createStatusBarItem;
+    let created = 0;
+    (vscode.window as any).createStatusBarItem = (...args: any[]) => {
+      created++;
+      return (original as any)(...args);
+    };
+    try {
+      const sb: any = new StatusBarManager();
+      sb.setRunning('test');
+      sb.setResult(makeTestResult());
+      sb.dispose();
+      assert.strictEqual(created, 1);
+      assert.strictEqual(sb.showIterationStepper, undefined);
+      assert.strictEqual(sb.hideIterationStepper, undefined);
+    } finally {
+      (vscode.window as any).createStatusBarItem = original;
+    }
+  });
+});
 
 suite('StatusBarManager tooltip', () => {
   const noProtocol = (sb: StatusBarManager, when: string) => {

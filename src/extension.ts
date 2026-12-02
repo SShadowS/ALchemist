@@ -13,10 +13,10 @@ import { ScratchManager, isScratchFile, isProjectAware, resolveScratchProjectApp
 import { AlchemistTestController } from './testing/testController';
 import { testAtCursor, pickFocusedTest, DeclaredTest } from './editor/focus';
 import { IterationStore } from './iteration/iterationStore';
-import { IterationCodeLensProvider, IterationStepperDecoration } from './iteration/iterationCodeLensProvider';
-import { registerIterationCommands, findLoopAtCursor } from './iteration/iterationCommands';
+import { IterationCodeLensProvider } from './iteration/iterationCodeLensProvider';
+import { registerIterationCommands, targetLoopId } from './iteration/iterationCommands';
 import { IterationTablePanel } from './iteration/iterationTablePanel';
-import { findEditorsForLoopSourceFile } from './iteration/iterationViewSync';
+import { findEditorsForLoopSourceFile, pathsEqual } from './iteration/iterationViewSync';
 import { WorkspaceModel, bindWorkspaceModelToVsCode, FILE_WATCH_DEBOUNCE_MS } from './workspace/workspaceModel';
 import { planRun, RunPlan, SaveScope } from './testing/saveRouting';
 
@@ -52,7 +52,7 @@ export async function stopRun(deps: {
 
 /** What `refocus` reads and drives. */
 export interface RefocusDeps {
-  manager: Pick<DecorationManager, 'getBuckets' | 'getFocusedTest' | 'setFocusedTest' | 'paint'>;
+  manager: Pick<DecorationManager, 'getBuckets' | 'getFocusedTest' | 'setFocusedTest' | 'paint' | 'applyIterationView'>;
   /** Every test declaration, with the id of its test item. */
   tests: () => Iterable<DeclaredTest & { id: string }>;
   window: { activeTextEditor: vscode.TextEditor | undefined; visibleTextEditors: readonly vscode.TextEditor[] };
@@ -60,10 +60,36 @@ export interface RefocusDeps {
   setContext: (key: string, value: boolean) => void;
 }
 
+type PaintDeps = Pick<RefocusDeps, 'manager' | 'window' | 'iterationStore'>;
+
+/** Paints one editor: the stepped loop of its file when there is one, else the All view. `steppedId` is the loop that was just stepped: it wins, and its changed values flash. */
+function paintEditor(deps: PaintDeps, editor: vscode.TextEditor, steppedId?: string): void {
+  const store = deps.iterationStore;
+  // ponytail: one stepped loop per file is painted. With two stepped in one file the other reads as All until it is stepped again; compose both when nested stepping matters.
+  const stepped = store.getLoops().filter(l => l.currentIteration > 0 && pathsEqual(l.sourceFile, editor.document.uri.fsPath));
+  const loop = stepped.find(l => l.loopId === steppedId) ?? stepped[0];
+  if (!loop) { deps.manager.paint(editor); return; }
+  deps.manager.applyIterationView(
+    editor,
+    store.getStep(loop.loopId, loop.currentIteration),
+    loop.loopId === steppedId ? store.getChangedValues(loop.loopId, loop.currentIteration) : [],
+    { start: loop.loopLine, end: loop.loopEndLine },
+  );
+}
+
 /** Repaints every visible AL editor. */
-export function paintVisibleEditors(deps: Pick<RefocusDeps, 'manager' | 'window'>): void {
+export function paintVisibleEditors(deps: PaintDeps): void {
   for (const editor of deps.window.visibleTextEditors) {
-    if (editor.document.languageId === 'al') { deps.manager.paint(editor); }
+    if (editor.document.languageId === 'al') { paintEditor(deps, editor); }
+  }
+}
+
+/** A loop was stepped or went back to All: repaints every visible editor that shows its file, whatever editor is active. */
+export function paintLoop(deps: PaintDeps, loopId: string): void {
+  const loop = deps.iterationStore.getLoops().find(l => l.loopId === loopId);
+  if (!loop) { return; }
+  for (const editor of findEditorsForLoopSourceFile(deps.window.visibleTextEditors, loop.sourceFile)) {
+    paintEditor(deps, editor, loopId);
   }
 }
 
@@ -81,10 +107,11 @@ export function refocus(deps: RefocusDeps, force = false): void {
   }) : manager.getFocusedTest();
   if (!manager.setFocusedTest(next) && !force) { return; }
 
-  paintVisibleEditors(deps);
+  // The loops first: the paint reads them, and a new focus starts at All.
   // ponytail: one loop store, so a focus change drops the loops of a scratch run until it runs again.
   const bucket = manager.getBuckets().find(b => b.id === next);
   if (bucket?.loops.length) { iterationStore.load(bucket.loops, bucket.appPath); } else { iterationStore.clear(); }
+  paintVisibleEditors(deps);
   deps.setContext('alchemist.hasIterationData', iterationStore.getLoops().some(l => iterationStore.isNavigable(l.loopId)));
 }
 
@@ -290,32 +317,28 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
     outputChannel.displayResult(result, path.basename(filePath));
     const wsPath = path.dirname(filePath);
     decorationManager.setScratchResult(result, filePath, wsPath);
-    paintVisibleEditors(refocusDeps);
+    // The loops first: the paint reads them.
     if (result.iterations.length > 0) { iterationStore.load(result.iterations, wsPath); } else { iterationStore.clear(); }
+    paintVisibleEditors(refocusDeps);
     setContext('alchemist.hasIterationData', iterationStore.getLoops().some(l => iterationStore.isNavigable(l.loopId)));
   }
 
-  /** A loop that was being stepped keeps its iteration view after a repaint. */
-  function repaintVisibleEditors(): void {
-    paintVisibleEditors(refocusDeps);
-    for (const loop of iterationStore.getLoops()) {
-      if (!iterationStore.isShowingAll(loop.loopId)) { onIterationChanged(loop.loopId); }
-    }
-  }
-
   context.subscriptions.push(
+    // A cursor move repaints only when it changes the focused test.
     vscode.window.onDidChangeTextEditorSelection((e) => {
       if (e.textEditor === vscode.window.activeTextEditor) { refocus(refocusDeps); }
     }),
     vscode.window.onDidChangeActiveTextEditor(() => refocus(refocusDeps)),
-    // An editor that just became visible has no decorations yet.
-    vscode.window.onDidChangeVisibleTextEditors(() => repaintVisibleEditors()),
-    // The stepper follows the loops that are loaded: the focused test's, or the scratch run's.
+    // An editor that just became visible has no decorations yet. A stepped loop stays stepped.
+    vscode.window.onDidChangeVisibleTextEditors(() => paintVisibleEditors(refocusDeps)),
+    // A step from a lens, a key or the table.
     iterationStore.onDidChange((event) => {
-      if (event.kind === 'cleared') { statusBar.hideIterationStepper(); }
-      if (event.kind !== 'loaded') { return; }
-      const loop = iterationStore.getLoops().find(l => l.iterationCount >= 2);
-      if (loop) { statusBar.showIterationStepper(0, loop.iterationCount); } else { statusBar.hideIterationStepper(); }
+      if (event.kind !== 'iteration-changed' && event.kind !== 'show-all') { return; }
+      try {
+        paintLoop(refocusDeps, event.loopId);
+      } catch (err) {
+        console.error('ALchemist: iteration change error:', err);
+      }
     }),
   );
 
@@ -430,76 +453,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
 
   // --- Iteration navigation ---
 
-  function onIterationChanged(loopId: string): void {
-    try {
-      // Use the loop's sourceFile to find the relevant editor(s) — NOT
-      // vscode.window.activeTextEditor. When the user steps via the
-      // Iteration Table panel webview, activeTextEditor is undefined or
-      // points at an unrelated text editor, and the stepping flow
-      // silently no-op'd (status bar updated, inline values stale).
-      // Painting all visible editors that show the loop's file makes the
-      // selector right regardless of which UI surface dispatched the step.
-      const loop = iterationStore.getLoop(loopId);
-      const editors = findEditorsForLoopSourceFile(
-        vscode.window.visibleTextEditors,
-        loop.sourceFile,
-      );
-      if (editors.length === 0) {
-        // Loop's file isn't open. Still update the status bar so the
-        // stepper indicator reflects the current iteration.
-        if (iterationStore.isShowingAll(loopId)) {
-          statusBar.showIterationStepper(0, loop.iterationCount);
-        } else {
-          statusBar.showIterationStepper(loop.currentIteration, loop.iterationCount);
-        }
-        return;
-      }
-
-      if (iterationStore.isShowingAll(loopId)) {
-        for (const editor of editors) { decorationManager.paint(editor); }
-        statusBar.showIterationStepper(0, loop.iterationCount);
-        return;
-      }
-
-      const step = iterationStore.getStep(loopId, loop.currentIteration);
-      const config = vscode.workspace.getConfiguration('alchemist');
-      const flashMs = config.get<number>('iterationFlashDuration', 600);
-      const changedVars = iterationStore.getChangedValues(loopId, loop.currentIteration);
-
-      for (const editor of editors) {
-        decorationManager.applyIterationView(editor, step, changedVars, flashMs, {
-          start: loop.loopLine,
-          end: loop.loopEndLine,
-        });
-      }
-      statusBar.showIterationStepper(loop.currentIteration, loop.iterationCount);
-    } catch (err: any) {
-      console.error('ALchemist: iteration change error:', err);
-    }
-  }
-
   registerIterationCommands(context, iterationStore);
 
-  // Also apply decorations when store changes from other sources (e.g., table panel clicks)
   context.subscriptions.push(
-    iterationStore.onDidChange((event) => {
-      if (event.kind === 'iteration-changed' || event.kind === 'show-all') {
-        onIterationChanged(event.loopId);
-      }
-    })
-  );
-
-  // Iteration table command
-  context.subscriptions.push(
+    // The loop a lens named, else the loop of the active file at the cursor, else the first loop.
     vscode.commands.registerCommand('alchemist.iterationTable', (loopId?: string) => {
-      if (!loopId) {
-        const editor = vscode.window.activeTextEditor;
-        if (editor) {
-          const cursorLine = editor.selection.active.line + 1;
-          loopId = findLoopAtCursor(iterationStore.getLoops(), cursorLine) || undefined;
-        }
-      }
-      const id = loopId || iterationStore.getLoops()[0]?.loopId;
+      const id = loopId ?? targetLoopId(iterationStore, vscode.window.activeTextEditor) ?? iterationStore.getLoops()[0]?.loopId;
       if (id) iterationTablePanel.show(id);
     })
   );
@@ -513,19 +472,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
     })
   );
 
-  // Iteration stepper — CodeLens for project files, decoration for scratch files
-  if (vscode.workspace.getConfiguration('alchemist').get<boolean>('showIterationStepper', true)) {
-    // CodeLens works in project files (inside workspace folders)
-    const codeLensProvider = new IterationCodeLensProvider(iterationStore);
-    context.subscriptions.push(
-      vscode.languages.registerCodeLensProvider({ language: 'al' }, codeLensProvider),
-      codeLensProvider
-    );
-
-    // Decoration-based stepper as fallback for scratch files (outside workspace)
-    const stepperDecoration = new IterationStepperDecoration(iterationStore);
-    context.subscriptions.push(stepperDecoration);
-  }
+  // The stepper: a lens on every loop that ran twice or more, in scratch files too.
+  const codeLensProvider = new IterationCodeLensProvider(iterationStore);
+  context.subscriptions.push(
+    vscode.languages.registerCodeLensProvider({ language: 'al' }, codeLensProvider),
+    codeLensProvider,
+  );
 
   // --- Hover provider ---
 

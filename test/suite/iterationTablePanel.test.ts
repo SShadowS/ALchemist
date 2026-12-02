@@ -40,6 +40,20 @@ suite('IterationTablePanel html', () => {
     panel.dispose();
   });
 
+  test('the columns are every variable of the loop, also one first captured in iteration 2', () => {
+    const data = loop('0', 3);
+    data.steps[1].capturedValues.push({ variableName: 'late', value: 'L2' });
+    data.steps[2].capturedValues = [{ variableName: 'only3', value: 'O3' }];
+    const { panel, html } = open([data], '0');
+    const headers = (html().match(/<th>[^<]*<\/th>/g) ?? []).join('');
+    assert.ok(headers.includes('<th>i</th><th>late</th><th>only3</th>'), headers);
+    const rows = html().split('<tr ').slice(1);
+    assert.ok(rows[0].includes('title="1"') && !rows[0].includes('L2'), 'iteration 1 has an empty cell for it');
+    assert.ok(rows[1].includes('title="L2"'), rows[1]);
+    assert.ok(rows[2].includes('title="O3"'), rows[2]);
+    panel.dispose();
+  });
+
   test('rows carry the iteration and the loop id', () => {
     const { panel, html } = open([loop('a&b', 3)], 'a&b');
     const rows = html().match(/<tr [^>]*data-iteration="\d+"[^>]*>/g) ?? [];

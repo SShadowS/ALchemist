@@ -134,14 +134,6 @@
         "title": "ALchemist: Previous Iteration"
       },
       {
-        "command": "alchemist.iterationFirst",
-        "title": "ALchemist: First Iteration"
-      },
-      {
-        "command": "alchemist.iterationLast",
-        "title": "ALchemist: Last Iteration"
-      },
-      {
         "command": "alchemist.iterationShowAll",
         "title": "ALchemist: Show All Iterations"
       },
@@ -229,23 +221,13 @@
       },
       {
         "command": "alchemist.iterationNext",
-        "key": "ctrl+shift+a right",
-        "when": "alchemist.hasIterationData"
+        "key": "alt+.",
+        "when": "editorTextFocus && editorLangId == al && alchemist.hasIterationData"
       },
       {
         "command": "alchemist.iterationPrev",
-        "key": "ctrl+shift+a left",
-        "when": "alchemist.hasIterationData"
-      },
-      {
-        "command": "alchemist.iterationFirst",
-        "key": "ctrl+shift+a home",
-        "when": "alchemist.hasIterationData"
-      },
-      {
-        "command": "alchemist.iterationLast",
-        "key": "ctrl+shift+a end",
-        "when": "alchemist.hasIterationData"
+        "key": "alt+,",
+        "when": "editorTextFocus && editorLangId == al && alchemist.hasIterationData"
       },
       {
         "command": "alchemist.iterationShowAll",
@@ -311,26 +293,6 @@
           "type": "boolean",
           "default": true,
           "description": "Show captured variable values inline."
-        },
-        "alchemist.showIterationStepper": {
-          "type": "boolean",
-          "default": true,
-          "description": "Show CodeLens iteration stepper above loops. Requires window reload to take effect."
-        },
-        "alchemist.iterationFlashDuration": {
-          "type": "number",
-          "default": 600,
-          "description": "Duration in ms for the value change flash when stepping (0 to disable)."
-        },
-        "alchemist.iterationHoverDetail": {
-          "type": "string",
-          "enum": [
-            "minimal",
-            "values",
-            "rich"
-          ],
-          "default": "rich",
-          "description": "Detail level for iteration hover: minimal (nav only), values (nav + variables), rich (nav + variables + messages)."
         },
         "alchemist.scratchProjectAppId": {
           "type": "string",

@@ -1,16 +1,15 @@
+// The hover of a stepped loop against a real document: the current iteration's values for the hovered line.
 import * as assert from 'assert';
+import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { DecorationManager } from '../../src/editor/decorations';
+import { CoverageModel } from '../../src/execution/coverageModel';
 import { IterationStore } from '../../src/iteration/iterationStore';
 import { CoverageHoverProvider } from '../../src/editor/hoverProvider';
 import { IterationData } from '../../src/iteration/types';
 
-/**
- * Consumer coverage for the iteration-aware hover against UPSTREAM-shaped data
- * (loop id "0"). In per-iteration (stepping) mode the hover must report the
- * value for the CURRENT pass, not the aggregate last value.
- */
-const APP_ROOT = path.resolve(__dirname, '../../../');
+const EXTENSION_ROOT = path.resolve(__dirname, '../../../');
 
 const SRC = [
   'codeunit 50390 LoopScratch',              // line 1
@@ -29,61 +28,75 @@ const SRC = [
   '}',                                        // 14
 ].join('\n');
 
-function upstreamStore(sourceFile: string): IterationStore {
-  const data: IterationData[] = [{
-    loopId: '0', sourceFile, loopLine: 9, loopEndLine: 12,
-    parentLoopId: null, parentIteration: null, iterationCount: 3,
-    closedBy: 'exit', unsegmentable: null,
-    steps: [
-      { iteration: 1, capturedValues: [{ variableName: 'i', value: '1' }, { variableName: 'total', value: '1' }], messages: [], linesExecuted: [9, 10, 11] },
-      { iteration: 2, capturedValues: [{ variableName: 'i', value: '2' }, { variableName: 'total', value: '3' }], messages: [], linesExecuted: [9, 10, 11] },
-      { iteration: 3, capturedValues: [{ variableName: 'i', value: '3' }, { variableName: 'total', value: '6' }], messages: [], linesExecuted: [9, 10, 11] },
+const loop = (): IterationData => ({
+  loopId: '0', sourceFile: 'Loop.al', loopLine: 9, loopEndLine: 12,
+  parentLoopId: null, parentIteration: null, iterationCount: 3,
+  closedBy: 'exit', unsegmentable: null,
+  steps: [[1, 1], [2, 3], [3, 6]].map(([i, total]) => ({
+    iteration: i,
+    capturedValues: [
+      { variableName: 'i', value: String(i), scopeName: 'OnRun', statementId: 1 },
+      { variableName: 'total', value: String(total), scopeName: 'OnRun', statementId: 2 },
     ],
-  } as unknown as IterationData];
-  const store = new IterationStore();
-  store.load(data, APP_ROOT);
-  return store;
-}
+    messages: [],
+    linesExecuted: [9, 10, 11],
+  })),
+});
 
-suite('Integration — iteration hover reflects the current pass (upstream shape)', () => {
+suite('Integration: the hover of a stepped loop', () => {
   const vscode = require('vscode');
+  let dir: string;
+  let doc: any;
+  let dm: DecorationManager;
+  let store: IterationStore;
 
-  test('hovering the loop variable while stepping shows the current-pass value', async () => {
-    const doc = await vscode.workspace.openTextDocument({ language: 'al', content: SRC });
-    const store = upstreamStore(doc.uri.fsPath);
-    store.setIteration('0', 2); // step to pass 2
-
-    const dm = new DecorationManager(APP_ROOT);
-    const provider = new CoverageHoverProvider(dm, store);
-
-    // Position on the loop-variable 'i' in the `for i := ...` line (index 8).
-    const forLineIdx = 8;
-    const text = doc.lineAt(forLineIdx).text;
-    const ch = text.indexOf('i', text.indexOf('for'));
-    const hover = provider.provideHover(doc, new vscode.Position(forLineIdx, ch));
-
-    assert.ok(hover, 'expected a hover in stepping mode');
-    const md = (hover.contents as any[]).map(c => (typeof c === 'string' ? c : c.value)).join('\n');
-    assert.ok(md.includes('i = 2'), `hover should show the per-iteration value i = 2; got:\n${md}`);
-    assert.ok(/Iteration 2 of 3/.test(md), `header should show the current pass; got:\n${md}`);
+  suiteSetup(async () => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'alch-hover-'));
+    const file = path.join(dir, 'Loop.al');
+    fs.writeFileSync(file, SRC, 'utf8');
+    doc = await vscode.workspace.openTextDocument(file);
+    dm = new DecorationManager(EXTENSION_ROOT);
+    dm.setTestValues({
+      id: 't', label: 'TestLoop', failed: false, declaration: { file, procedureLine: 2 },
+      captures: [1, 2, 3].map(i => ({ scopeName: 'OnRun', sourceFile: file, variableName: 'i', value: String(i), statementId: 1 })),
+      loops: [loop()], appPath: dir,
+      model: CoverageModel.fromFileCoverage([{
+        file: 'Loop.al',
+        statements: [
+          { id: 0, scope: 'OnRun', line: 8, column: 9, hits: 1 },
+          { id: 1, scope: 'OnRun', line: 9, column: 9, hits: 1 },
+          { id: 2, scope: 'OnRun', line: 10, column: 13, hits: 3 },
+        ],
+      }], dir),
+    });
+    dm.setFocusedTest('t');
+    store = new IterationStore();
+    store.load([loop()], dir);
+  });
+  suiteTeardown(() => {
+    dm.dispose();
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* the host may still hold the file */ }
   });
 
-  test('hovering a loop line in show-all mode offers the Table navigation link', () => {
-    const store = upstreamStore(path.resolve(APP_ROOT, 'Loop.al'));
-    // show-all is the default after load; no stepping.
-    const dm = new DecorationManager(APP_ROOT);
-    const provider = new CoverageHoverProvider(dm, store);
-    const vscodeApi = require('vscode');
-    // A synthetic document positioned on the loop line (line 9 -> index 8).
-    const doc: any = {
-      uri: { fsPath: path.resolve(APP_ROOT, 'Loop.al') },
-      lineAt: (i: number) => ({ text: '        for i := 1 to 3 do begin', range: {} }),
-      getWordRangeAtPosition: () => undefined,
-      lineCount: 14,
-    };
-    const hover = provider.provideHover(doc, new vscodeApi.Position(8, 0));
-    assert.ok(hover, 'loop-line hover should render in show-all mode');
-    const md = (hover.contents as any[]).map((c: any) => (typeof c === 'string' ? c : c.value)).join('\n');
-    assert.ok(/alchemist\.iterationTable/.test(md), 'nav hover links to the iteration table');
+  /** The hover text on a 1-based line. */
+  function hoverText(line: number): string | undefined {
+    const hover = new CoverageHoverProvider(dm, store).provideHover(doc, new vscode.Position(line - 1, 12));
+    return hover && (hover.contents as any[]).map(c => (typeof c === 'string' ? c : c.value)).join('\n');
+  }
+
+  test('a stepped loop shows the value of the current iteration for the hovered line', () => {
+    store.setIteration('0', 2);
+    const forLine = hoverText(9)!;
+    assert.ok(/Iteration 2 of 3/.test(forLine), forLine);
+    assert.ok(forLine.includes('i = 2  (was 1)') && !forLine.includes('total'), forLine);
+    assert.ok(hoverText(10)!.includes('total = 3  (was 1)'));
+    assert.ok(!/command:/.test(forLine), 'no command links');
+  });
+
+  test('in the All view the loop line shows the series of the focused test and no links', () => {
+    store.showAll('0');
+    const text = hoverText(9)!;
+    assert.ok(text.includes('TestLoop') && text.includes('i = 3'), text);
+    assert.ok(!/command:|Iteration/.test(text), text);
   });
 });

@@ -185,9 +185,6 @@ export class ServerExecutionEngine implements ExecutionEngine {
     }
 
     const norm = normalizeExecuteResponse(response);
-    if (norm.conflict) {
-      console.warn('ALchemist: response carried both upstream loops and fork iterations; using upstream.');
-    }
     return {
       mode,
       tests,

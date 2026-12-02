@@ -102,55 +102,7 @@ export class StatusBarManager {
     this.item.tooltip = `ALchemist: scratch run, ${result.durationMs}ms`;
   }
 
-  // --- Iteration stepper ---
-
-  private prevItem?: vscode.StatusBarItem;
-  private counterItem?: vscode.StatusBarItem;
-  private nextItem?: vscode.StatusBarItem;
-  private tableItem?: vscode.StatusBarItem;
-
-  showIterationStepper(current: number, total: number): void {
-    if (!this.prevItem) {
-      this.prevItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 104);
-      this.prevItem.command = 'alchemist.iterationPrev';
-      this.prevItem.tooltip = 'Previous iteration (Ctrl+Shift+A Left)';
-
-      this.counterItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 103);
-      this.counterItem.command = 'alchemist.iterationShowAll';
-      this.counterItem.tooltip = 'Show all iterations (Ctrl+Shift+A A)';
-
-      this.nextItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 102);
-      this.nextItem.command = 'alchemist.iterationNext';
-      this.nextItem.tooltip = 'Next iteration (Ctrl+Shift+A Right)';
-
-      this.tableItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 101);
-      this.tableItem.command = 'alchemist.iterationTable';
-      this.tableItem.tooltip = 'Open iteration table (Ctrl+Shift+A T)';
-    }
-
-    this.prevItem.text = '$(chevron-left)';
-    this.counterItem!.text = current === 0 ? 'All' : `${current}/${total}`;
-    this.nextItem!.text = '$(chevron-right)';
-    this.tableItem!.text = 'Table';
-
-    this.prevItem.show();
-    this.counterItem!.show();
-    this.nextItem!.show();
-    this.tableItem!.show();
-  }
-
-  hideIterationStepper(): void {
-    this.prevItem?.hide();
-    this.counterItem?.hide();
-    this.nextItem?.hide();
-    this.tableItem?.hide();
-  }
-
   dispose(): void {
     this.item.dispose();
-    this.prevItem?.dispose();
-    this.counterItem?.dispose();
-    this.nextItem?.dispose();
-    this.tableItem?.dispose();
   }
 }

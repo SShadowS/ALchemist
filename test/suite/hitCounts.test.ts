@@ -123,17 +123,15 @@ suite('hit-count decorations', () => {
     }
   });
 
-  test('applyIterationView clears whole-run hit counts so they do not persist over the per-iteration view (F5)', () => {
+  test('a stepped loop drops the whole-run count of its own lines and keeps the others', () => {
     paintFocused(ran(10));
     assert.strictEqual(lastRanges(calls, hitType()).length, 1, 'sanity check: the whole-run count was painted');
+    const step = { captureRecords: [], messageRecords: [], linesExecuted: new Set<number>() };
 
-    dm.applyIterationView(
-      fakeEditor(FILE, calls),
-      { capturedValues: new Map(), messages: [], linesExecuted: new Set() },
-      [],
-      0,
-    );
-
+    dm.applyIterationView(fakeEditor(FILE, calls), step, [], { start: 10, end: 14 });
     assert.deepStrictEqual(lastRanges(calls, hitType()), []);
+
+    dm.applyIterationView(fakeEditor(FILE, calls), step, [], { start: 20, end: 24 });
+    assert.strictEqual(lastRanges(calls, hitType()).length, 1);
   });
 });

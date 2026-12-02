@@ -1,12 +1,25 @@
 // src/iteration/types.ts
 
+/** A value one iteration captured, with the statement that captured it. */
+export interface CaptureRecord {
+  variableName: string;
+  value: string;
+  scopeName?: string;
+  statementId?: number;
+}
+
+/** A message one iteration sent, with the statement that sent it. */
+export interface MessageRecord {
+  text: string;
+  scopeName?: string;
+  statementId?: number;
+}
+
 export interface IterationStepData {
   iteration: number;
-  // scopeName/statementId retained from the upstream tags so a callee's same-named
-  // local is not silently rendered against the caller (the store's Map projection is
-  // still last-write-wins for the current UI, but the raw adapter output is faithful).
-  capturedValues: Array<{ variableName: string; value: string; scopeName?: string; statementId?: number }>;
+  capturedValues: CaptureRecord[];
   messages: string[];
+  messageRecords?: MessageRecord[];
   linesExecuted: number[];
   statementsExecuted?: number[];
 }
@@ -20,7 +33,6 @@ export interface IterationData {
   parentIteration: number | null;
   iterationCount: number;
   steps: IterationStepData[];
-  // #2056 upstream metadata, null on the fork wire.
   unsegmentable?: string | null;
   closedBy?: string | null;
 }
@@ -40,8 +52,12 @@ export interface LoopInfo {
 
 export interface IterationStep {
   iteration: number;
+  /** The last value per variable name: what the table shows. */
   capturedValues: Map<string, string>;
   messages: string[];
+  /** Every value and message with its statement: what the editor places. */
+  captureRecords: CaptureRecord[];
+  messageRecords: MessageRecord[];
   linesExecuted: Set<number>;
 }
 

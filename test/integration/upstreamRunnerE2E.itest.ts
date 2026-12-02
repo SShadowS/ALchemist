@@ -153,10 +153,7 @@ suite('Integration — the released AL.Runner renders inline in VS Code', functi
     assert.strictEqual(step!.capturedValues.get('total'), '3', 'total is 3 in pass 2');
 
     calls.length = 0;
-    dm.applyIterationView(editor, step!, store.getChangedValues(loop.loopId, 2), 0, {
-      start: loop.loopLine,
-      end: loop.loopEndLine,
-    });
+    dm.applyIterationView(editor, step!, [], { start: loop.loopLine, end: loop.loopEndLine });
     const forLine = lineOf(doc, 'for i :=');
     const capDecos = calls.filter(c => c.type === captureType).flatMap(c => c.ranges);
     const onForLine = capDecos.find(d => d.range.start.line === forLine);

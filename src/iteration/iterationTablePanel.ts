@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { IterationStore } from './iterationStore';
-import { LoopInfo } from './types';
+import { IterationStep, LoopInfo } from './types';
 
 const DEFAULT_RENDER_LIMIT = 200;
 
@@ -109,14 +109,16 @@ export class IterationTablePanel {
       return;
     }
 
-    let firstStep;
+    let steps: IterationStep[];
     try {
-      firstStep = this.store.getStep(this.currentLoopId, 1);
+      const loopId = this.currentLoopId;
+      steps = Array.from({ length: loop.iterationCount }, (_, i) => this.store.getStep(loopId, i + 1));
     } catch {
       this.renderPlaceholder('No iteration data available.');
       return;
     }
-    const varNames = Array.from(firstStep.capturedValues.keys());
+    // Every variable of the loop: one first captured in a later iteration has a column too.
+    const varNames = [...new Set(steps.flatMap((s) => [...s.capturedValues.keys()]))];
 
     // Determine how many rows to render
     const isTruncated = loop.iterationCount > this.renderLimit;
@@ -124,7 +126,7 @@ export class IterationTablePanel {
 
     const rows: string[] = [];
     for (let i = 1; i <= rowCount; i++) {
-      const step = this.store.getStep(this.currentLoopId, i);
+      const step = steps[i - 1];
       const isCurrent = i === loop.currentIteration;
 
       // Detect changed values

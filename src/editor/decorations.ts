@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import { ExecutionResult, CoverageEntry, CapturedValue } from '../runner/outputParser';
 import { CoverageModel, FileStatementIndex } from '../execution/coverageModel';
-import { IterationData } from '../iteration/types';
+import { CaptureRecord, IterationData, IterationStep } from '../iteration/types';
 import { pathsEqual } from '../iteration/iterationViewSync';
 
 /** What one test did the last time it ran, keyed by its test item id. */
@@ -43,6 +43,16 @@ interface ScratchRun {
   filePath: string;
   wsPath: string;
   source: ValueSource;
+}
+
+/** How long a value that changed since the previous iteration stays highlighted. */
+const ITERATION_FLASH_MS = 600;
+
+/** A stepped loop: its iteration, the lowercased names to flash, and its 1-based lines. */
+interface IterationView {
+  step: Pick<IterationStep, 'captureRecords' | 'messageRecords' | 'linesExecuted'>;
+  changed: Set<string>;
+  range: { start: number; end: number };
 }
 
 /** Message texts per 1-based line of one file, placed by the statement that sent them. */
@@ -139,7 +149,8 @@ export class DecorationManager {
   private readonly errorMessageDecorationType: vscode.TextEditorDecorationType;
   private readonly changedValueFlashDecorationType: vscode.TextEditorDecorationType;
   private readonly hitCountDecorationType: vscode.TextEditorDecorationType;
-  private flashTimeout: ReturnType<typeof setTimeout> | undefined;
+  /** The flash that is still on, per editor. */
+  private readonly flashTimers = new Map<vscode.TextEditor, ReturnType<typeof setTimeout>>();
 
   /** By test item id, oldest result first. Kept between runs; a test's bucket is replaced when it runs again. */
   private readonly buckets = new Map<string, TestBucket>();
@@ -264,41 +275,63 @@ export class DecorationManager {
 
   /** Paints one editor: the scratch result into its scratch file, the focused test into any other. */
   paint(editor: vscode.TextEditor): void {
+    this.render(editor);
+  }
+
+  /** Paints one editor with a loop stepped: the All view outside `loopRange` (1-based lines), the iteration inside it. */
+  applyIterationView(
+    editor: vscode.TextEditor,
+    step: IterationView['step'],
+    changedVarNames: string[],
+    loopRange: { start: number; end: number },
+  ): void {
+    this.render(editor, { step, changed: new Set(changedVarNames.map(n => n.toLowerCase())), range: loopRange });
+  }
+
+  private render(editor: vscode.TextEditor, iter?: IterationView): void {
     this.clearDecorations(editor);
 
     const config = vscode.workspace.getConfiguration('alchemist');
     const filePath = editor.document.uri.fsPath;
     const scratch = this.scratch && pathsEqual(this.scratch.filePath, filePath) ? this.scratch : undefined;
     const source = this.getValueSource(filePath);
+    const inLoop = (line: number) => iter !== undefined && line >= iter.range.start && line <= iter.range.end;
 
     // A test run shows its coverage through the Test Explorer, so the custom gutter and the dimming are scratch only.
     if (scratch) {
+      // In a stepped loop a line counts as run when the iteration ran it.
+      const coverage = !iter ? scratch.result.coverage : scratch.result.coverage.map(e => ({
+        ...e,
+        lines: e.lines.map(l => (inLoop(l.number) ? { ...l, hits: iter.step.linesExecuted.has(l.number) ? 1 : 0 } : l)),
+      }));
       if (config.get<boolean>('showGutterCoverage', true)) {
-        this.applyCoverageGutters(editor, scratch.result.coverage, filePath, scratch.wsPath);
+        this.applyCoverageGutters(editor, coverage, filePath, scratch.wsPath);
       }
       if (config.get<boolean>('dimUncoveredLines', true)) {
-        this.applyDimming(editor, scratch.result.coverage, filePath, scratch.wsPath);
+        this.applyDimming(editor, coverage, filePath, scratch.wsPath);
       }
     }
 
     if (config.get<boolean>('showInlineMessages', true)) {
       this.applyFailureMarks(editor, scratch ? this.scratchFailures(scratch.result) : this.bucketFailures(filePath));
-      if (scratch) { this.applyInlineMessages(editor, scratch.result, scratch.wsPath); }
+      if (scratch) { this.applyInlineMessages(editor, scratch, iter, inLoop); }
     }
 
     if (config.get<boolean>('showHitCounts', true)) {
       // Counts cover every test of a run, so a file no focused test reached still shows the newest ones.
       const index = source?.model.forFile(filePath)
         ?? (scratch ? undefined : this.getBuckets().reverse().map(b => b.model.forFile(filePath)).find(i => i));
-      this.applyHitCounts(editor, index);
+      this.applyHitCounts(editor, index, inLoop);
     }
 
     if (source && config.get<boolean>('showCapturedValues', true)) {
-      this.applyInlineCapturedValues(editor, source.captures, source.model);
+      this.applyInlineCapturedValues(editor, source, iter, inLoop);
     }
   }
 
   clearDecorations(editor: vscode.TextEditor): void {
+    clearTimeout(this.flashTimers.get(editor));
+    this.flashTimers.delete(editor);
     editor.setDecorations(this.coveredDecorationType, []);
     editor.setDecorations(this.uncoveredDecorationType, []);
     editor.setDecorations(this.errorLineDecorationType, []);
@@ -405,14 +438,21 @@ export class DecorationManager {
   }
 
   /** Each message goes on the line of the statement that sent it; one it cannot place is not shown inline. */
-  private applyInlineMessages(editor: vscode.TextEditor, result: ExecutionResult, workspacePath: string): void {
-    const index = result.coverageV2
-      ? CoverageModel.fromFileCoverage(result.coverageV2, workspacePath).forFile(editor.document.uri.fsPath)
-      : undefined;
+  private applyInlineMessages(
+    editor: vscode.TextEditor,
+    scratch: ScratchRun,
+    iter: IterationView | undefined,
+    inLoop: (line: number) => boolean,
+  ): void {
+    const index = scratch.source.model.forFile(editor.document.uri.fsPath);
+    // The run's messages outside a stepped loop, the iteration's inside it. With no index nothing is placed.
+    const placed = !index ? [] : [
+      ...[...messagesByLine(scratch.result.structuredMessages ?? [], index)].filter(([line]) => !inLoop(line)),
+      ...[...messagesByLine(iter?.step.messageRecords ?? [], index)].filter(([line]) => inLoop(line)),
+    ];
 
-    // With no index nothing is placed, and the last run's messages are still cleared below.
     const messageDecorations: vscode.DecorationOptions[] = [];
-    for (const [line, texts] of index ? messagesByLine(result.structuredMessages ?? [], index) : []) {
+    for (const [line, texts] of placed) {
       const lineIdx = line - 1;
       if (lineIdx >= editor.document.lineCount) { continue; }
       const entry = distributeMessages(1, texts).get(0)!;
@@ -438,51 +478,63 @@ export class DecorationManager {
     editor.setDecorations(this.messageDecorationType, messageDecorations);
   }
 
-  /** Places the captures of this file by their statement, read through the model they came with. */
-  private applyInlineCapturedValues(editor: vscode.TextEditor, capturedValues: CapturedValue[], model: CoverageModel): void {
+  /** Places the values of this file by their statement: the source's outside a stepped loop, the iteration's inside it. */
+  private applyInlineCapturedValues(
+    editor: vscode.TextEditor,
+    source: ValueSource,
+    iter: IterationView | undefined,
+    inLoop: (line: number) => boolean,
+  ): void {
     const filePath = editor.document.uri.fsPath;
-    const fileValues = capturedValues.filter(cv => cv.sourceFile && pathsEqual(cv.sourceFile, filePath));
-    const index = model.forFile(filePath);
-    if (fileValues.length === 0 || !index) return;
+    const index = source.model.forFile(filePath);
+    if (!index) return;
 
-    // Group by (statementId, lowercased variable), preserving the ordered
-    // series so loops render compactly via formatCaptureGroup. Grouping is
-    // case-normalized because AL identifiers are case-insensitive and the
-    // runner emits declaration case; display keeps the original case.
-    const groupedValues = new Map<string, CapturedValue[]>();
-    for (const cv of fileValues) {
+    const fileValues = source.captures.filter(cv => cv.sourceFile && pathsEqual(cv.sourceFile, filePath));
+    const all = this.placeValues(editor, fileValues, index, line => !inLoop(line));
+    const stepped = iter ? this.placeValues(editor, iter.step.captureRecords, index, inLoop) : [];
+    const flash = stepped.filter(p => iter!.changed.has(p.name)).map(p => p.option);
+    const settled = [...all, ...stepped].map(p => p.option);
+    if (settled.length === 0) return;
+
+    editor.setDecorations(this.capturedValueDecorationType, settled.filter(o => !flash.includes(o)));
+    if (flash.length === 0) return;
+    editor.setDecorations(this.changedValueFlashDecorationType, flash);
+    this.flashTimers.set(editor, setTimeout(() => {
+      this.flashTimers.delete(editor);
+      editor.setDecorations(this.changedValueFlashDecorationType, []);
+      editor.setDecorations(this.capturedValueDecorationType, settled);
+    }, ITERATION_FLASH_MS));
+  }
+
+  /**
+   * One inline text per statement and variable, on the line of the statement, for the lines `keep` accepts.
+   * A value whose statement the index does not know is not placed. `name` is lowercased.
+   */
+  private placeValues(
+    editor: vscode.TextEditor,
+    values: CaptureRecord[],
+    index: FileStatementIndex,
+    keep: (line: number) => boolean,
+  ): Array<{ name: string; option: vscode.DecorationOptions }> {
+    // AL names are case-insensitive, so the groups are too. The text keeps the case the runner sent.
+    const groups = new Map<string, { line: number; head: CaptureRecord; series: string[] }>();
+    for (const cv of values) {
+      if (cv.scopeName === undefined || cv.statementId === undefined) continue;
       const key = `${cv.scopeName.toLowerCase()}:${cv.statementId}:${cv.variableName.toLowerCase()}`;
-      const arr = groupedValues.get(key) ?? [];
-      arr.push(cv);
-      groupedValues.set(key, arr);
+      const group = groups.get(key);
+      if (group) { group.series.push(cv.value); continue; }
+      const line = index.lookup(cv.scopeName, cv.statementId)?.line;
+      if (line === undefined || line < 1 || line > editor.document.lineCount || !keep(line)) continue;
+      groups.set(key, { line, head: cv, series: [cv.value] });
     }
 
-    const decorations: vscode.DecorationOptions[] = [];
-    for (const [, group] of groupedValues) {
-      const head = group[0];
-      const record = index.lookup(head.scopeName, head.statementId);
-      if (!record) {
-        // Fail visible-but-quiet: a capture the table does not know about is
-        // dropped rather than placed by inference. One warning per miss keeps
-        // a stale-run mismatch diagnosable without guessing a position.
-        console.warn(
-          `[ALchemist] no statement record for ${head.scopeName}#${head.statementId} in ${filePath}; capture not placed.`,
-        );
-        continue;
-      }
-      const lineIndex = record.line - 1;
-      if (lineIndex < 0 || lineIndex >= editor.document.lineCount) continue;
-
-      const display = formatCaptureGroup(group.map(cv => cv.value));
-      decorations.push({
-        range: editor.document.lineAt(lineIndex).range,
-        renderOptions: {
-          after: { contentText: `  ${head.variableName} = ${display}` },
-        },
-      });
-    }
-
-    editor.setDecorations(this.capturedValueDecorationType, decorations);
+    return [...groups.values()].map(({ line, head, series }) => ({
+      name: head.variableName.toLowerCase(),
+      option: {
+        range: editor.document.lineAt(line - 1).range,
+        renderOptions: { after: { contentText: `  ${head.variableName} = ${formatCaptureGroup(series)}` } },
+      },
+    }));
   }
 
   /**
@@ -493,10 +545,11 @@ export class DecorationManager {
    * N is the MAX across the line's statements, not the sum: three statements
    * on one line each hit once means the line ran once.
    */
-  private applyHitCounts(editor: vscode.TextEditor, index: FileStatementIndex | undefined): void {
+  private applyHitCounts(editor: vscode.TextEditor, index: FileStatementIndex | undefined, inLoop: (line: number) => boolean): void {
     const decorations: vscode.DecorationOptions[] = [];
     for (const [line, hits] of index?.lineRollup() ?? []) {
-      if (hits <= 1) continue;
+      // A whole-run count says nothing about one iteration.
+      if (hits <= 1 || inLoop(line)) continue;
       const lineIndex = line - 1;
       if (lineIndex < 0 || lineIndex >= editor.document.lineCount) continue;
       decorations.push({
@@ -528,139 +581,6 @@ export class DecorationManager {
     });
   }
 
-  applyIterationView(
-    editor: vscode.TextEditor,
-    step: { capturedValues: Map<string, string>; messages: string[]; linesExecuted: Set<number> },
-    changedVarNames: string[],
-    flashDurationMs: number,
-    loopLineRange?: { start: number; end: number },
-  ): void {
-    // Clear existing iteration-specific decorations. hitCountDecorationType
-    // is cleared here too: it paints whole-run ×N counts, which would
-    // otherwise persist on screen over this single-iteration view (F5).
-    editor.setDecorations(this.capturedValueDecorationType, []);
-    editor.setDecorations(this.messageDecorationType, []);
-    editor.setDecorations(this.changedValueFlashDecorationType, []);
-    editor.setDecorations(this.coveredDecorationType, []);
-    editor.setDecorations(this.uncoveredDecorationType, []);
-    editor.setDecorations(this.dimmedDecorationType, []);
-    editor.setDecorations(this.hitCountDecorationType, []);
-
-    if (this.flashTimeout) {
-      clearTimeout(this.flashTimeout);
-      this.flashTimeout = undefined;
-    }
-
-    const config = vscode.workspace.getConfiguration('alchemist');
-
-    // Apply per-iteration coverage gutters (scoped to loop line range)
-    if (config.get<boolean>('showGutterCoverage', true)) {
-      const covered: vscode.DecorationOptions[] = [];
-      const uncovered: vscode.DecorationOptions[] = [];
-      const covStart = loopLineRange ? loopLineRange.start - 1 : 0;
-      const covEnd = loopLineRange ? loopLineRange.end - 1 : editor.document.lineCount - 1;
-      for (let i = covStart; i <= covEnd && i < editor.document.lineCount; i++) {
-        const lineNum = i + 1; // 1-based
-        const range = new vscode.Range(i, 0, i, 0);
-        if (step.linesExecuted.has(lineNum)) {
-          covered.push({ range });
-        } else {
-          uncovered.push({ range });
-        }
-      }
-      editor.setDecorations(this.coveredDecorationType, covered);
-      editor.setDecorations(this.uncoveredDecorationType, uncovered);
-    }
-
-    // Apply dimming for uncovered lines within loop range
-    if (config.get<boolean>('dimUncoveredLines', true)) {
-      const dimmed: vscode.DecorationOptions[] = [];
-      const dimStart = loopLineRange ? loopLineRange.start - 1 : 0;
-      const dimEnd = loopLineRange ? loopLineRange.end - 1 : editor.document.lineCount - 1;
-      for (let i = dimStart; i <= dimEnd && i < editor.document.lineCount; i++) {
-        const lineNum = i + 1; // 1-based
-        if (!step.linesExecuted.has(lineNum)) {
-          dimmed.push({ range: editor.document.lineAt(i).range });
-        }
-      }
-      editor.setDecorations(this.dimmedDecorationType, dimmed);
-    }
-
-    // Apply per-iteration captured values — only within the active loop's line range
-    const valueDecorations: vscode.DecorationOptions[] = [];
-    const flashDecorations: vscode.DecorationOptions[] = [];
-    const changedSet = new Set(changedVarNames.map((n) => n.toLowerCase()));
-
-    const startLine = loopLineRange ? loopLineRange.start - 1 : 0; // Convert 1-based to 0-based
-    const endLine = loopLineRange ? loopLineRange.end - 1 : editor.document.lineCount - 1;
-
-    // Plan E5 Group D (G8 fix): build a case-insensitive lookup against
-    // step.capturedValues. AL identifiers are case-insensitive; the
-    // runner emits declaration case (e.g., `myint`) while source text
-    // may use mixed case (e.g., `myInt`). Lower-key the Map once,
-    // preserve original casing for display purposes via `varName`.
-    const lowerKeyMap = new Map<string, string>();
-    for (const [k, v] of step.capturedValues) {
-      lowerKeyMap.set(k.toLowerCase(), v);
-    }
-
-    const assignRegex = /\b(\w+)\s*:=/;
-    for (let i = startLine; i <= endLine && i < editor.document.lineCount; i++) {
-      const lineText = editor.document.lineAt(i).text;
-      const match = lineText.match(assignRegex);
-      if (match) {
-        const varName = match[1];
-        const value = lowerKeyMap.get(varName.toLowerCase());
-        if (value !== undefined) {
-          const range = editor.document.lineAt(i).range;
-          const isChanged = changedSet.has(varName.toLowerCase());
-          const decorations = isChanged && flashDurationMs > 0 ? flashDecorations : valueDecorations;
-          decorations.push({
-            range,
-            renderOptions: {
-              after: { contentText: `  ${varName} = ${value}` },
-            },
-          });
-        }
-      }
-    }
-    editor.setDecorations(this.capturedValueDecorationType, valueDecorations);
-
-    // Apply flash to changed values
-    if (flashDecorations.length > 0 && flashDurationMs > 0) {
-      editor.setDecorations(this.changedValueFlashDecorationType, flashDecorations);
-      this.flashTimeout = setTimeout(() => {
-        editor.setDecorations(this.changedValueFlashDecorationType, []);
-        editor.setDecorations(this.capturedValueDecorationType, [...valueDecorations, ...flashDecorations]);
-        this.flashTimeout = undefined;
-      }, flashDurationMs);
-    }
-
-    // Apply per-iteration messages
-    if (step.messages.length > 0) {
-      const messageCallRegex = /\bMessage\s*\(/i;
-      const callLines: number[] = [];
-      for (let i = 0; i < editor.document.lineCount; i++) {
-        if (messageCallRegex.test(editor.document.lineAt(i).text)) {
-          callLines.push(i);
-        }
-      }
-      if (callLines.length > 0) {
-        const msgDecorations: vscode.DecorationOptions[] = [];
-        for (let c = 0; c < callLines.length && c < step.messages.length; c++) {
-          const range = editor.document.lineAt(callLines[c]).range;
-          msgDecorations.push({
-            range,
-            renderOptions: {
-              after: { contentText: `  \u2192 ${step.messages[c]}` },
-            },
-          });
-        }
-        editor.setDecorations(this.messageDecorationType, msgDecorations);
-      }
-    }
-  }
-
   dispose(): void {
     this.coveredDecorationType.dispose();
     this.uncoveredDecorationType.dispose();
@@ -671,8 +591,7 @@ export class DecorationManager {
     this.errorMessageDecorationType.dispose();
     this.changedValueFlashDecorationType.dispose();
     this.hitCountDecorationType.dispose();
-    if (this.flashTimeout) {
-      clearTimeout(this.flashTimeout);
-    }
+    for (const timer of this.flashTimers.values()) { clearTimeout(timer); }
+    this.flashTimers.clear();
   }
 }

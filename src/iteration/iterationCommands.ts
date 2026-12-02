@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import { IterationStore } from './iterationStore';
+import { pathsEqual } from './iterationViewSync';
 import { LoopInfo } from './types';
 
 /**
@@ -22,45 +23,31 @@ export function findLoopAtCursor(loops: LoopInfo[], cursorLine: number): string 
   return above.length > 0 ? above[0].loopId : null;
 }
 
-function getTargetLoopId(store: IterationStore, explicitLoopId?: string): string | null {
+/** The loop a command acts on: the one a lens named, else the loop of the editor's file at its cursor. Only a loop that can be stepped. */
+export function targetLoopId(
+  store: IterationStore,
+  editor: Pick<vscode.TextEditor, 'document' | 'selection'> | undefined,
+  explicitLoopId?: string,
+): string | null {
   if (explicitLoopId) return store.isNavigable(explicitLoopId) ? explicitLoopId : null;
-  const editor = vscode.window.activeTextEditor;
   if (!editor) return null;
-  const cursorLine = editor.selection.active.line + 1; // Convert 0-based to 1-based
-  // Only navigable loops can be stepped; an unsegmentable loop at the cursor is skipped.
-  const navigable = store.getLoops().filter((l) => store.isNavigable(l.loopId));
-  return findLoopAtCursor(navigable, cursorLine);
+  const file = editor.document.uri.fsPath;
+  const loops = store.getLoops().filter((l) => store.isNavigable(l.loopId) && pathsEqual(l.sourceFile, file));
+  return findLoopAtCursor(loops, editor.selection.active.line + 1);
 }
 
 export function registerIterationCommands(
   context: vscode.ExtensionContext,
   store: IterationStore,
 ): void {
+  const onLoop = (command: string, act: (loopId: string) => void) =>
+    vscode.commands.registerCommand(command, (loopId?: string) => {
+      const id = targetLoopId(store, vscode.window.activeTextEditor, loopId);
+      if (id) { act(id); }
+    });
   context.subscriptions.push(
-    vscode.commands.registerCommand('alchemist.iterationNext', (loopId?: string) => {
-      const id = getTargetLoopId(store, loopId);
-      if (!id) return;
-      store.nextIteration(id);
-    }),
-    vscode.commands.registerCommand('alchemist.iterationPrev', (loopId?: string) => {
-      const id = getTargetLoopId(store, loopId);
-      if (!id) return;
-      store.prevIteration(id);
-    }),
-    vscode.commands.registerCommand('alchemist.iterationFirst', (loopId?: string) => {
-      const id = getTargetLoopId(store, loopId);
-      if (!id) return;
-      store.firstIteration(id);
-    }),
-    vscode.commands.registerCommand('alchemist.iterationLast', (loopId?: string) => {
-      const id = getTargetLoopId(store, loopId);
-      if (!id) return;
-      store.lastIteration(id);
-    }),
-    vscode.commands.registerCommand('alchemist.iterationShowAll', (loopId?: string) => {
-      const id = getTargetLoopId(store, loopId);
-      if (!id) return;
-      store.showAll(id);
-    }),
+    onLoop('alchemist.iterationNext', (id) => store.nextIteration(id)),
+    onLoop('alchemist.iterationPrev', (id) => store.prevIteration(id)),
+    onLoop('alchemist.iterationShowAll', (id) => store.showAll(id)),
   );
 }

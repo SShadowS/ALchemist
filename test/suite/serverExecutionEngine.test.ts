@@ -94,7 +94,7 @@ suite('ServerExecutionEngine', () => {
     assert.deepStrictEqual(result.messages, ['M1']);
   });
 
-  test('executeScratch passes through a FORK iterations response unchanged', async () => {
+  test('executeScratch takes no loops from top-level iterations: v3 never sends them', async () => {
     const response = {
       exitCode: 0,
       tests: [{ name: 'X.OnRun', status: 'pass' }],
@@ -108,9 +108,9 @@ suite('ServerExecutionEngine', () => {
     const fakeProcess: any = { send: sendStub, dispose: sinon.stub().resolves(), isHealthy: () => true };
     const eng = new ServerExecutionEngine(fakeProcess);
     const result = await eng.executeScratch({ inlineCode: 'x', captureValues: true, iterationTracking: true });
-    assert.strictEqual(result.iterations.length, 1);
-    assert.strictEqual(result.iterations[0].loopId, 'L0');
+    assert.deepStrictEqual(result.iterations, []);
     assert.deepStrictEqual(result.messages, ['M']);
+    assert.strictEqual(result.capturedValues.length, 1);
   });
 });
 
