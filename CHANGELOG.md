@@ -2,6 +2,35 @@
 
 ## [Unreleased]
 
+Planned as 1.0.0. ALchemist now runs on AL Runner 3 (the Rust rewrite) and nothing else.
+
+### Breaking
+- AL Runner 3.0.0-alpha.16 or newer is required. AL Runner 2 is not supported any more, and there is no fallback.
+- ALchemist no longer installs the runner. Put `al-runner` on your PATH or set `alchemist.alRunnerPath`. An AL Runner 2 copy earlier on the PATH is skipped, and a runner that is too old gives an error that names the copy and its version.
+- `alchemist.dotnetPath` is gone. AL Runner 3 needs no .NET SDK.
+- A dependency you only have as a compiled `.app` without source cannot be run against. AL Runner 3 compiles dependencies from source.
+- The precision/fallback tier in the status bar is gone, with the tree-sitter index behind it. AL Runner now decides which tests a change affects.
+
+### Added
+- Running a test, a codeunit or a selection from the Test Explorer runs only those tests, not the whole app.
+- Saving a file runs the tests the change can affect (`testRunOnSave: current`). When nothing is affected, the last results stay on screen and the output panel says how many tests were left alone.
+- Test Explorer states for tests the runner did not run, skipped tests and timed-out tests. They used to show as errors.
+- Inline values and loop iterations on test runs come straight from the runner, per test.
+- The debugger steps: `Step Over`, `Step Into` and `Step Out` work, and debugging one test runs only that test.
+- `ALchemist: Stop Run` stops after the current test and keeps the runner warm. The runner is killed only when a test does not end within 5 seconds.
+- Scratch runs show coverage gutters, dimmed lines and a coverage percentage again, from the runner's statement table.
+
+### Changed
+- A project-aware scratch file runs as a small generated app that depends on the app you pick. ALchemist writes the `app.json` next to the scratch file and removes it with the file.
+- `Message()` output in scratch files is placed by statement, not by matching `Message(` in the source text.
+- "Run Wider Scope" is now "Run Every Test of This App and Its Dependents": a full run, affected or not.
+- No runtime npm dependencies are left (tree-sitter and the XML parser are gone), so the extension is smaller.
+
+### Known limits
+- No inline `Message()` output on test runs yet (aldevtools/BusinessCentral.AL.Runner#9984).
+- A failed test is not marked at its source line, and stack frames are text (aldevtools/BusinessCentral.AL.Runner#9985).
+- AL Runner 3 is in alpha. Its protocol refuses fields it does not know, so a runner newer than the one tested here can break a run until ALchemist catches up.
+
 ## 0.6.1 (2026-09-08)
 
 ### Changed

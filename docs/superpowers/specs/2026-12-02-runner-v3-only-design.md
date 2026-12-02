@@ -116,7 +116,19 @@ Each stage leaves a working extension. Each starts with failing tests against re
 4. Debugger: `debug --stdio`, `--test-exact`. Done. Verified live: breakpoint, stack, locals,
    `next`/`stepIn`/`stepOut`, one selected test.
 5. Selection and save: `runSelectedOnly`, `affectedOnly`, cancel; then delete routing and symbols.
-6. Settings cleanup, changelog, 1.0.0.
+   Done. Verified live: a selection is the complement in `excludeTestsExact` with `runSelectedOnly`
+   (the runner has no list of tests to include); `affectedOnly` ran 0 of 6 when nothing changed and
+   4 of 6 after an edit to `ProbeLib`; `cancel` ended a run after the current test (exit 130) and the
+   next request reused the compile. The runner refuses a selection together with `affectedOnly`, so a
+   save sends `affectedOnly` alone. `routing/`, `symbols/`, the tree-sitter and XML dependencies, the
+   old output parsers and the v1/v2 parity suite are deleted.
+   Found on the way: scratch runs had no gutters, dimming or coverage percentage on v3. They are now
+   derived from the statement table (`lineCoverage`).
+6. Settings cleanup, changelog, 1.0.0. Done except the version number: README and changelog are
+   written, the changelog entry sits under Unreleased, and the release bumps the version.
+   The version gate is now `3.0.0-alpha.16` with pre-release order.
+   Not done: the `RunResult` type and the `runnerClient` rename from the design above. `ExecutionResult`
+   and `execution/` stay as they are; the rename changes no behavior.
 
 ## Risks
 
@@ -124,5 +136,6 @@ Each stage leaves a working extension. Each starts with failing tests against re
 - The protocol is alpha and refuses unknown request fields: one stale field breaks every run.
 - Cold start with Microsoft's apps takes about a minute; it needs visible progress.
 - `errors` now means "not run"; every place that shows it must change.
-- The version gate cannot tell alphas apart: `3.0.0-alpha.9` passes it but refuses `"coverage": "hit"`.
-  Before release, gate on the alpha number or on a capability probe.
+- The version gate is `3.0.0-alpha.16`, the build of `main` this was verified on. Whether the
+  published alpha.16 has every field used here is not checked.
+- After an `affectedOnly` run the Test Explorer coverage shows only the tests that ran.
