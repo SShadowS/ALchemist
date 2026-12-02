@@ -98,9 +98,13 @@ suite('ServerExecutionEngine: recorded v3 execute', () => {
     });
   });
 
-  test('the statement table lands in coverageV2, never in the cobertura field', async () => {
+  test('the statement table lands in coverageV2, and the line coverage is derived from it', async () => {
     const { result } = await run();
-    assert.deepStrictEqual(result.coverage, []);
+    // What the scratch gutters, the dimming and the coverage percentage read.
+    assert.deepStrictEqual(result.coverage.map(e => e.lines), [[
+      { number: 8, hits: 1 }, { number: 9, hits: 3 }, { number: 10, hits: 3 }, { number: 12, hits: 1 },
+    ]]);
+    assert.strictEqual(result.coverage[0].filename, result.coverageV2![0].file);
     assert.strictEqual(result.coverageV2!.length, 1);
     assert.ok(result.coverageV2![0].statements!.length > 0);
   });
@@ -229,8 +233,8 @@ suite('ServerExecutionEngine v2 passthrough', () => {
     const result = await engine.runTests({ sourcePaths: ['./src'], coverage: true });
     assert.strictEqual(result.coverageV2!.length, 1);
     assert.strictEqual(result.coverageV2![0].file, 'src/Foo.al');
-    // Legacy `coverage` (CoverageEntry shape) stays empty in v2 path.
-    assert.deepStrictEqual(result.coverage, []);
+    // The line coverage is derived per file; this file has no statement rows.
+    assert.deepStrictEqual(result.coverage, [{ className: '', filename: 'src/Foo.al', lineRate: 0, lines: [] }]);
   });
 
   test('an answer without a summary line is a failure, not a v1 result', async () => {

@@ -41,6 +41,7 @@ class StreamingFakeEngine implements ExecutionEngine {
   }
   isHealthy(): boolean { return true; }
   async cancel(): Promise<void> { /* noop */ }
+  async stop(): Promise<boolean> { return true; }
   async dispose(): Promise<void> { /* noop */ }
 }
 

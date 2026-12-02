@@ -3,7 +3,7 @@ import { ExecutionResult, TestResult } from '../runner/outputParser';
 import { TestEvent, FileCoverage, ProtocolLine } from './protocolV2Types';
 import { v2ToV1Captured } from './captureValueAdapter';
 import { normalizeExecuteResponse, adaptUpstreamLoop } from './upstreamExecuteNormalizer';
-import { statementFiles } from './coverageModel';
+import { statementFiles, lineCoverage } from './coverageModel';
 import { classifyTest } from '../runner/testOutcome';
 
 const STATUS_MAP: Record<string, 'passed' | 'failed' | 'errored'> = {
@@ -20,6 +20,9 @@ interface ServerProcessLike {
 }
 
 export class ServerExecutionEngine implements ExecutionEngine {
+  /** The requests the runner has not answered yet. */
+  private readonly running = new Set<Promise<unknown>>();
+
   constructor(private readonly process: ServerProcessLike) {}
 
   async runTests(req: RunTestsRequest, onTest?: (event: TestEvent) => void): Promise<ExecutionResult> {
@@ -32,6 +35,12 @@ export class ServerExecutionEngine implements ExecutionEngine {
     if (req.iterationTracking) { payload.iterationTracking = true; }
     // The full table, not "hit": the Test Explorer's coverage needs the statements that did not run.
     if (req.coverage) { payload.coverage = true; }
+    if (req.affectedOnly) {
+      payload.affectedOnly = true;
+    } else if (req.excludeTestsExact?.length) {
+      payload.excludeTestsExact = req.excludeTestsExact;
+      if (req.runSelectedOnly) { payload.runSelectedOnly = true; }
+    }
 
     const testEvents: TestEvent[] = [];
     const onEvent = (event: ProtocolLine) => {
@@ -43,7 +52,7 @@ export class ServerExecutionEngine implements ExecutionEngine {
 
     let response: any;
     try {
-      response = await this.process.send(payload, onEvent);
+      response = await this.track(this.process.send(payload, onEvent));
     } catch (err: any) {
       return failureResult(err.message ?? String(err), startTime, 'test');
     }
@@ -80,8 +89,15 @@ export class ServerExecutionEngine implements ExecutionEngine {
         notRun: response.notRun ?? 0,
         skipped: response.skipped ?? 0,
         flagged: response.flagged ?? 0,
+        ...(response.selection?.mode === 'affected' ? {
+          affected: {
+            ran: response.selection.ran ?? 0,
+            skipped: response.selection.skipped ?? 0,
+            skippedFailing: response.selection.skippedFailing ?? 0,
+          },
+        } : {}),
       },
-      coverage: [],
+      coverage: lineCoverage(Array.isArray(response.coverage) ? response.coverage : undefined),
       coverageV2: Array.isArray(response.coverage) ? (response.coverage as FileCoverage[]) : undefined,
       exitCode: response.exitCode ?? 0,
       durationMs: Date.now() - startTime,
@@ -118,14 +134,33 @@ export class ServerExecutionEngine implements ExecutionEngine {
     }
   }
 
+  async stop(graceMs: number): Promise<boolean> {
+    if (this.running.size === 0) { return true; }
+    await this.cancel();
+    let timer: NodeJS.Timeout | undefined;
+    const ended = await Promise.race([
+      Promise.allSettled([...this.running]).then(() => true),
+      new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), graceMs); }),
+    ]);
+    clearTimeout(timer);
+    return ended;
+  }
+
   async dispose(): Promise<void> {
     await this.process.dispose();
+  }
+
+  private track<T>(request: Promise<T>): Promise<T> {
+    this.running.add(request);
+    const done = () => { this.running.delete(request); };
+    request.then(done, done);
+    return request;
   }
 
   private async executeSingle(payload: any, startTime: number, mode: 'test' | 'scratch'): Promise<ExecutionResult> {
     let response: any;
     try {
-      response = await this.process.send(payload);
+      response = await this.track(this.process.send(payload));
     } catch (err: any) {
       return failureResult(err.message ?? String(err), startTime, mode);
     }
@@ -163,7 +198,7 @@ export class ServerExecutionEngine implements ExecutionEngine {
       messages: norm.messages.length > 0 ? norm.messages : (response.messages ?? []),
       stderrOutput: [],
       summary,
-      coverage: [],
+      coverage: lineCoverage(coverageV2),
       coverageV2,
       exitCode: response.exitCode ?? 0,
       durationMs: Date.now() - startTime,

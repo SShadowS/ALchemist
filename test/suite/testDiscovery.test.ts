@@ -290,7 +290,7 @@ codeunit 50201 CombinedAttrTest
     const result = discoverTestsFromContent(content, 'CombinedAttr.al');
     // Behavior: TEST_ATTR_REGEX is /^\s*\[Test\]\s*$/i — strict equality, requiring
     // [Test] alone on the line. Combined-attribute syntax [Test, HandlerFunctions(...)]
-    // does NOT match. This is a known limitation; Plan B's tree-sitter discovery fixes it.
+    // does NOT match. This is a known limit of the regex discovery.
     assert.strictEqual(result.length, 0, 'documented gap: comma-separated [Test, HandlerFunctions(...)] not detected; stacked [Test] then [HandlerFunctions(...)] on next line works (Plan B fixes via tree-sitter)');
   });
 

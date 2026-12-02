@@ -210,6 +210,26 @@ suite('DecorationManager — coverageV2 retires custom gutter', () => {
     dm.dispose();
   });
 
+  test('a scratch run has no Test Explorer coverage: its gutters and dimming are painted', () => {
+    const dm = new DecorationManager(__dirname);
+    const calls: Array<{ type: any; ranges: any[] }> = [];
+    const fakeEditor = makeFakeEditor('/some/workspace/Foo.al', calls);
+    const scratch: ExecutionResult = {
+      ...makeV2Result([]),
+      mode: 'scratch',
+      coverage: [{ className: '', filename: 'Foo.al', lineRate: 0.5, lines: [{ number: 1, hits: 3 }, { number: 2, hits: 0 }] }],
+      coverageV2: [{ file: 'Foo.al', statements: [] }],
+    };
+
+    dm.applyResults(fakeEditor, scratch, '/some/workspace');
+
+    const last = (type: any) => [...calls].reverse().find(c => c.type === type)!;
+    assert.strictEqual(last((dm as any).coveredDecorationType).ranges.length, 1);
+    assert.strictEqual(last((dm as any).uncoveredDecorationType).ranges.length, 1);
+    assert.strictEqual(last((dm as any).dimmedDecorationType).ranges.length, 1, 'the line that did not run is dimmed');
+    dm.dispose();
+  });
+
   test('v1 (no coverageV2) → custom coverage decorations applied normally', () => {
     const dm = new DecorationManager(__dirname);
     const calls: Array<{ type: any; ranges: any[] }> = [];

@@ -2,18 +2,32 @@ import * as cp from 'child_process';
 
 /** Finds an AL Runner v3 binary. ALchemist installs nothing: the user provides the runner. */
 
-export const MIN_AL_RUNNER_VERSION = '3.0.0';
+/** The oldest build ALchemist was verified against. Older alphas refuse requests it sends. */
+export const MIN_AL_RUNNER_VERSION = '3.0.0-alpha.16';
 export const INSTALL_GUIDE_URL = 'https://aldev.tools/al-runner/';
 
-/** Negative when a < b, 0 when equal, positive when a > b. Pre-release suffixes are ignored. */
+/** Negative when a < b, 0 when equal, positive when a > b, by semver precedence (`3.0.0-alpha.9` < `3.0.0-alpha.16` < `3.0.0`). */
 export function compareSemver(a: string, b: string): number {
-  const parts = (v: string) => {
-    const [major, minor, patch] = v.split('-')[0].split('.');
-    return [major, minor, patch].map(n => parseInt(n, 10) || 0);
+  const parse = (v: string) => {
+    const dash = v.indexOf('-');
+    const core = (dash < 0 ? v : v.slice(0, dash)).split('.');
+    return {
+      core: [0, 1, 2].map(i => parseInt(core[i], 10) || 0),
+      pre: dash < 0 ? undefined : v.slice(dash + 1).split('.'),
+    };
   };
-  const [aMajor, aMinor, aPatch] = parts(a);
-  const [bMajor, bMinor, bPatch] = parts(b);
-  return (aMajor - bMajor) || (aMinor - bMinor) || (aPatch - bPatch);
+  const x = parse(a), y = parse(b);
+  const core = (x.core[0] - y.core[0]) || (x.core[1] - y.core[1]) || (x.core[2] - y.core[2]);
+  if (core !== 0 || (!x.pre && !y.pre)) { return core; }
+  if (!x.pre) { return 1; }
+  if (!y.pre) { return -1; }
+  for (let i = 0; i < Math.min(x.pre.length, y.pre.length); i++) {
+    const p = x.pre[i], q = y.pre[i];
+    const numeric = /^\d+$/.test(p) && /^\d+$/.test(q);
+    const diff = numeric ? Number(p) - Number(q) : p.localeCompare(q);
+    if (diff !== 0) { return diff; }
+  }
+  return x.pre.length - y.pre.length;
 }
 
 /** The version on the first line of `al-runner --version`. v3 lists other PATH copies on later lines. */

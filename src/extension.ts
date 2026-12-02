@@ -18,52 +18,18 @@ import { registerIterationCommands, findLoopAtCursor } from './iteration/iterati
 import { IterationTablePanel } from './iteration/iterationTablePanel';
 import { findEditorsForLoopSourceFile } from './iteration/iterationViewSync';
 import { WorkspaceModel, bindWorkspaceModelToVsCode, FILE_WATCH_DEBOUNCE_MS } from './workspace/workspaceModel';
-import { ParseCache } from './symbols/parseCache';
-import { SymbolIndex, bindSymbolIndexToVsCode } from './symbols/symbolIndex';
-import { TestRouter } from './routing/testRouter';
-import { TreeSitterTestRouter } from './routing/treeSitterTestRouter';
-import { TestProcedure } from './symbols/types';
-import { AlApp } from './workspace/types';
+import { planSaveRuns, SaveScope } from './testing/saveRouting';
 
-export interface SaveRoutingPlan {
-  tier: 'precision' | 'fallback';
-  reason?: string;
-  apps: AlApp[];
-  affectedTests: TestProcedure[];
+/** What to say when a save changed nothing any test depends on; undefined for every other result. */
+export function nothingAffectedNote(result: import('./runner/outputParser').ExecutionResult): string | undefined {
+  const affected = result.summary?.affected;
+  if (!affected || affected.ran !== 0) { return undefined; }
+  const failing = affected.skippedFailing > 0 ? `, ${affected.skippedFailing} still failing from an earlier run` : '';
+  return `No test is affected by this change: ${affected.skipped} not run again${failing}.`;
 }
 
-export function routeSave(
-  filePath: string,
-  scope: 'current' | 'all' | 'off',
-  workspaceModelLocal: WorkspaceModel,
-  router: TestRouter | undefined,
-  appIdForTest?: (t: TestProcedure) => string | undefined,
-): SaveRoutingPlan {
-  if (scope === 'off') return { tier: 'fallback', apps: [], affectedTests: [] };
-  if (scope === 'all') return { tier: 'fallback', apps: workspaceModelLocal.getApps(), affectedTests: [] };
-
-  // scope === 'current'
-  const owning = workspaceModelLocal.getAppContaining(filePath);
-  if (!owning) return { tier: 'fallback', apps: [], affectedTests: [], reason: 'file outside any AL app' };
-
-  if (router && router.isAvailable()) {
-    const result = router.getTestsAffectedBy(filePath, owning);
-    if (result.confident) {
-      let apps = workspaceModelLocal.getDependents(owning.id);
-      if (appIdForTest) {
-        const affectedAppIds = new Set<string>();
-        for (const t of result.tests) {
-          const id = appIdForTest(t);
-          if (id) affectedAppIds.add(id);
-        }
-        apps = apps.filter(a => affectedAppIds.has(a.id));
-      }
-      return { tier: 'precision', apps, affectedTests: result.tests };
-    }
-    return { tier: 'fallback', apps: workspaceModelLocal.getDependents(owning.id), affectedTests: [], reason: result.reason };
-  }
-  return { tier: 'fallback', apps: workspaceModelLocal.getDependents(owning.id), affectedTests: [], reason: 'router not ready' };
-}
+/** How long a stopped run may take to end before the runner is killed. */
+const STOP_GRACE_MS = 5000;
 
 /**
  * Decide whether the "file filter dropped all captures" diagnostic should
@@ -110,10 +76,6 @@ let workspaceModel: WorkspaceModel;
 let modelBinding: { dispose(): void } | undefined;
 let treeRefreshTimer: NodeJS.Timeout | undefined;
 let modelChangeUnsub: (() => void) | undefined;
-let parseCache: ParseCache | undefined;
-let symbolIndex: SymbolIndex | undefined;
-let testRouter: TestRouter | undefined;
-let symbolWatcherBinding: { dispose(): void } | undefined;
 
 /**
  * Await engine readiness then invoke fn. Shows an error and returns undefined
@@ -122,7 +84,7 @@ let symbolWatcherBinding: { dispose(): void } | undefined;
 async function withEngine<T>(fn: (engine: ExecutionEngine) => Promise<T>): Promise<T | undefined> {
   await executionEngineReady;
   if (!executionEngine) {
-    vscode.window.showErrorMessage('ALchemist: AL.Runner not available');
+    vscode.window.showErrorMessage('ALchemist: AL Runner is not available');
     return undefined;
   }
   return fn(executionEngine);
@@ -144,7 +106,7 @@ export interface TestHooks {
    * Drive the engine directly with a runtests request and pipe the result
    * through `handleResult` (the same path the runNow command uses). Returns
    * the result so the caller doesn't have to poll `getLastExecutionResult`.
-   * Skips the workspace-folder + routeSave plumbing that the runNow / save
+   * Skips the workspace-folder + save-plan plumbing that the runNow / save
    * paths require — useful for smoke-testing the engine + decoration flow
    * without needing a full workspace mount.
    */
@@ -173,27 +135,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
     workspaceModel = new WorkspaceModel(folderPaths, msg => outputChannel.appendLine(msg));
     await workspaceModel.scan();
     modelBinding = bindWorkspaceModelToVsCode(workspaceModel, vscode);
-
-    // L1-L4: tree-sitter precision stack (async, non-blocking)
-    parseCache = new ParseCache(path.join(context.extensionPath, 'dist'));
-    void (async () => {
-      await parseCache.initialize();
-      if (!parseCache.isAvailable()) {
-        outputChannel.appendLine('ALchemist: tree-sitter WASM unavailable; staying on regex tier');
-        statusBar.setTier('regex');
-        return;
-      }
-      symbolIndex = new SymbolIndex();
-      statusBar.setTier('regex', 'indexing 0/0');
-      await symbolIndex.initialize(workspaceModel, parseCache, (current, total) => {
-        statusBar.setTier('regex', `indexing ${current}/${total}`);
-      });
-      if (symbolIndex.isReady()) {
-        testRouter = new TreeSitterTestRouter(symbolIndex);
-        symbolWatcherBinding = bindSymbolIndexToVsCode(symbolIndex, vscode);
-        statusBar.setTier('precision');
-      }
-    })();
 
     // testController uses a lazy getter so it can be constructed before the engine is ready
     testController = new AlchemistTestController(() => executionEngine, workspaceModel, handleResult);
@@ -226,76 +167,24 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
     void testController.refreshTestsFromModel(workspaceModel);
   });
 
-  // --- Save → controller bridge (Plan E2.1 Task 6) ---
-  //
-  // Programmatic entry into TestController.runTestsForRequest so that
-  // save-triggered runs share the v2 streaming pipeline (live run.passed/
-  // failed events, native run.addCoverage, clickable TestMessageStackFrames)
-  // with Test-Explorer-initiated runs.
-  //
-  // The two prior direct `engine.runTests({...})` call sites in this file
-  // (the save handler and runWiderScope) are replaced by this helper. By
-  // building a TestRunRequest from the controller's compound-id tree, we
-  // delegate the per-app loop, source-path resolution, and result handling
-  // (via the `onResult` callback wired in the controller constructor) back
-  // to the same code path that Test Explorer uses.
-  async function runViaController(
-    affectedAppIds: string[],
-    affectedTestNames: string[] | undefined,
-    token: vscode.CancellationToken,
-  ): Promise<void> {
-    if (!testController) { return; }
-    if (affectedAppIds.length === 0) { return; }
-
-    let include: vscode.TestItem[] | undefined;
-
-    // Tier 1 (precision): both app ids and specific test names — narrow to
-    // the matching test items so the controller only invokes engine.runTests
-    // once per affected app, AND the user sees per-test progress in Test
-    // Explorer.
-    if (affectedTestNames && affectedTestNames.length > 0) {
-      const items = testController.getTestItemsById();
-      const matched: vscode.TestItem[] = [];
-      const appIdSet = new Set(affectedAppIds);
-      for (const [id, item] of items) {
-        // Compound id shape: `test-<appGuid>-<codeunitId>-<procName>`.
-        // Extract the appGuid prefix and check membership against the
-        // affected app set.
-        const match = /^test-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})-/i.exec(id);
-        if (!match) { continue; }
-        if (!appIdSet.has(match[1])) { continue; }
-        if (affectedTestNames.includes(item.label)) {
-          matched.push(item);
-        }
-      }
-      if (matched.length > 0) {
-        include = matched;
-      }
-      // If matched.length === 0 the test names didn't resolve (stale tree,
-      // discoverer/router skew). Fall through to app-scoped include below.
+  /** Runs the tests of the given apps through the Test Explorer's own run, so a save streams like a click. */
+  async function runViaController(appIds: string[], opts: { affectedOnly?: boolean } = {}): Promise<void> {
+    if (!testController || appIds.length === 0) { return; }
+    await executionEngineReady;
+    if (!executionEngine) {
+      vscode.window.showErrorMessage('ALchemist: AL Runner is not available');
+      return;
     }
-
-    // Tier 2 (fallback or precision-with-no-test-match): no specific tests
-    // — scope to the affected apps by including their `app-<guid>` items.
-    // The controller's resolveAppsForRequest groups by guid, so this
-    // narrows engine invocations to exactly the requested apps.
-    if (!include) {
-      const appItems: vscode.TestItem[] = [];
-      for (const appId of affectedAppIds) {
-        const appItem = testController.getAppTestItem(appId);
-        if (appItem) { appItems.push(appItem); }
-      }
-      // If none of the affected apps are present in the tree (e.g. the
-      // tree hasn't refreshed after a workspace change), include stays
-      // undefined and the controller's "Run All" path fires. That's a
-      // safe degradation — better than silently running nothing.
-      if (appItems.length > 0) {
-        include = appItems;
-      }
+    // An app the tree does not show yet leaves `include` empty: that runs every app, which is safer than none.
+    const appItems = appIds.map(id => testController.getAppTestItem(id)).filter((i): i is vscode.TestItem => !!i);
+    const request = new vscode.TestRunRequest(appItems.length > 0 ? appItems : undefined);
+    statusBar.setRunning('test');
+    const cts = new vscode.CancellationTokenSource();
+    try {
+      await testController.runTestsForRequest(request, cts.token, opts);
+    } finally {
+      cts.dispose();
     }
-
-    const request = new vscode.TestRunRequest(include, undefined, undefined);
-    await testController.runTestsForRequest(request, token);
   }
 
   /** Runs a scratch file, alone or against the app a project-aware scratch file names. */
@@ -326,6 +215,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
   // --- Result handler (shared between on-save and runNow) ---
 
   function handleResult(result: import('./runner/outputParser').ExecutionResult): void {
+    const note = nothingAffectedNote(result);
+    if (note) {
+      // The last results stay on screen: this run has no values and no coverage to show.
+      statusBar.setIdle();
+      outputChannel.appendLine(note);
+      return;
+    }
     statusBar.setResult(result);
 
     // Surface protocol version on the status bar tooltip.
@@ -438,51 +334,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
       if (isScratchFile(filePath)) {
         await runScratch(filePath, doc.getText());
       } else {
-        // Multi-app test routing — precision or fallback tier via routeSave
-        const scope = config.get<'current' | 'all' | 'off'>('testRunOnSave', 'current');
-        const savePlan = routeSave(
-          filePath,
-          scope,
-          workspaceModel,
-          testRouter,
-          symbolIndex ? (t) => symbolIndex!.getAppIdForTest(t) : undefined,
-        );
-
-        if (savePlan.tier === 'precision') {
-          statusBar.setTier('precision', `${savePlan.affectedTests.length} tests / ${savePlan.apps.length} apps`);
-        } else if (savePlan.reason) {
-          statusBar.setTier('fallback', undefined, savePlan.reason);
-        }
-
-        // Route the save-triggered run through the TestController so it
-        // uses the same v2 streaming pipeline as Test-Explorer-initiated
-        // runs. The controller's run-profile body iterates the affected
-        // apps, resolves source paths, and forwards the per-app summary
-        // via the `onResult` callback (= `handleResult`) we wired in the
-        // controller constructor. So we DON'T call handleResult here.
-        if (savePlan.apps.length > 0) {
-          // Engine readiness gate — controller would otherwise show a
-          // "not yet ready" message and bail mid-run.
-          await executionEngineReady;
-          if (!executionEngine) {
-            vscode.window.showErrorMessage('ALchemist: AL.Runner not available');
-            return;
-          }
-          statusBar.setRunning('test');
-          // Per-save cancellation source: future Stop button could
-          // dispatch through this token. Disposed in finally so listeners
-          // detach even on errors.
-          const cts = new vscode.CancellationTokenSource();
-          try {
-            const affectedAppIds = savePlan.apps.map(a => a.id);
-            const affectedTestNames = savePlan.tier === 'precision'
-              ? savePlan.affectedTests.map(t => t.procName)
-              : undefined;
-            await runViaController(affectedAppIds, affectedTestNames, cts.token);
-          } finally {
-            cts.dispose();
-          }
-        }
+        // 'current': the runner works out which tests the change affects. 'all': every test, every time.
+        const scope = config.get<SaveScope>('testRunOnSave', 'current');
+        const plans = planSaveRuns(filePath, workspaceModel, scope);
+        // The controller hands each app's result to handleResult.
+        await runViaController(plans.map(p => p.appId), { affectedOnly: scope === 'current' });
       }
     })
   );
@@ -542,15 +398,17 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
       }
     }),
     vscode.commands.registerCommand('alchemist.stopRun', async () => {
-      await executionEngine?.dispose();
-      // Rebuild engine after stop so future runs work
-      const rp = runnerManager.getPath();
-      if (!rp) {
-        vscode.window.showInformationMessage('ALchemist: AL.Runner not yet installed');
-        return;
+      const engine = executionEngine;
+      if (!engine) { return; }
+      // The runner stops after the current test and keeps its warm compile. A test that does not end gets the kill.
+      if (!(await engine.stop(STOP_GRACE_MS))) {
+        await engine.dispose();
+        const rp = runnerManager.getPath();
+        if (rp) {
+          serverProcess = new ServerProcess({ runnerPath: rp });
+          executionEngine = new ServerExecutionEngine(serverProcess);
+        }
       }
-      serverProcess = new ServerProcess({ runnerPath: rp });
-      executionEngine = new ServerExecutionEngine(serverProcess);
       statusBar.setIdle();
     }),
     vscode.commands.registerCommand('alchemist.clearDecorations', () => {
@@ -575,25 +433,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
         vscode.window.showInformationMessage('ALchemist: file is not inside a known AL app');
         return;
       }
-      const apps = workspaceModel.getDependents(owningApp.id);
-      statusBar.setTier('fallback', `wider scope (${apps.length} apps)`, 'forced wider scope via Ctrl+Shift+A Shift+R');
-      if (apps.length === 0) { return; }
-      // Same controller-routed flow as the on-save handler: gives
-      // wider-scope runs the v2 streaming features (live progress,
-      // native coverage, clickable stack frames). handleResult fires
-      // per app via the controller's onResult callback.
-      await executionEngineReady;
-      if (!executionEngine) {
-        vscode.window.showErrorMessage('ALchemist: AL.Runner not available');
-        return;
-      }
-      statusBar.setRunning('test');
-      const cts = new vscode.CancellationTokenSource();
-      try {
-        await runViaController(apps.map(a => a.id), undefined, cts.token);
-      } finally {
-        cts.dispose();
-      }
+      // Every test of the app and of the apps that depend on it, affected or not.
+      await runViaController(workspaceModel.getDependents(owningApp.id).map(a => a.id));
     })
   );
 
@@ -757,14 +598,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
 
 export async function deactivate(): Promise<void> {
   modelBinding?.dispose();
-  symbolWatcherBinding?.dispose();
   if (treeRefreshTimer) {
     clearTimeout(treeRefreshTimer);
     treeRefreshTimer = undefined;
   }
   modelChangeUnsub?.();
-  testRouter?.dispose();
-  symbolIndex?.dispose();
-  parseCache?.dispose();
   await executionEngine?.dispose();
 }

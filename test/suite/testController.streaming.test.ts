@@ -44,6 +44,7 @@ class StubEngine implements ExecutionEngine {
   }
   isHealthy(): boolean { return true; }
   async cancel(): Promise<void> { this.canceled = true; }
+  async stop(): Promise<boolean> { return true; }
   async dispose(): Promise<void> { /* no-op */ }
 }
 
@@ -986,5 +987,87 @@ suite('AlchemistTestController — legacy single-folder sourcePaths (no Workspac
     await triggerRun(mockController, new vscode.TestRunRequest(), tokenSrc.token);
 
     assert.strictEqual(engine.callCount, 0, 'engine.runTests must not be invoked with no workspace folder to fall back to');
+  });
+});
+
+suite('AlchemistTestController — selection and affected runs', () => {
+  const token = () => new vscode.CancellationTokenSource().token;
+
+  test('one selected test: its siblings are excluded by exact name and only it runs', async () => {
+    const engine = new StubEngine();
+    const { mockController } = await makeController(engine);
+    await triggerRun(mockController, new vscode.TestRunRequest([findTestItem(mockController, 'ComputeDoubles')!]), token());
+    assert.strictEqual(engine.callCount, 1);
+    assert.deepStrictEqual(engine.lastReq!.excludeTestsExact, ['Codeunit50100.ComputeZero']);
+    assert.strictEqual(engine.lastReq!.runSelectedOnly, true);
+  });
+
+  test('every test of the app selected: no filter is sent', async () => {
+    const engine = new StubEngine();
+    const { mockController } = await makeController(engine);
+    const both = ['ComputeDoubles', 'ComputeZero'].map(n => findTestItem(mockController, n)!);
+    await triggerRun(mockController, new vscode.TestRunRequest(both), token());
+    assert.ok(!('excludeTestsExact' in engine.lastReq!));
+    assert.ok(!('runSelectedOnly' in engine.lastReq!));
+  });
+
+  test('a selected codeunit or app item means all its tests', async () => {
+    for (const pick of ['codeunit', 'app'] as const) {
+      const engine = new StubEngine();
+      const { mockController } = await makeController(engine);
+      const testItem = findTestItem(mockController, 'ComputeDoubles')!;
+      let item: vscode.TestItem | undefined;
+      mockController.items.forEach((appItem: vscode.TestItem) => {
+        appItem.children.forEach((cu: vscode.TestItem) => {
+          if (testItem.id.startsWith(cu.id.replace('codeunit-', 'test-'))) { item = pick === 'app' ? appItem : cu; }
+        });
+      });
+      await triggerRun(mockController, new vscode.TestRunRequest([item!]), token());
+      assert.strictEqual(engine.callCount, 1, pick);
+      assert.ok(!('excludeTestsExact' in engine.lastReq!), pick);
+    }
+  });
+
+  test('request.exclude removes tests from a Run All', async () => {
+    const engine = new StubEngine();
+    const { mockController } = await makeController(engine);
+    const request = new vscode.TestRunRequest(undefined, [findTestItem(mockController, 'ComputeZero')!]);
+    await triggerRun(mockController, request, token());
+    assert.deepStrictEqual(engine.lastReq!.excludeTestsExact, ['Codeunit50100.ComputeZero']);
+    assert.strictEqual(engine.lastReq!.runSelectedOnly, true);
+  });
+
+  test('an app whose selected tests are all excluded is not run', async () => {
+    const engine = new StubEngine();
+    const { mockController } = await makeController(engine);
+    const item = findTestItem(mockController, 'ComputeZero')!;
+    await triggerRun(mockController, new vscode.TestRunRequest([item], [item]), token());
+    assert.strictEqual(engine.callCount, 0);
+  });
+
+  test('an affected run sends affectedOnly and no selection', async () => {
+    const engine = new StubEngine();
+    const { controller, mockController } = await makeController(engine);
+    const request = new vscode.TestRunRequest([findTestItem(mockController, 'ComputeDoubles')!]);
+    await controller.runTestsForRequest(request, token(), { affectedOnly: true });
+    assert.strictEqual(engine.lastReq!.affectedOnly, true);
+    assert.ok(!('excludeTestsExact' in engine.lastReq!), 'the runner refuses a selection with affectedOnly');
+    assert.ok(!('runSelectedOnly' in engine.lastReq!));
+  });
+
+  test('an affected run where nothing ran adds no coverage', async () => {
+    const coverageV2: ProtoFileCoverage[] = [{ file: path.join(FIX, 'multi-app', 'MainApp', 'src', 'SomeCodeunit.Codeunit.al'), statements: [] }];
+    const nothing = makeEmpty({ coverageV2, summary: { passed: 0, failed: 0, errors: 0, total: 0, affected: { ran: 0, skipped: 2, skippedFailing: 0 } } });
+    const engine = new StubEngine([[]], [nothing]);
+    const { controller, mockController } = await makeController(engine);
+    await controller.runTestsForRequest(new vscode.TestRunRequest(), token(), { affectedOnly: true });
+    assert.strictEqual(mockController.__lastTestRun.coverageCalls.length, 0);
+  });
+
+  test('a run the runner reports as cancelled stops the loop over apps', async () => {
+    const engine = new StubEngine([[]], [makeEmpty({ cancelled: true })]);
+    const { mockController } = await makeController(engine);
+    await triggerRun(mockController, new vscode.TestRunRequest(), token());
+    assert.strictEqual(engine.callCount, 1, 'the second app must not start after a cancelled run');
   });
 });

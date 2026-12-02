@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import { discoverTestsInWorkspaceSync, DiscoveredTestCodeunit } from './testDiscovery';
 import { classifyTest } from '../runner/testOutcome';
-import { ExecutionEngine } from '../execution/executionEngine';
+import { ExecutionEngine, RunTestsRequest } from '../execution/executionEngine';
 import { ExecutionResult, CapturedValue } from '../runner/outputParser';
 import { TestEvent } from '../execution/protocolV2Types';
 import { WorkspaceModel } from '../workspace/workspaceModel';
@@ -12,6 +12,17 @@ import { v2ToV1Captured } from '../execution/captureValueAdapter';
 import { buildDebugConfiguration } from '../debug/debugLaunch';
 
 /** `Codeunit<id>.<method>` for a test item (`test-<app guid>-<codeunit id>-<method>`); undefined for any other item. */
+/** The ids of the test items among `items` and below them. */
+function testIdsUnder(items: readonly vscode.TestItem[]): Set<string> {
+  const ids = new Set<string>();
+  const walk = (item: vscode.TestItem) => {
+    if (item.id.startsWith('test-')) { ids.add(item.id); }
+    item.children?.forEach(walk);
+  };
+  items.forEach(walk);
+  return ids;
+}
+
 export function exactTestName(item: { id: string } | undefined): string | undefined {
   const m = /^test-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}-(\d+)-(.+)$/i.exec(item?.id ?? '');
   return m ? `Codeunit${m[1]}.${m[2]}` : undefined;
@@ -264,14 +275,33 @@ export class AlchemistTestController {
   async runTestsForRequest(
     request: vscode.TestRunRequest,
     token: vscode.CancellationToken,
+    opts: { affectedOnly?: boolean } = {},
   ): Promise<void> {
-    await this.runTests(request, token);
+    await this.runTests(request, token, opts);
   }
 
-  private async runTests(request: vscode.TestRunRequest, token: vscode.CancellationToken): Promise<void> {
+  /**
+   * The selection of a request within one app, as the runner takes it: the tests to leave out.
+   * `{}` when every test of the app is selected, undefined when none is (the app is not run).
+   */
+  private selectionFor(app: AlApp, request: vscode.TestRunRequest): Pick<RunTestsRequest, 'excludeTestsExact' | 'runSelectedOnly'> | undefined {
+    const all = [...this.testItemsById.values()].filter(i => i.id.startsWith(`test-${app.id}-`));
+    const included = request.include?.length ? testIdsUnder(request.include) : undefined;
+    const excluded = testIdsUnder(request.exclude ?? []);
+    const left = all.filter(i => (included && !included.has(i.id)) || excluded.has(i.id));
+    if (left.length === 0) { return {}; }
+    if (left.length === all.length) { return undefined; }
+    return { excludeTestsExact: left.map(i => exactTestName(i)!), runSelectedOnly: true };
+  }
+
+  private async runTests(
+    request: vscode.TestRunRequest,
+    token: vscode.CancellationToken,
+    opts: { affectedOnly?: boolean } = {},
+  ): Promise<void> {
     const engine = this.getEngine();
     if (!engine) {
-      vscode.window.showErrorMessage('ALchemist: AL.Runner not yet ready');
+      vscode.window.showErrorMessage('ALchemist: AL Runner is not ready yet');
       return;
     }
 
@@ -334,12 +364,17 @@ export class AlchemistTestController {
         this.currentAppId = app.id;
         const depPaths = this.model.getDependencies(app.id).map(a => a.path);
         const sourcePaths = depPaths.length > 0 ? depPaths : [app.path];
+        // The runner picks the tests of an affected run itself and refuses a selection with it.
+        const selection = opts.affectedOnly ? { affectedOnly: true } : this.selectionFor(app, request);
+        if (!selection) { continue; }
         const result = await engine.runTests(
-          { sourcePaths, captureValues: true, iterationTracking: true, coverage: true },
+          { sourcePaths, captureValues: true, iterationTracking: true, coverage: true, ...selection },
           (event) => this.handleStreamingEvent(run, event),
         );
-        this.applyFinalResult(run, result);
+        // Nothing was affected: the coverage of this run is all zero, so the last one stays.
+        if (result.summary?.affected?.ran !== 0) { this.applyFinalResult(run, result); }
         this.onResult?.(result);
+        if (result.cancelled) { break; }
       }
     } finally {
       // Order is load-bearing: clear currentAppId, flip runDone so any

@@ -63,7 +63,7 @@ suite('Runtime smoke — full extension activation against real ALProject4', fun
     const doc = await vscode.workspace.openTextDocument(CU1_PATH);
     await vscode.window.showTextDocument(doc);
 
-    // 5. Drive the engine directly. This skips the runNow / routeSave / save
+    // 5. Drive the engine directly. This skips the runNow / save-plan / save
     //    paths (which need a workspace folder mount and would force us into a
     //    dual-extension-host launchArgs setup). What we're verifying is the
     //    seam from runtests-result → handleResult → applyResults — the path
@@ -92,12 +92,5 @@ suite('Runtime smoke — full extension activation against real ALProject4', fun
     console.log(`[runtime smoke] ${coverageV2.length} coverage files — runtests path green`);
   });
 
-  // Captures, iterations and the DecorationManager grouping assertions that used to
-  // live in the test above now run against `execute` in
-  // test/integration/upstreamRunnerE2E.itest.ts, because upstream AL.Runner supports
-  // captureValues + iterationTracking on `execute` ONLY (docs/server-mode.md). Kept as a
-  // visible pending test rather than deleted, so the gap shows up in every run.
-  // Restore the assertions here once the runner reports them for runtests — see
-  // docs/superpowers/specs/2026-09-10-runner-runtests-captures-iterations.md
-  test.skip('runtests reports capturedValues + iterations (blocked: upstream execute-only)', () => {});
+  // v3 reports captures and loops on runtests too: test/contract pins that on the probe app.
 });

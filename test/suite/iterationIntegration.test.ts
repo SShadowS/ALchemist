@@ -1,7 +1,10 @@
 // test/suite/iterationIntegration.test.ts
 import * as assert from 'assert';
 import * as path from 'path';
-import { parseJsonOutput } from '../../src/runner/outputParser';
+import { IterationData } from '../../src/iteration/types';
+
+/** The iterations of a result, as the store takes them. */
+const parseJsonOutput = (json: string) => ({ iterations: (JSON.parse(json).iterations ?? []) as IterationData[] });
 import { IterationStore } from '../../src/iteration/iterationStore';
 import { buildCodeLenses } from '../../src/iteration/iterationCodeLensProvider';
 import { findLoopAtCursor } from '../../src/iteration/iterationCommands';

@@ -30,9 +30,8 @@ export function resolveReleasedRunner(): string {
   }
 
   throw new Error(
-    'AL.Runner was not found on PATH. These suites execute real AL against the RELEASED runner.\n' +
-    'Install it with:  dotnet tool install -g msdyn365bc.al.runner\n' +
-    'Or set ALCHEMIST_RUNNER_PATH to a specific build.',
+    'al-runner was not found on PATH. These suites execute real AL against AL Runner 3.\n' +
+    'Install it (https://aldev.tools/al-runner/) or set ALCHEMIST_RUNNER_PATH to a specific build.',
   );
 }
 

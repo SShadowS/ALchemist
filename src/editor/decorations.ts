@@ -234,10 +234,9 @@ export class DecorationManager {
     const config = vscode.workspace.getConfiguration('alchemist');
     const filePath = editor.document.uri.fsPath;
 
-    // v2 callers receive native gutter coverage via TestRun.addCoverage(). When
-    // result.coverageV2 is populated we suppress the custom SVG gutter to avoid
-    // double-painting; legacy v1 callers continue to use applyCoverageGutters.
-    const v2CoverageActive = !!(result.coverageV2 && result.coverageV2.length > 0);
+    // A test run shows its coverage through the Test Explorer (TestRun.addCoverage), so the custom
+    // gutter would paint it twice. A scratch run has no test run: the custom gutter is all it gets.
+    const v2CoverageActive = result.mode === 'test' && !!(result.coverageV2 && result.coverageV2.length > 0);
 
     // Apply gutter coverage (legacy/v1 path only)
     if (config.get<boolean>('showGutterCoverage', true) && !v2CoverageActive) {

@@ -1,5 +1,6 @@
 import * as path from 'path';
 import { FileCoverage, StatementRecord } from './protocolV2Types';
+import { CoverageEntry } from '../runner/outputParser';
 
 /**
  * Per-statement index for one source file.
@@ -53,6 +54,17 @@ export class FileStatementIndex {
     }
     return rollup;
   }
+}
+
+/** Line coverage from the statement table: a line's hits are the most any statement that starts on it ran. */
+export function lineCoverage(coverage: FileCoverage[] | undefined): CoverageEntry[] {
+  return (coverage ?? []).map(entry => {
+    const hits = new Map<number, number>();
+    for (const s of entry.statements ?? []) { hits.set(s.line, Math.max(hits.get(s.line) ?? 0, s.hits)); }
+    const lines = [...hits].map(([number, h]) => ({ number, hits: h })).sort((a, b) => a.number - b.number);
+    const covered = lines.filter(l => l.hits > 0).length;
+    return { className: '', filename: entry.file, lineRate: lines.length > 0 ? covered / lines.length : 0, lines };
+  });
 }
 
 /** Statement id to file. v3 ids are unique across the files of one response, and a capture carries only the id. */

@@ -1,6 +1,30 @@
 import * as assert from 'assert';
 import * as path from 'path';
-import { CoverageModel, statementFiles } from '../../src/execution/coverageModel';
+import { CoverageModel, statementFiles, lineCoverage } from '../../src/execution/coverageModel';
+
+suite('lineCoverage', () => {
+  test('a line counts the most any statement on it ran; lines come in order', () => {
+    const entries = lineCoverage([{
+      file: 'C:/ws/src/Foo.al',
+      statements: [
+        { id: 2, scope: 'S', line: 9, column: 5, hits: 0 },
+        { id: 0, scope: 'S', line: 8, column: 5, hits: 1 },
+        { id: 1, scope: 'S', line: 8, column: 20, hits: 3 },
+      ],
+    }]);
+    assert.deepStrictEqual(entries, [{
+      className: '', filename: 'C:/ws/src/Foo.al', lineRate: 0.5,
+      lines: [{ number: 8, hits: 3 }, { number: 9, hits: 0 }],
+    }]);
+  });
+
+  test('no coverage, and a file without statements, give no lines', () => {
+    assert.deepStrictEqual(lineCoverage(undefined), []);
+    assert.deepStrictEqual(lineCoverage([{ file: 'a.al' }]), [
+      { className: '', filename: 'a.al', lineRate: 0, lines: [] },
+    ]);
+  });
+});
 import { FileCoverage } from '../../src/execution/protocolV2Types';
 
 const WS = path.resolve('/ws');

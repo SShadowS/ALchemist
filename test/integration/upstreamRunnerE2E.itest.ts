@@ -6,6 +6,7 @@ import { DecorationManager } from '../../src/editor/decorations';
 import { IterationStore } from '../../src/iteration/iterationStore';
 import { ServerProcess } from '../../src/execution/serverProcess';
 import { ServerExecutionEngine } from '../../src/execution/serverExecutionEngine';
+import { prepareScratchApp } from '../../src/scratch/scratchManager';
 import { resolveReleasedRunner } from '../helpers/releasedRunner';
 
 /**
@@ -85,7 +86,8 @@ suite('Integration — the released AL.Runner renders inline in VS Code', functi
     engine = new ServerExecutionEngine(new ServerProcess({ runnerPath }));
 
     const result = await engine.executeScratch({
-      sourcePaths: [bundleDir],
+      // As the extension runs a scratch file: v3 takes app folders, so the folder gets an app.json.
+      sourcePaths: prepareScratchApp(alFile),
       captureValues: true,
       iterationTracking: true,
     });

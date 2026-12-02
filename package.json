@@ -151,7 +151,7 @@
       },
       {
         "command": "alchemist.runWiderScope",
-        "title": "ALchemist: Run Wider Scope (Force Fallback)"
+        "title": "ALchemist: Run Every Test of This App and Its Dependents"
       }
     ],
     "breakpoints": [
@@ -162,7 +162,7 @@
     "debuggers": [
       {
         "type": "alchemist",
-        "label": "ALchemist (AL.Runner)",
+        "label": "ALchemist (AL Runner)",
         "languages": [
           "al"
         ],
@@ -171,7 +171,7 @@
             "properties": {
               "bundleDir": {
                 "type": "string",
-                "description": "Directory AL.Runner debugs. Defaults to the workspace folder.",
+                "description": "The app folder (with app.json) AL Runner debugs. Defaults to the workspace folder.",
                 "default": "${workspaceFolder}"
               },
               "sourcePaths": {
@@ -179,11 +179,11 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "Explicit list of source paths (test app plus its dependency apps) to pass to AL.Runner. Overrides bundleDir when set; use this for multi-app workspaces where a single directory is not enough."
+                "description": "The app folders to pass to AL Runner: the test app and the apps it depends on. Overrides bundleDir when set; use this for multi-app workspaces."
               },
               "program": {
                 "type": "string",
-                "description": "Fallback when bundleDir is not set: a single AL source file whose containing directory becomes the directory AL.Runner debugs. Ignored when bundleDir or sourcePaths is set."
+                "description": "Fallback when bundleDir is not set: a single AL source file whose containing directory becomes the folder AL Runner debugs. Ignored when bundleDir or sourcePaths is set."
               },
               "testFilter": {
                 "type": "string",
@@ -203,7 +203,7 @@
         "configurationSnippets": [
           {
             "label": "ALchemist: Debug AL Tests",
-            "description": "Debug AL tests with AL.Runner (no container required).",
+            "description": "Debug AL tests with AL Runner (no container required).",
             "body": {
               "type": "alchemist",
               "request": "launch",
@@ -285,7 +285,7 @@
             "off"
           ],
           "default": "current",
-          "description": "Which tests to run on save. 'current' = tests in the saved file's app plus apps transitively depending on it. 'all' = every test in every AL app in the workspace. 'off' = no save-triggered runs."
+          "description": "Which tests to run on save. 'current' = the tests the change can affect, in the saved file's app and the apps that depend on it (AL Runner decides which; the first save runs them all). 'all' = every test in every AL app in the workspace. 'off' = no save-triggered runs."
         },
         "alchemist.showOutputOnError": {
           "type": "string",
@@ -310,7 +310,7 @@
         "alchemist.showHitCounts": {
           "type": "boolean",
           "default": true,
-          "description": "Show execution counts (×N) after lines that ran more than once. Requires AL.Runner 2.7.0 or newer."
+          "description": "Show execution counts (×N) after lines that ran more than once."
         },
         "alchemist.dimUncoveredLines": {
           "type": "boolean",
@@ -359,16 +359,10 @@
     "test:unit": "npm run test-compile && npx mocha out/test/suite/*.test.js",
     "test:integration": "npm run test-compile && node ./out/test/runIntegrationTests.js",
     "test:smoke": "npm run package && npm run test-compile && node ./out/test/runSmokeTests.js",
-    "test:parity": "npm run package && npm run test-compile && node ./out/test/runParityTests.js",
     "test:contract": "npm run test-compile && npx mocha out/test/contract/*.contract.js",
-    "test": "npm run test:unit && npm run test:integration && npm run test:parity",
+    "test": "npm run test:unit && npm run test:integration",
     "lint": "eslint src test",
     "lint:fix": "eslint src test --fix"
-  },
-  "dependencies": {
-    "@sshadows/tree-sitter-al": "^3.0.1",
-    "fast-xml-parser": "^5.5.11",
-    "web-tree-sitter": "^0.26.8"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

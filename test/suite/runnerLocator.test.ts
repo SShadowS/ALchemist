@@ -17,8 +17,17 @@ function fakeExec(onPath: string[], versions: Record<string, string>) {
 }
 
 suite('AL Runner version gate', () => {
-  test('minimum is 3.0.0 — the Rust runner; v2 is not supported', () => {
-    assert.strictEqual(MIN_AL_RUNNER_VERSION, '3.0.0');
+  test('minimum is the alpha ALchemist was verified against', () => {
+    assert.strictEqual(MIN_AL_RUNNER_VERSION, '3.0.0-alpha.16');
+  });
+
+  test('an older alpha is too old, a newer alpha and the release are not', () => {
+    assert.ok(compareSemver('3.0.0-alpha.9', MIN_AL_RUNNER_VERSION) < 0, 'alpha.9 < alpha.16: numeric, not lexical');
+    assert.ok(compareSemver('3.0.0-alpha.17', MIN_AL_RUNNER_VERSION) > 0);
+    assert.ok(compareSemver('3.0.0-beta.1', MIN_AL_RUNNER_VERSION) > 0);
+    assert.ok(compareSemver('3.0.0', MIN_AL_RUNNER_VERSION) > 0);
+    assert.ok(compareSemver('3.0.1-alpha.1', MIN_AL_RUNNER_VERSION) > 0);
+    assert.ok(compareSemver('2.12.0', MIN_AL_RUNNER_VERSION) < 0);
   });
 
   test('compareSemver orders by major, then minor, then patch', () => {
@@ -27,8 +36,12 @@ suite('AL Runner version gate', () => {
     assert.ok(compareSemver('10.0.0', '9.9.9') > 0, 'numeric compare, not lexical');
   });
 
-  test('compareSemver ignores a pre-release suffix, so every 3.0.0 alpha passes', () => {
-    assert.strictEqual(compareSemver('3.0.0-alpha.16', '3.0.0'), 0);
+  test('compareSemver puts a pre-release before its release, and orders pre-releases by part', () => {
+    assert.ok(compareSemver('3.0.0-alpha.16', '3.0.0') < 0);
+    assert.strictEqual(compareSemver('3.0.0-alpha.16', '3.0.0-alpha.16'), 0);
+    assert.ok(compareSemver('3.0.0-alpha', '3.0.0-alpha.1') < 0, 'fewer parts come first');
+    assert.ok(compareSemver('3.0.0-alpha.2', '3.0.0-alpha.10') < 0);
+    assert.ok(compareSemver('3.0.0-rc.1', '3.0.0-beta.9') > 0);
   });
 
   test('compareSemver zero-pads a short version instead of producing NaN', () => {

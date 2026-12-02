@@ -113,3 +113,71 @@ suite('ServerExecutionEngine', () => {
     assert.deepStrictEqual(result.messages, ['M']);
   });
 });
+
+suite('ServerExecutionEngine: selection, affected runs, stop', () => {
+  const summary = (extra: object = {}) => ({ type: 'summary', passed: 0, failed: 0, errors: 0, total: 0, exitCode: 0, protocolVersion: 2, ...extra });
+  const engineWith = (send: sinon.SinonStub, cancel = sinon.stub().resolves()) =>
+    ({ eng: new ServerExecutionEngine({ send, cancel, dispose: sinon.stub().resolves() }), cancel });
+
+  test('a selection is sent as excludeTestsExact and runSelectedOnly', async () => {
+    const send = sinon.stub().resolves(summary());
+    await engineWith(send).eng.runTests({ sourcePaths: ['/a'], excludeTestsExact: ['Codeunit1.B'], runSelectedOnly: true });
+    const payload = send.firstCall.args[0];
+    assert.deepStrictEqual(payload.excludeTestsExact, ['Codeunit1.B']);
+    assert.strictEqual(payload.runSelectedOnly, true);
+    assert.ok(!('affectedOnly' in payload));
+  });
+
+  test('no selection sends none of the selection fields: v3 refuses unknown and conflicting ones', async () => {
+    const send = sinon.stub().resolves(summary());
+    await engineWith(send).eng.runTests({ sourcePaths: ['/a'] });
+    const payload = send.firstCall.args[0];
+    for (const k of ['excludeTestsExact', 'runSelectedOnly', 'affectedOnly']) { assert.ok(!(k in payload), k); }
+  });
+
+  test('affectedOnly is sent and the summary selection is read', async () => {
+    const send = sinon.stub().resolves(summary({
+      exitCode: 1,
+      selection: { mode: 'affected', ran: 0, skipped: 4, skippedFailing: 2, changedObjects: [], forcedFull: false, reason: null },
+    }));
+    const result = await engineWith(send).eng.runTests({ sourcePaths: ['/a'], affectedOnly: true });
+    assert.strictEqual(send.firstCall.args[0].affectedOnly, true);
+    assert.deepStrictEqual(result.summary!.affected, { ran: 0, skipped: 4, skippedFailing: 2 });
+  });
+
+  test('a summary without selection has no affected counts', async () => {
+    const result = await engineWith(sinon.stub().resolves(summary())).eng.runTests({ sourcePaths: ['/a'] });
+    assert.strictEqual(result.summary!.affected, undefined);
+  });
+
+  test('stop with nothing running is true and sends no cancel', async () => {
+    const { eng, cancel } = engineWith(sinon.stub().resolves(summary()));
+    assert.strictEqual(await eng.stop(50), true);
+    sinon.assert.notCalled(cancel);
+  });
+
+  test('stop cancels and is true when the run ends within the grace time', async () => {
+    let finish!: (v: object) => void;
+    const send = sinon.stub().returns(new Promise(r => { finish = r; }));
+    const { eng, cancel } = engineWith(send);
+    const run = eng.runTests({ sourcePaths: ['/a'] });
+    cancel.callsFake(async () => { finish(summary({ cancelled: true, exitCode: 130 })); });
+    assert.strictEqual(await eng.stop(1000), true);
+    sinon.assert.calledOnce(cancel);
+    assert.strictEqual((await run).cancelled, true);
+  });
+
+  test('stop is false when the run does not end in time', async () => {
+    const send = sinon.stub().returns(new Promise(() => { /* never */ }));
+    const { eng } = engineWith(send);
+    void eng.runTests({ sourcePaths: ['/a'] });
+    assert.strictEqual(await eng.stop(20), false);
+  });
+
+  test('a scratch run counts as running too', async () => {
+    const send = sinon.stub().returns(new Promise(() => { /* never */ }));
+    const { eng } = engineWith(send);
+    void eng.executeScratch({ sourcePaths: ['/a'] });
+    assert.strictEqual(await eng.stop(20), false);
+  });
+});
