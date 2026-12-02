@@ -6,6 +6,7 @@ import { WorkspaceModel } from '../../src/workspace/workspaceModel';
 import { ExecutionEngine, RunTestsRequest, ExecuteScratchRequest } from '../../src/execution/executionEngine';
 import { ExecutionResult } from '../../src/runner/outputParser';
 import { TestEvent } from '../../src/execution/protocolV2Types';
+import { planRun } from '../../src/testing/saveRouting';
 
 const FIX = path.resolve(__dirname, '../../../test/fixtures');
 
@@ -63,6 +64,33 @@ function makeEmpty(): ExecutionResult {
 }
 
 suite('Save-triggered streaming via runTestsForRequest', () => {
+  for (const scope of ['current', 'all'] as const) {
+    test(`a save with scope '${scope}' makes one TestRun and one engine request per app of the plan`, async () => {
+      const model = new WorkspaceModel([path.join(FIX, 'multi-app')]);
+      await model.scan();
+      const engine = new StreamingFakeEngine([], makeEmpty());
+      const controller = new AlchemistTestController(() => engine, model);
+      await controller.refreshTestsFromModel(model);
+      const mockController = (controller as any).controller;
+      let testRuns = 0;
+      const createTestRun = mockController.createTestRun;
+      mockController.createTestRun = (request: vscode.TestRunRequest) => { testRuns++; return createTestRun(request); };
+
+      const plan = planRun(path.join(FIX, 'multi-app/MainApp/src/SomeCodeunit.Codeunit.al'), false, false, scope, model);
+      assert.strictEqual(plan.kind, 'tests');
+      if (plan.kind !== 'tests') { return; }
+      try {
+        await controller.runApps(plan.appIds, { affectedOnly: plan.affectedOnly });
+        assert.strictEqual(testRuns, 1, 'one TestRun, however many apps');
+        assert.strictEqual(engine.requests.length, 2, 'MainApp and the app that depends on it');
+        assert.deepStrictEqual(engine.requests.map(r => r.affectedOnly), scope === 'current' ? [true, true] : [undefined, undefined]);
+        assert.ok(engine.requests.every(r => !('excludeTestsExact' in r) && !('runSelectedOnly' in r)), 'no selection on a save');
+      } finally {
+        controller.dispose();
+      }
+    });
+  }
+
   test('runTestsForRequest with empty include runs every app (Run All semantics)', async () => {
     // Simulates a save that lands in the fallback tier with apps=[] empty
     // include — equivalent to the user clicking "Run All" in Test Explorer.
@@ -79,14 +107,13 @@ suite('Save-triggered streaming via runTestsForRequest', () => {
     const controller = new AlchemistTestController(
       () => engine,
       model,
-      () => { onResultCalls += 1; },
+      { onResult: () => { onResultCalls += 1; } },
     );
     await controller.refreshTestsFromModel(model);
 
     const request = new vscode.TestRunRequest();
-    const cts = new vscode.CancellationTokenSource();
     try {
-      await controller.runTestsForRequest(request, cts.token);
+      await controller.runTestsForRequest(request);
       assert.strictEqual(engine.callCount, apps.length, 'engine called once per app');
       assert.ok(engine.lastOnTest, 'streaming onTest callback must be threaded through');
       // onResult fires per-app iteration, not once. handleResult in
@@ -94,7 +121,6 @@ suite('Save-triggered streaming via runTestsForRequest', () => {
       // invocations are by design (each app contributes its own summary).
       assert.strictEqual(onResultCalls, apps.length, 'onResult fires once per app');
     } finally {
-      cts.dispose();
       controller.dispose();
     }
   });
@@ -107,7 +133,7 @@ suite('Save-triggered streaming via runTestsForRequest', () => {
     const model = new WorkspaceModel([path.join(FIX, 'multi-app')]);
     await model.scan();
     const engine = new StreamingFakeEngine([], makeEmpty());
-    const controller = new AlchemistTestController(() => engine, model, () => {});
+    const controller = new AlchemistTestController(() => engine, model);
     await controller.refreshTestsFromModel(model);
 
     const items = controller.getTestItemsById();
@@ -118,12 +144,10 @@ suite('Save-triggered streaming via runTestsForRequest', () => {
     assert.ok(include, 'fixture must have at least one test-prefixed item');
 
     const request = new vscode.TestRunRequest([include], undefined, undefined);
-    const cts = new vscode.CancellationTokenSource();
     try {
-      await controller.runTestsForRequest(request, cts.token);
+      await controller.runTestsForRequest(request);
       assert.strictEqual(engine.callCount, 1, 'only the test\'s owning app is invoked');
     } finally {
-      cts.dispose();
       controller.dispose();
     }
   });
@@ -142,19 +166,17 @@ suite('Save-triggered streaming via runTestsForRequest', () => {
     assert.ok(testApp, 'MainApp.Test fixture must be present');
 
     const engine = new StreamingFakeEngine([], makeEmpty());
-    const controller = new AlchemistTestController(() => engine, model, () => {});
+    const controller = new AlchemistTestController(() => engine, model);
     await controller.refreshTestsFromModel(model);
 
     const appItem = controller.getAppTestItem(testApp.id);
     assert.ok(appItem, 'getAppTestItem must return the app-<guid> TestItem after refresh');
 
     const request = new vscode.TestRunRequest([appItem], undefined, undefined);
-    const cts = new vscode.CancellationTokenSource();
     try {
-      await controller.runTestsForRequest(request, cts.token);
+      await controller.runTestsForRequest(request);
       assert.strictEqual(engine.callCount, 1, 'only one app should be invoked');
     } finally {
-      cts.dispose();
       controller.dispose();
     }
   });
@@ -180,13 +202,12 @@ suite('Save-triggered streaming via runTestsForRequest', () => {
     const model = new WorkspaceModel([path.join(FIX, 'multi-app')]);
     await model.scan();
     const engine = new StreamingFakeEngine(events, makeEmpty());
-    const controller = new AlchemistTestController(() => engine, model, () => {});
+    const controller = new AlchemistTestController(() => engine, model);
     await controller.refreshTestsFromModel(model);
 
     const request = new vscode.TestRunRequest();
-    const cts = new vscode.CancellationTokenSource();
     try {
-      await controller.runTestsForRequest(request, cts.token);
+      await controller.runTestsForRequest(request);
       // Streaming callback was wired (engine.runTests received a non-
       // undefined onTest for every call).
       assert.ok(engine.lastOnTest, 'streaming callback must be wired');
@@ -196,7 +217,6 @@ suite('Save-triggered streaming via runTestsForRequest', () => {
       // continuity through the public delegator.
       assert.ok(engine.callCount > 0, 'engine must have been called at least once');
     } finally {
-      cts.dispose();
       controller.dispose();
     }
   });

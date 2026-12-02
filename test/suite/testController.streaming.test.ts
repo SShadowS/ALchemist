@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import * as assert from 'assert';
 import * as fs from 'fs';
 import * as path from 'path';
-import { AlchemistTestController } from '../../src/testing/testController';
+import { AlchemistTestController, RunListener } from '../../src/testing/testController';
 import { ExecutionEngine, RunTestsRequest, ExecuteScratchRequest } from '../../src/execution/executionEngine';
 import { ExecutionResult } from '../../src/runner/outputParser';
 import { TestEvent, FileCoverage as ProtoFileCoverage } from '../../src/execution/protocolV2Types';
@@ -74,10 +74,11 @@ function makeEmpty(overrides: Partial<ExecutionResult> = {}): ExecutionResult {
  */
 async function makeController(
   engine: StubEngine,
+  listener?: Partial<RunListener>,
 ): Promise<{ controller: AlchemistTestController; model: WorkspaceModel; mockController: any; }> {
   const model = new WorkspaceModel([path.join(FIX, 'multi-app')]);
   await model.scan();
-  const controller = new AlchemistTestController(() => engine, model);
+  const controller = new AlchemistTestController(() => engine, model, listener);
   await controller.refreshTestsFromModel(model);
   // Reach into the mock to retrieve the underlying controller. The mock
   // stores the most recently created controller's runProfile callback
@@ -368,36 +369,9 @@ suite('TestController streaming (v2)', () => {
     assert.strictEqual(msg.stackTrace[0].position, undefined);
   });
 
-  test('updateFromResult reports the raw test lines of a result, in the given app only', async () => {
-    const { controller, model, mockController } = await makeController(new StubEngine());
-    const testApp = model.getApps().find(a => a.name === 'MainApp.Test')!;
-    const other = model.getApps().find(a => a.name !== 'MainApp.Test')!;
-    const result = makeEmpty({
-      testEvents: [
-        { type: 'test', codeunit: 50100, method: 'ComputeDoubles', name: 'Codeunit50100.ComputeDoubles', status: 'pass' },
-        { type: 'test', codeunit: 50100, method: 'ComputeZero', name: 'Codeunit50100.ComputeZero', status: 'error', notRun: true, message: 'NotRun: out-of-scope: x' },
-      ],
-    });
-
-    controller.updateFromResult(result, testApp.id);
-    let run = mockController.__lastTestRun;
-    assert.strictEqual(run.passedCalls.length, 1);
-    assert.strictEqual(run.skippedCalls.length, 1);
-    assert.strictEqual(run.ended, true);
-
-    controller.updateFromResult(result, other.id);
-    run = mockController.__lastTestRun;
-    assert.strictEqual(run.passedCalls.length + run.skippedCalls.length, 0, 'no item of the other app matches');
-
-    controller.updateFromResult(result);
-    assert.strictEqual(mockController.__lastTestRun.passedCalls.length, 1, 'no app given: any app with that codeunit and method');
-  });
-
-  test('updateFromResult ignores a scratch result', async () => {
-    const { controller, mockController } = await makeController(new StubEngine());
-    const before = mockController.__lastTestRun;
-    controller.updateFromResult(makeEmpty({ mode: 'scratch' }));
-    assert.strictEqual(mockController.__lastTestRun, before);
+  test('there is no replayed TestRun: the controller has no way to take a result from outside', async () => {
+    const { controller } = await makeController(new StubEngine());
+    assert.strictEqual((controller as any).updateFromResult, undefined);
   });
 
   test('a result without protocolVersion is not replayed from result.tests', async () => {
@@ -1049,7 +1023,7 @@ suite('AlchemistTestController — selection and affected runs', () => {
     const engine = new StubEngine();
     const { controller, mockController } = await makeController(engine);
     const request = new vscode.TestRunRequest([findTestItem(mockController, 'ComputeDoubles')!]);
-    await controller.runTestsForRequest(request, token(), { affectedOnly: true });
+    await controller.runTestsForRequest(request, { affectedOnly: true });
     assert.strictEqual(engine.lastReq!.affectedOnly, true);
     assert.ok(!('excludeTestsExact' in engine.lastReq!), 'the runner refuses a selection with affectedOnly');
     assert.ok(!('runSelectedOnly' in engine.lastReq!));
@@ -1060,7 +1034,7 @@ suite('AlchemistTestController — selection and affected runs', () => {
     const nothing = makeEmpty({ coverageV2, summary: { passed: 0, failed: 0, errors: 0, total: 0, affected: { ran: 0, skipped: 2, skippedFailing: 0 } } });
     const engine = new StubEngine([[]], [nothing]);
     const { controller, mockController } = await makeController(engine);
-    await controller.runTestsForRequest(new vscode.TestRunRequest(), token(), { affectedOnly: true });
+    await controller.runTestsForRequest(new vscode.TestRunRequest(), { affectedOnly: true });
     assert.strictEqual(mockController.__lastTestRun.coverageCalls.length, 0);
   });
 
@@ -1109,5 +1083,263 @@ suite('AlchemistTestController — selection and affected runs', () => {
     const { mockController } = await makeController(engine);
     await triggerRun(mockController, new vscode.TestRunRequest(), token());
     assert.strictEqual(engine.callCount, 1, 'the second app must not start after a cancelled run');
+  });
+});
+
+/** A StubEngine that counts cancels and runs `during` inside each engine request. */
+class CountingEngine extends StubEngine {
+  public cancels = 0;
+  public during: (call: number) => void = () => {};
+  async runTests(req: RunTestsRequest, onTest?: (event: TestEvent) => void): Promise<ExecutionResult> {
+    const result = await super.runTests(req, onTest);
+    this.during(this.callCount);
+    return result;
+  }
+  async cancel(): Promise<void> { this.cancels++; }
+}
+
+suite('AlchemistTestController: the run token, one run at a time, run lifecycle', () => {
+  const doubles: TestEvent = { type: 'test', codeunit: 50100, method: 'ComputeDoubles', name: 'Codeunit50100.ComputeDoubles', status: 'pass' };
+  /** Cancels the token of the TestRun, as the stop button of Test Results does. */
+  const pressStop = (mockController: any) => mockController.__lastTestRun.cancel();
+
+  test('the Test Results stop button (run.token) cancels the engine once, skips unreported items and ends the run', async () => {
+    const engine = new CountingEngine([[], [doubles]], [makeEmpty(), makeEmpty()]);
+    const { mockController } = await makeController(engine);
+    engine.during = call => { if (call === 2) { pressStop(mockController); } };
+
+    const run = await triggerRun(mockController, new vscode.TestRunRequest(), new vscode.CancellationTokenSource().token);
+
+    assert.strictEqual(engine.cancels, 1);
+    assert.deepStrictEqual(run.passedCalls.map((c: any) => c.item.label), ['ComputeDoubles']);
+    assert.deepStrictEqual(run.skippedCalls.map((c: any) => c.item.label), ['ComputeZero']);
+    assert.strictEqual(run.ended, true);
+  });
+
+  test('the stop button stops a save run too', async () => {
+    const engine = new CountingEngine([[]], [makeEmpty()]);
+    const ends: boolean[] = [];
+    const { controller, mockController } = await makeController(engine, { onRunEnd: c => ends.push(c) });
+    engine.during = call => { if (call === 1) { pressStop(mockController); } };
+
+    await controller.runTestsForRequest(new vscode.TestRunRequest(), { affectedOnly: true });
+
+    assert.strictEqual(engine.cancels, 1);
+    assert.strictEqual(engine.callCount, 1, 'no second app after the stop');
+    assert.deepStrictEqual(ends, [true]);
+    assert.strictEqual(mockController.__lastTestRun.ended, true);
+  });
+
+  test('cancelling the passed token and run.token still cancels the engine once', async () => {
+    const engine = new CountingEngine([[]], [makeEmpty()]);
+    const { mockController } = await makeController(engine);
+    const cts = new vscode.CancellationTokenSource();
+    engine.during = call => { if (call === 1) { cts.cancel(); pressStop(mockController); } };
+
+    await triggerRun(mockController, new vscode.TestRunRequest(), cts.token);
+
+    assert.strictEqual(engine.cancels, 1);
+  });
+
+  test('the passed token alone still cancels', async () => {
+    const engine = new CountingEngine([[]], [makeEmpty()]);
+    const { mockController } = await makeController(engine);
+    const cts = new vscode.CancellationTokenSource();
+    engine.during = call => { if (call === 1) { cts.cancel(); } };
+
+    const run = await triggerRun(mockController, new vscode.TestRunRequest(), cts.token);
+
+    assert.strictEqual(engine.cancels, 1);
+    assert.strictEqual(engine.callCount, 1);
+    assert.ok(run.skippedCalls.length > 0, 'unreported items are skipped');
+  });
+
+  test('cancelling either token after the run ended does nothing', async () => {
+    const engine = new CountingEngine([[]], [makeEmpty()]);
+    const { mockController } = await makeController(engine);
+    const cts = new vscode.CancellationTokenSource();
+
+    const run = await triggerRun(mockController, new vscode.TestRunRequest(), cts.token);
+    cts.cancel();
+    pressStop(mockController);
+
+    assert.strictEqual(engine.cancels, 0);
+    assert.strictEqual(run.skippedCalls.length, 0);
+  });
+
+  test('a cancel between two apps of a run starts no second app', async () => {
+    const engine = new CountingEngine([[]], [makeEmpty()]);
+    const ends: boolean[] = [];
+    const made = await makeController(engine, {
+      onResult: () => pressStop(made.mockController),
+      onRunEnd: c => ends.push(c),
+    });
+
+    await triggerRun(made.mockController, new vscode.TestRunRequest(), new vscode.CancellationTokenSource().token);
+
+    assert.strictEqual(engine.callCount, 1);
+    assert.deepStrictEqual(ends, [true]);
+  });
+
+  test('a token that was cancelled before the run began starts no app and skips every test', async () => {
+    const engine = new CountingEngine([[]], [makeEmpty()]);
+    const { mockController } = await makeController(engine);
+    const cts = new vscode.CancellationTokenSource();
+    cts.cancel();
+
+    const run = await triggerRun(mockController, new vscode.TestRunRequest(), cts.token);
+
+    assert.strictEqual(engine.callCount, 0);
+    assert.strictEqual(run.skippedCalls.length, 2);
+    assert.strictEqual(run.ended, true);
+  });
+
+  test('the legacy single-folder run stops on run.token as well', async () => {
+    const engine = new CountingEngine([[]], [makeEmpty()]);
+    const controller = new AlchemistTestController(() => engine);
+    const mockController = (controller as any).controller;
+    engine.during = () => pressStop(mockController);
+    (vscode as any).workspace.workspaceFolders = [{ uri: { fsPath: path.join(FIX, 'multi-app', 'MainApp') }, name: 'ws', index: 0 }];
+    try {
+      await triggerRun(mockController, new vscode.TestRunRequest(), new vscode.CancellationTokenSource().token);
+      assert.strictEqual(engine.cancels, 1);
+    } finally {
+      (vscode as any).workspace.workspaceFolders = [];
+    }
+  });
+
+  for (const path_ of ['profile handler', 'runTestsForRequest'] as const) {
+    const start = (controller: AlchemistTestController, mockController: any) => path_ === 'profile handler'
+      ? triggerRun(mockController, new vscode.TestRunRequest(), new vscode.CancellationTokenSource().token)
+      : controller.runTestsForRequest(new vscode.TestRunRequest());
+
+    test(`${path_}: onRunStart, one onResult per app with its app, then onRunEnd(false)`, async () => {
+      const log: string[] = [];
+      const { controller, mockController } = await makeController(new CountingEngine([[]], [makeEmpty()]), {
+        onRunStart: () => log.push('start'),
+        onResult: (_r, app) => log.push(`result ${app?.name}`),
+        onRunEnd: c => log.push(`end ${c}`),
+      });
+      await start(controller, mockController);
+      assert.deepStrictEqual(log, ['start', 'result MainApp', 'result MainApp.Test', 'end false']);
+    });
+
+    test(`${path_}: onRunEnd(true) on cancel`, async () => {
+      const engine = new CountingEngine([[]], [makeEmpty()]);
+      const log: string[] = [];
+      const { controller, mockController } = await makeController(engine, {
+        onRunStart: () => log.push('start'),
+        onRunEnd: c => log.push(`end ${c}`),
+      });
+      engine.during = () => controller.gate.cancelCurrent();
+      await start(controller, mockController);
+      assert.deepStrictEqual(log, ['start', 'end true']);
+      assert.strictEqual(engine.cancels, 1);
+    });
+
+    test(`${path_}: onRunEnd still fires, and the run ends, when the engine throws`, async () => {
+      const engine = new CountingEngine([[]], [makeEmpty()]);
+      engine.during = () => { throw new Error('runner died'); };
+      const log: string[] = [];
+      const { controller, mockController } = await makeController(engine, {
+        onRunStart: () => log.push('start'),
+        onRunEnd: c => log.push(`end ${c}`),
+      });
+      await assert.rejects(Promise.resolve(start(controller, mockController)), /runner died/);
+      assert.deepStrictEqual(log, ['start', 'end false']);
+      assert.strictEqual(mockController.__lastTestRun.ended, true);
+    });
+  }
+
+  test('with no runner neither onRunStart nor onRunEnd fires', async () => {
+    const log: string[] = [];
+    const controller = new AlchemistTestController(() => undefined, undefined, {
+      onRunStart: () => log.push('start'),
+      onRunEnd: () => log.push('end'),
+    });
+    await controller.runTestsForRequest(new vscode.TestRunRequest());
+    assert.deepStrictEqual(log, []);
+  });
+
+  /** An engine whose requests end only when the test releases them. */
+  class HeldEngine extends StubEngine {
+    public log: string[] = [];
+    public release: Array<() => void> = [];
+    async runTests(req: RunTestsRequest, onTest?: (event: TestEvent) => void): Promise<ExecutionResult> {
+      const n = this.release.length + 1;
+      this.log.push(`begin ${n}`);
+      await new Promise<void>(resolve => this.release.push(resolve));
+      this.log.push(`end ${n}`);
+      return super.runTests(req, onTest);
+    }
+  }
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const appRequest = (mockController: any) => new vscode.TestRunRequest([findTestItem(mockController, 'ComputeDoubles')!]);
+
+  test('two profile-handler runs started together do not overlap', async () => {
+    const engine = new HeldEngine();
+    const { mockController } = await makeController(engine);
+    const token = new vscode.CancellationTokenSource().token;
+    const first = mockController.__lastRunProfile.runHandler(appRequest(mockController), token);
+    const second = mockController.__lastRunProfile.runHandler(appRequest(mockController), token);
+    await settle();
+    assert.deepStrictEqual(engine.log, ['begin 1'], 'the second run waits');
+    assert.strictEqual(engine.canceled, false, 'and the first is not cancelled for it');
+
+    engine.release[0]();
+    await first;
+    await settle();
+    assert.deepStrictEqual(engine.log, ['begin 1', 'end 1', 'begin 2']);
+    engine.release[1]();
+    await second;
+  });
+
+  test('a save during a Test Explorer run waits for it and does not cancel it', async () => {
+    const engine = new HeldEngine();
+    const { controller, mockController } = await makeController(engine);
+    const first = mockController.__lastRunProfile.runHandler(appRequest(mockController), new vscode.CancellationTokenSource().token);
+    const save = controller.runTestsForRequest(appRequest(mockController), { affectedOnly: true });
+    await settle();
+    assert.deepStrictEqual(engine.log, ['begin 1']);
+    assert.strictEqual(engine.canceled, false);
+    engine.release[0]();
+    await first;
+    await settle();
+    engine.release[1]();
+    await save;
+    assert.deepStrictEqual(engine.log, ['begin 1', 'end 1', 'begin 2', 'end 2']);
+  });
+
+  test('a newer save cancels the running save and runs when it has ended', async () => {
+    const engine = new HeldEngine();
+    const { controller, mockController } = await makeController(engine);
+    const first = controller.runTestsForRequest(appRequest(mockController), { affectedOnly: true });
+    await settle();
+    const second = controller.runTestsForRequest(appRequest(mockController), { affectedOnly: true });
+    await settle();
+    assert.strictEqual(engine.canceled, true, 'the running save is cancelled');
+    assert.deepStrictEqual(engine.log, ['begin 1']);
+    engine.release[0]();
+    await first;
+    await settle();
+    engine.release[1]();
+    await second;
+    assert.deepStrictEqual(engine.log, ['begin 1', 'end 1', 'begin 2', 'end 2']);
+  });
+
+  test('runApps runs the given apps in one TestRun; an app the tree does not know runs every app', async () => {
+    const engine = new CountingEngine([[]], [makeEmpty()]);
+    const { controller, model, mockController } = await makeController(engine);
+    const testApp = model.getApps().find(a => a.name === 'MainApp.Test')!;
+
+    await controller.runApps([testApp.id]);
+    assert.strictEqual(engine.callCount, 1);
+    assert.deepStrictEqual(mockController.__lastTestRun.request.include.map((i: vscode.TestItem) => i.id), [`app-${testApp.id}`]);
+
+    await controller.runApps(['00000000-0000-0000-0000-000000000000']);
+    assert.strictEqual(engine.callCount, 3, 'both apps');
+
+    await controller.runApps([]);
+    assert.strictEqual(engine.callCount, 3, 'no app, no run');
   });
 });

@@ -1,7 +1,7 @@
 import * as assert from 'assert';
 import * as path from 'path';
 import { WorkspaceModel } from '../../src/workspace/workspaceModel';
-import { planSaveRuns } from '../../src/testing/saveRouting';
+import { planSaveRuns, planRun } from '../../src/testing/saveRouting';
 
 const FIX = path.resolve(__dirname, '../../../test/fixtures');
 
@@ -130,5 +130,62 @@ suite('saveRouting.planSaveRuns (fallback tier)', () => {
     assert.ok(entry.appPath, 'appPath should be set');
     assert.strictEqual(entry.appName, 'SingleApp');
     assert.strictEqual(entry.appId, '33333333-3333-3333-3333-333333333333');
+  });
+});
+
+suite('saveRouting.planRun', () => {
+  const MAIN = '11111111-1111-1111-1111-111111111111';
+  const TEST = '22222222-2222-2222-2222-222222222222';
+  const mainFile = path.join(FIX, 'multi-app/MainApp/src/SomeCodeunit.Codeunit.al');
+  const testFile = path.join(FIX, 'multi-app/MainApp.Test/src/SomeTest.Codeunit.al');
+  const outside = path.join(FIX, 'no-app/Scratch.al');
+  let model: WorkspaceModel;
+
+  suiteSetup(async () => {
+    model = new WorkspaceModel([path.join(FIX, 'multi-app')]);
+    await model.scan();
+  });
+
+  const tests = (plan: ReturnType<typeof planRun>) => {
+    if (plan.kind !== 'tests') { throw new Error(`expected a tests plan, got ${plan.kind}`); }
+    return { appIds: [...plan.appIds].sort(), affectedOnly: plan.affectedOnly };
+  };
+
+  test('a clean scratch file runs as scratch, whatever the scope', () => {
+    for (const scope of ['current', 'all', 'off'] as const) {
+      assert.deepStrictEqual(planRun(outside, true, false, scope, model), { kind: 'scratch' }, scope);
+    }
+  });
+
+  test('a dirty scratch file is saved first when run on save is on, and run directly when it is off', () => {
+    assert.deepStrictEqual(planRun(outside, true, true, 'current', model), { kind: 'saveFirst' });
+    assert.deepStrictEqual(planRun(outside, true, true, 'off', model), { kind: 'scratch' });
+  });
+
+  test('a dirty app file with run on save on is only saved: the save runs it', () => {
+    assert.deepStrictEqual(planRun(mainFile, false, true, 'current', model), { kind: 'saveFirst' });
+    assert.deepStrictEqual(planRun(mainFile, false, true, 'all', model), { kind: 'saveFirst' });
+  });
+
+  test('a dirty app file with run on save off gets the affected tests of its app and dependents', () => {
+    assert.deepStrictEqual(tests(planRun(mainFile, false, true, 'off', model)), { appIds: [MAIN, TEST], affectedOnly: true });
+  });
+
+  test('a clean app file gets the affected tests of its app and the apps that depend on it', () => {
+    assert.deepStrictEqual(tests(planRun(mainFile, false, false, 'current', model)), { appIds: [MAIN, TEST], affectedOnly: true });
+    assert.deepStrictEqual(tests(planRun(testFile, false, false, 'current', model)), { appIds: [TEST], affectedOnly: true });
+    assert.deepStrictEqual(tests(planRun(testFile, false, false, 'off', model)), { appIds: [TEST], affectedOnly: true });
+  });
+
+  test("scope 'all' gets every test of every app", () => {
+    assert.deepStrictEqual(tests(planRun(testFile, false, false, 'all', model)), { appIds: [MAIN, TEST], affectedOnly: false });
+  });
+
+  test('a file outside every app is notInApp, dirty or clean, in every scope', () => {
+    for (const scope of ['current', 'all', 'off'] as const) {
+      for (const dirty of [true, false]) {
+        assert.deepStrictEqual(planRun(outside, false, dirty, scope, model), { kind: 'notInApp' }, `${scope} dirty=${dirty}`);
+      }
+    }
   });
 });

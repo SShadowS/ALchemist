@@ -27,6 +27,10 @@ class MockTestRun {
     this.coverageCalls = [];
     this.outputCalls = [];
     this.ended = false;
+    // `cancel()` is the stop button of Test Results.
+    const cts = new module.exports.CancellationTokenSource();
+    this.token = cts.token;
+    this.cancel = () => cts.cancel();
   }
   appendOutput(output, location, item) { this.outputCalls.push({ output, item }); }
   passed(item, duration) { this.passedCalls.push({ item, duration }); }

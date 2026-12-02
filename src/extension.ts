@@ -18,7 +18,7 @@ import { registerIterationCommands, findLoopAtCursor } from './iteration/iterati
 import { IterationTablePanel } from './iteration/iterationTablePanel';
 import { findEditorsForLoopSourceFile } from './iteration/iterationViewSync';
 import { WorkspaceModel, bindWorkspaceModelToVsCode, FILE_WATCH_DEBOUNCE_MS } from './workspace/workspaceModel';
-import { planSaveRuns, SaveScope } from './testing/saveRouting';
+import { planRun, RunPlan, SaveScope } from './testing/saveRouting';
 
 /** What to say when a save changed nothing any test depends on; undefined for every other result. */
 export function nothingAffectedNote(result: import('./runner/outputParser').ExecutionResult): string | undefined {
@@ -30,6 +30,25 @@ export function nothingAffectedNote(result: import('./runner/outputParser').Exec
 
 /** How long a stopped run may take to end before the runner is killed. */
 const STOP_GRACE_MS = 5000;
+
+/** Stops the run after the current test. A test that outlasts `graceMs` gets the runner restarted. */
+export async function stopRun(deps: {
+  gate: { cancelCurrent(): void };
+  engine: ExecutionEngine | undefined;
+  graceMs: number;
+  restart: () => void;
+  notify: (message: string) => void;
+  status: { setStopping(): void };
+}): Promise<void> {
+  const { engine } = deps;
+  if (!engine) { return; }
+  deps.gate.cancelCurrent();
+  deps.status.setStopping();
+  if (await engine.stop(deps.graceMs)) { return; }
+  await engine.dispose();
+  deps.restart();
+  deps.notify('The test did not stop. AL Runner was restarted, so the next run compiles again (about a minute).');
+}
 
 let runnerManager: RunnerLocator;
 let serverProcess: ServerProcess | undefined;
@@ -78,15 +97,8 @@ export interface TestHooks {
   getWorkspaceModel(): WorkspaceModel;
   /** Resolves once `executionEngineReady` has settled (engine spawned or failed). */
   awaitEngineReady(): Promise<void>;
-  /**
-   * Drive the engine directly with a runtests request and pipe the result
-   * through `handleResult` (the same path the runNow command uses). Returns
-   * the result so the caller doesn't have to poll `getLastExecutionResult`.
-   * Skips the workspace-folder + save-plan plumbing that the runNow / save
-   * paths require — useful for smoke-testing the engine + decoration flow
-   * without needing a full workspace mount.
-   */
-  runTestsAndApply(sourcePaths: string[]): Promise<import('./runner/outputParser').ExecutionResult>;
+  /** Runs every test of one app through the test controller, as Run All does, and returns the last result. */
+  runApp(appId: string): Promise<import('./runner/outputParser').ExecutionResult | undefined>;
 }
 
 export async function activate(context: vscode.ExtensionContext): Promise<TestHooks | undefined> {
@@ -113,7 +125,17 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
     modelBinding = bindWorkspaceModelToVsCode(workspaceModel, vscode);
 
     // testController uses a lazy getter so it can be constructed before the engine is ready
-    testController = new AlchemistTestController(() => readyEngine(true), workspaceModel, handleResult);
+    testController = new AlchemistTestController(() => readyEngine(true), workspaceModel, {
+      onRunStart: () => {
+        void vscode.commands.executeCommand('setContext', 'alchemist.running', true);
+        statusBar.setRunning('test');
+      },
+      onResult: handleResult,
+      onRunEnd: () => {
+        void vscode.commands.executeCommand('setContext', 'alchemist.running', false);
+        statusBar.clearRunning();
+      },
+    });
     testController.setDecorationManager(decorationManager);
   } catch (err: any) {
     console.error('ALchemist: failed to initialize components:', err);
@@ -147,17 +169,24 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
 
   /** Runs the tests of the given apps through the Test Explorer's own run, so a save streams like a click. */
   async function runViaController(appIds: string[], opts: { affectedOnly?: boolean; quiet?: boolean } = {}): Promise<void> {
-    if (!testController || appIds.length === 0) { return; }
     if (!(await readyEngine(opts.quiet))) { return; }
-    // An app the tree does not show yet leaves `include` empty: that runs every app, which is safer than none.
-    const appItems = appIds.map(id => testController.getAppTestItem(id)).filter((i): i is vscode.TestItem => !!i);
-    const request = new vscode.TestRunRequest(appItems.length > 0 ? appItems : undefined);
-    statusBar.setRunning('test');
-    const cts = new vscode.CancellationTokenSource();
-    try {
-      await testController.runTestsForRequest(request, cts.token, { affectedOnly: opts.affectedOnly });
-    } finally {
-      cts.dispose();
+    await testController.runApps(appIds, { affectedOnly: opts.affectedOnly });
+  }
+
+  /** The run-on-save setting as one scope. A scratch file runs on every save unless run on save is off. */
+  function saveScope(scratch: boolean): SaveScope {
+    const config = vscode.workspace.getConfiguration('alchemist');
+    if (!config.get<boolean>('runOnSave', true)) { return 'off'; }
+    return scratch ? 'current' : config.get<SaveScope>('testRunOnSave', 'current');
+  }
+
+  /** Runs a plan that needs no save first. A save is `quiet`: it says nothing when there is no runner. */
+  async function runPlan(plan: RunPlan, doc: vscode.TextDocument, quiet: boolean): Promise<void> {
+    if (plan.kind === 'scratch') {
+      await runScratch(doc.uri.fsPath, doc.getText(), quiet);
+    } else if (plan.kind === 'tests') {
+      // The controller hands each app's result to handleResult.
+      await runViaController(plan.appIds, { affectedOnly: plan.affectedOnly, quiet });
     }
   }
 
@@ -181,11 +210,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
       }
     }
     const sourcePaths = prepareScratchApp(filePath, app);
-    const result = await withEngine(eng => {
-      statusBar.setRunning(app ? 'scratch-project' : 'scratch-standalone');
-      return eng.executeScratch({ sourcePaths, captureValues: true, iterationTracking: true });
-    }, quiet);
-    if (result) { handleResult(result); }
+    try {
+      const result = await withEngine(eng => {
+        statusBar.setRunning(app ? 'scratch-project' : 'scratch-standalone');
+        return eng.executeScratch({ sourcePaths, captureValues: true, iterationTracking: true });
+      }, quiet);
+      if (result) { handleResult(result); }
+    } finally {
+      statusBar.clearRunning();
+    }
   }
 
   // --- Result handler (shared between on-save and runNow) ---
@@ -206,20 +239,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
     lastExecutionResult = result;
 
     const editor = vscode.window.activeTextEditor;
-    let resultAppId: string | undefined;
     if (editor) {
       const containingApp = workspaceModel.getAppContaining(editor.document.uri.fsPath);
       const wsPath = containingApp?.path ?? path.dirname(editor.document.uri.fsPath);
       decorationManager.applyResults(editor, result, wsPath);
-      resultAppId = containingApp?.id;
     }
-
-    // resultAppId is best-effort: it's the app owning the active editor's
-    // file at the moment handleResult runs. For save-triggered runs that
-    // matches the app the user just edited; for scratch executes the
-    // file may not belong to any app (resultAppId stays undefined) and
-    // the resolver falls back to label-only matching.
-    testController.updateFromResult(result, resultAppId);
 
     if (result.iterations && result.iterations.length > 0) {
       const editorFile = vscode.window.activeTextEditor?.document.uri.fsPath;
@@ -269,20 +293,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
     vscode.workspace.onDidSaveTextDocument(async (doc) => {
       if (doc.languageId !== 'al') return;
 
-      const config = vscode.workspace.getConfiguration('alchemist');
-      if (!config.get<boolean>('runOnSave', true)) return;
-
       const filePath = doc.uri.fsPath;
-
-      if (isScratchFile(filePath, scratchManager.getScratchDir())) {
-        await runScratch(filePath, doc.getText(), true);
-      } else {
-        // 'current': the runner works out which tests the change affects. 'all': every test, every time.
-        const scope = config.get<SaveScope>('testRunOnSave', 'current');
-        const plans = planSaveRuns(filePath, workspaceModel, scope);
-        // The controller hands each app's result to handleResult.
-        await runViaController(plans.map(p => p.appId), { affectedOnly: scope === 'current', quiet: true });
-      }
+      const scratch = isScratchFile(filePath, scratchManager.getScratchDir());
+      // 'current': the runner works out which tests the change affects. 'all': every test, every time.
+      const scope = saveScope(scratch);
+      if (scope === 'off') return;
+      await runPlan(planRun(filePath, scratch, false, scope, workspaceModel), doc, true);
     })
   );
 
@@ -325,37 +341,35 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
         return;
       }
 
-      const filePath = editor.document.uri.fsPath;
-
-      if (isScratchFile(filePath, scratchManager.getScratchDir())) {
-        await runScratch(filePath, editor.document.getText());
-      } else {
-        const owningApp = workspaceModel.getAppContaining(filePath);
-        if (owningApp) {
-          const depPaths = workspaceModel.getDependencies(owningApp.id).map(a => a.path);
-          const sourcePaths = depPaths.length > 0 ? depPaths : [owningApp.path];
-          const result = await withEngine(eng => {
-            statusBar.setRunning('test');
-            return eng.runTests({ sourcePaths, captureValues: true, iterationTracking: true, coverage: true });
-          });
-          if (result) handleResult(result);
-        }
+      // Run Now does what a save does. With no runner it says why; a save does not.
+      if (!(await readyEngine())) { return; }
+      const doc = editor.document;
+      const filePath = doc.uri.fsPath;
+      const scratch = isScratchFile(filePath, scratchManager.getScratchDir());
+      const plan = planRun(filePath, scratch, doc.isDirty, saveScope(scratch), workspaceModel);
+      if (plan.kind === 'notInApp') {
+        vscode.window.showInformationMessage('This file is not in an AL app.');
+        return;
       }
+      // Run on save is on: the save handler runs it, so there is one run and not two.
+      if (plan.kind === 'saveFirst') { await doc.save(); return; }
+      if (doc.isDirty && !(await doc.save())) { return; }
+      await runPlan(plan, doc, false);
     }),
-    vscode.commands.registerCommand('alchemist.stopRun', async () => {
-      const engine = executionEngine;
-      if (!engine) { return; }
-      // The runner stops after the current test and keeps its warm compile. A test that does not end gets the kill.
-      if (!(await engine.stop(STOP_GRACE_MS))) {
-        await engine.dispose();
+    vscode.commands.registerCommand('alchemist.stopRun', () => stopRun({
+      gate: testController.gate,
+      engine: executionEngine,
+      graceMs: STOP_GRACE_MS,
+      restart: () => {
         const rp = runnerManager.getPath();
         if (rp) {
           serverProcess = new ServerProcess({ runnerPath: rp });
           executionEngine = new ServerExecutionEngine(serverProcess);
         }
-      }
-      statusBar.setIdle();
-    }),
+      },
+      notify: message => { void vscode.window.showWarningMessage(message); },
+      status: statusBar,
+    })),
     vscode.commands.registerCommand('alchemist.clearDecorations', () => {
       decorationManager.clearAll();
       iterationStore.clear();
@@ -522,19 +536,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
       getDecorationManager: () => decorationManager,
       getWorkspaceModel: () => workspaceModel,
       awaitEngineReady: () => executionEngineReady,
-      runTestsAndApply: async (sourcePaths) => {
-        await executionEngineReady;
-        if (!executionEngine) {
-          throw new Error('executionEngine not available — check runner install');
-        }
-        const result = await executionEngine.runTests({
-          sourcePaths,
-          captureValues: true,
-          iterationTracking: true,
-          coverage: true,
-        });
-        handleResult(result);
-        return result;
+      runApp: async (appId) => {
+        await runViaController([appId]);
+        return lastExecutionResult;
       },
     };
   }

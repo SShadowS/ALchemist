@@ -13,7 +13,29 @@ export class StatusBarManager {
     this.item.show();
   }
 
+  /** A run is on, whatever the item shows. */
+  private running = false;
+  /** The item shows a spinner. */
+  private spinning = false;
+
+  /** `Stop Run` was pressed. Nothing to say when no run is on. */
+  setStopping(): void {
+    if (!this.running) { return; }
+    this.item.text = '$(sync~spin) Stopping after the current test';
+    this.item.color = undefined;
+    this.item.backgroundColor = undefined;
+    this.item.tooltip = 'ALchemist: stopping the run';
+    this.spinning = true;
+  }
+
+  /** The run is over. A spinner that no result replaced goes back to idle. */
+  clearRunning(): void {
+    this.running = false;
+    if (this.spinning) { this.setIdle(); }
+  }
+
   setIdle(): void {
+    this.spinning = false;
     this.item.text = '$(beaker) ALchemist';
     this.item.color = undefined;
     this.item.backgroundColor = undefined;
@@ -22,6 +44,7 @@ export class StatusBarManager {
 
   /** No usable AL Runner: `message` is the locator's reason. */
   setRunnerMissing(message: string): void {
+    this.spinning = false;
     this.item.text = '$(warning) AL Runner missing';
     this.item.color = undefined;
     this.item.backgroundColor = undefined;
@@ -29,6 +52,8 @@ export class StatusBarManager {
   }
 
   setRunning(mode: RunMode): void {
+    this.running = true;
+    this.spinning = true;
     this.item.text = '$(loading~spin) ALchemist';
     this.item.color = undefined;
     this.item.backgroundColor = undefined;
@@ -37,6 +62,7 @@ export class StatusBarManager {
   }
 
   setResult(result: ExecutionResult): void {
+    this.spinning = false;
     if (result.mode === 'test') {
       this.setTestResult(result);
     } else {

@@ -10,6 +10,7 @@ import { AlApp } from '../workspace/types';
 import { toVsCodeCoverage, getDetails } from '../execution/coverageAdapter';
 import { v2ToV1Captured } from '../execution/captureValueAdapter';
 import { buildDebugConfiguration } from '../debug/debugLaunch';
+import { LatestRun } from './latestRun';
 
 /** `Codeunit<id>.<method>` for a test item (`test-<app guid>-<codeunit id>-<method>`); undefined for any other item. */
 /** The ids of the test items among `items` and below them. */
@@ -85,18 +86,22 @@ export interface TestControllerDecorationSink {
   setActiveTest(testName: string | undefined): void;
 }
 
+/** Told about every run, whatever started it. */
+export interface RunListener {
+  onRunStart(): void;
+  /** One result per app; `app` is undefined without a workspace model. */
+  onResult(result: ExecutionResult, app: AlApp | undefined): void;
+  onRunEnd(cancelled: boolean): void;
+}
+
 export class AlchemistTestController {
+  /** Every run goes through this gate, so two never overlap. */
+  readonly gate = new LatestRun();
   private readonly controller: vscode.TestController;
   private readonly testItemsById = new Map<string, vscode.TestItem>();
   private decorationManager?: TestControllerDecorationSink;
 
-  /**
-   * Owning-app guid for the test currently being processed. Set in
-   * `runTests`'s per-app loop and (transiently) in `updateFromResult`.
-   * Used by `resolveTestItemByName` to disambiguate between same-named
-   * tests living in different apps. Undefined outside a run; the
-   * resolver then falls back to a first-match search across all items.
-   */
+  /** The app whose tests are running, so a test line resolves to that app's item. Undefined outside a run. */
   private currentAppId: string | undefined;
 
   /**
@@ -122,14 +127,15 @@ export class AlchemistTestController {
   constructor(
     private readonly getEngine: () => ExecutionEngine | undefined | Promise<ExecutionEngine | undefined>,
     private readonly model?: WorkspaceModel,
-    private readonly onResult?: (result: ExecutionResult) => void,
+    private readonly listener: Partial<RunListener> = {},
   ) {
     this.controller = vscode.tests.createTestController('alchemist', 'ALchemist');
 
+    // A Test Explorer run waits its turn and is never replaced by a save.
     const runProfile = this.controller.createRunProfile(
       'Run Tests',
       vscode.TestRunProfileKind.Run,
-      (request, token) => this.runTests(request, token),
+      (request, token) => this.gate.request(gateToken => this.runTests(request, [token, gateToken]), false),
       true,
     );
 
@@ -226,17 +232,7 @@ export class AlchemistTestController {
     return this.testItemsById;
   }
 
-  /**
-   * Returns the top-level `app-<guid>` TestItem for the given app id, or
-   * undefined if the controller's tree doesn't currently contain that app.
-   * Used by extension.ts:runViaController to build a TestRunRequest that
-   * scopes a save-triggered run to specific apps even when no individual
-   * test items are selected (fallback-tier save).
-   *
-   * Note: we resolve via `controller.items.get(...)` rather than walking
-   * `testItemsById` because the latter only stores `test-` ids; app-level
-   * items live on the controller's root collection.
-   */
+  /** The top-level `app-<guid>` item of an app, or undefined when the tree does not show that app. */
   getAppTestItem(appId: string): vscode.TestItem | undefined {
     // VS Code's TestItemCollection lacks a direct `get(id)` in older API
     // surfaces, but the mock and 1.88+ both expose `forEach`. Walk to find.
@@ -247,37 +243,19 @@ export class AlchemistTestController {
     return found;
   }
 
-  /** Shows a test result that did not come through this controller's own run (run-now, wider scope). */
-  updateFromResult(result: ExecutionResult, appId?: string): void {
-    if (result.mode !== 'test') { return; }
-    const prevAppId = this.currentAppId;
-    this.currentAppId = appId ?? prevAppId;
-    try {
-      const run = this.controller.createTestRun(new vscode.TestRunRequest());
-      for (const event of result.testEvents ?? []) { this.report(run, event); }
-      run.end();
-    } finally {
-      this.currentAppId = prevAppId;
-    }
+  /**
+   * A run that did not start in the Test Explorer (save, Run Now, Run All), as one TestRun.
+   * A newer one replaces it. An empty `include` runs every app.
+   */
+  runTestsForRequest(request: vscode.TestRunRequest, opts: { affectedOnly?: boolean } = {}): Promise<void> {
+    return this.gate.request(gateToken => this.runTests(request, [gateToken], opts), true);
   }
 
-  /**
-   * Programmatically execute a TestRun, equivalent to the user clicking
-   * Run in Test Explorer. Used by save-triggered runs (extension.ts) so
-   * they get the same v2 streaming features (progressive run.passed/
-   * failed, addCoverage, clickable stack frames) as Test-Explorer-
-   * initiated runs.
-   *
-   * The request.include should contain TestItems (sourced from
-   * `getTestItemsById()`) for the affected tests; if empty/undefined, the
-   * run iterates every app like "Run All" does.
-   */
-  async runTestsForRequest(
-    request: vscode.TestRunRequest,
-    token: vscode.CancellationToken,
-    opts: { affectedOnly?: boolean } = {},
-  ): Promise<void> {
-    await this.runTests(request, token, opts);
+  /** Runs the tests of the given apps. An app the tree does not show yet runs every app: safer than none. */
+  async runApps(appIds: string[], opts: { affectedOnly?: boolean } = {}): Promise<void> {
+    if (appIds.length === 0) { return; }
+    const items = appIds.map(id => this.getAppTestItem(id)).filter((i): i is vscode.TestItem => !!i);
+    await this.runTestsForRequest(new vscode.TestRunRequest(items.length > 0 ? items : undefined), opts);
   }
 
   /**
@@ -294,16 +272,20 @@ export class AlchemistTestController {
     return { excludeTestsExact: left.map(i => exactTestName(i)!), runSelectedOnly: true };
   }
 
+  /** One run. `tokens` are the caller's; the TestRun's own token (the Test Results stop button) is added. */
   private async runTests(
     request: vscode.TestRunRequest,
-    token: vscode.CancellationToken,
+    tokens: readonly vscode.CancellationToken[],
     opts: { affectedOnly?: boolean } = {},
   ): Promise<void> {
     // Waits for the runner lookup. With no runner the status bar already says so.
     const engine = await this.getEngine();
     if (!engine) { return; }
 
+    this.listener.onRunStart?.();
     const run = this.controller.createTestRun(request);
+    const allTokens = [...tokens, run.token];
+    const cancelled = () => allTokens.some(t => t.isCancellationRequested);
 
     // Clear captured value scopes at the start of each run.
     this.decorationManager?.clearCapturedValueScopes();
@@ -312,20 +294,15 @@ export class AlchemistTestController {
     // cleanup path can compute the set of *unreported* items.
     this.reportedItemIds.clear();
 
-    // Cancel forwarding: any token cancellation triggers engine.cancel().
-    // C2: a `runDone` flag turns the listener into a no-op once the run
-    // finishes, preventing a late cancel (e.g. user clicks cancel just
-    // after the final summary lands) from racing with the next run.
-    // I1: rejection from engine.cancel() is logged rather than left as
-    // an unhandled promise rejection — the engine implementation is
-    // fire-and-forget, but we don't want silent failures.
-    let runDone = false;
-    const cancelSub = token.onCancellationRequested(() => {
-      if (runDone) { return; }
+    // One handler for every token: the engine is cancelled at most once, and never after the run ended.
+    let cancelSent = false;
+    const cancelSubs = allTokens.map(t => t.onCancellationRequested(() => {
+      if (cancelSent) { return; }
+      cancelSent = true;
       engine.cancel().catch(err => {
         console.error('[ALchemist] engine.cancel() failed during user cancellation', err);
       });
-    });
+    }));
 
     try {
       if (!this.model) {
@@ -333,13 +310,13 @@ export class AlchemistTestController {
         // constructed without a WorkspaceModel (older code paths).
         const wsf = vscode.workspace.workspaceFolders?.[0];
         if (!wsf) { return; }
-        if (token.isCancellationRequested) { return; }
+        if (cancelled()) { return; }
         const result = await engine.runTests(
           { sourcePaths: [wsf.uri.fsPath], captureValues: true, iterationTracking: true, coverage: true },
           (event) => this.handleStreamingEvent(run, event),
         );
         this.applyFinalResult(run, result);
-        this.onResult?.(result);
+        this.listener.onResult?.(result, undefined);
         return;
       }
 
@@ -358,7 +335,7 @@ export class AlchemistTestController {
       // TestItem.
       const appsToRun = this.resolveAppsForRequest(request);
       for (const app of appsToRun) {
-        if (token.isCancellationRequested) { break; }
+        if (cancelled()) { break; }
         this.currentAppId = app.id;
         const depPaths = this.model.getDependencies(app.id).map(a => a.path);
         const sourcePaths = depPaths.length > 0 ? depPaths : [app.path];
@@ -371,19 +348,15 @@ export class AlchemistTestController {
         );
         // Nothing was affected: the coverage of this run is all zero, so the last one stays.
         if (result.summary?.affected?.ran !== 0) { this.applyFinalResult(run, result); }
-        this.onResult?.(result);
+        this.listener.onResult?.(result, app);
         if (result.cancelled) { break; }
       }
     } finally {
-      // Order is load-bearing: clear currentAppId, flip runDone so any
-      // cancel listener that fires between here and dispose() becomes a
-      // no-op. Then dispose, then mark unreported items as skipped
-      // (which only matters when cancellation actually happened), then
-      // end the run.
       this.currentAppId = undefined;
-      runDone = true;
-      cancelSub.dispose();
-      if (token.isCancellationRequested) {
+      cancelSent = true;
+      cancelSubs.forEach(s => s.dispose());
+      const wasCancelled = cancelled();
+      if (wasCancelled) {
         // C1: per spec §471, items that didn't get a passed/failed/
         // errored event during a cancelled run should be reported as
         // `skipped` so VS Code shows them in a neutral state instead of
@@ -398,6 +371,7 @@ export class AlchemistTestController {
         }
       }
       run.end();
+      this.listener.onRunEnd?.(wasCancelled);
     }
   }
 

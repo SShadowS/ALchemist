@@ -44,7 +44,7 @@ suite('Integration — TestController forwards results to callback', () => {
     const controller = new AlchemistTestController(
       () => fakeEngine,
       model,
-      onResult,
+      { onResult },
     );
 
     // TestRunRequest with no arguments = "Run All" (include === undefined)
@@ -52,7 +52,7 @@ suite('Integration — TestController forwards results to callback', () => {
     const cancelToken = new vscode.CancellationTokenSource().token;
 
     // Access private runTests method via casting (test-only)
-    await (controller as any).runTests(request, cancelToken);
+    await (controller as any).runTests(request, [cancelToken]);
 
     // multi-app fixture has 2 apps → onResult should fire twice
     assert.strictEqual(
@@ -76,7 +76,7 @@ suite('Integration — TestController forwards results to callback', () => {
     const controller = new AlchemistTestController(
       () => fakeEngine,
       model,
-      onResult,
+      { onResult },
     );
 
     // Refresh the VS Code test tree so the controller has TestItems populated
@@ -98,7 +98,7 @@ suite('Integration — TestController forwards results to callback', () => {
     };
     const cancelToken = new vscode.CancellationTokenSource().token;
 
-    await (controller as any).runTests(request, cancelToken);
+    await (controller as any).runTests(request, [cancelToken]);
 
     assert.ok(
       onResult.callCount >= 1,

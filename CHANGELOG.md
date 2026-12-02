@@ -18,13 +18,18 @@ Planned as 1.0.0. ALchemist now runs on AL Runner 3 (the Rust rewrite) and nothi
 - Test Explorer states for tests the runner did not run, skipped tests and timed-out tests. They used to show as errors.
 - Inline values and loop iterations on test runs come straight from the runner, per test.
 - The debugger steps: `Step Over`, `Step Into` and `Step Out` work, and debugging one test runs only that test.
-- `ALchemist: Stop Run` stops after the current test and keeps the runner warm. The runner is killed only when a test does not end within 5 seconds.
+- `ALchemist: Stop Run` stops after the current test and keeps the runner warm. The runner is restarted only when a test does not end within 5 seconds, and a message says what that costs: the next run compiles again (about a minute).
+- The stop button of Test Results stops a run that a save, `Run Now` or the run-every-test command started, not only a run started in the Test Explorer.
 - Scratch runs show coverage gutters, dimmed lines and a coverage percentage again, from the runner's statement table.
 
 ### Changed
 - A project-aware scratch file runs as a small generated app that depends on the app you pick. ALchemist writes the `app.json` next to the scratch file and removes it with the file.
 - `Message()` output in scratch files is placed by statement, not by matching `Message(` in the source text.
 - "Run Wider Scope" is now "Run Every Test of This App and Its Dependents": a full run, affected or not.
+- `Run Now` does what a save does: it saves the file if it has changes and runs the affected tests of its app and the apps that depend on it, as one test run. It used to run every test of the app a second way and replay the result into the Test Explorer. In a file outside every app it says "This file is not in an AL app."
+- One run at a time. A newer save stops the running save and runs when it has ended, and of several waiting saves only the latest runs. A save never stops or drops a run you started in the Test Explorer: it waits for it.
+- While any test run is on, the status bar shows it, also for a run started in the Test Explorer.
+- A save of an AL file outside every app runs nothing, also with `testRunOnSave: all`.
 - No runtime npm dependencies are left (tree-sitter and the XML parser are gone), so the extension is smaller.
 - The output panel keeps every run of a session. It used to be cleared for each app, so a run over several apps showed only the last one.
 - With no usable AL Runner the status bar shows `AL Runner missing` with the reason as tooltip. A save no longer raises an error message each time, and a Test Explorer run waits for the runner lookup instead of reporting "not ready yet".

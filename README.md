@@ -19,7 +19,7 @@ Live execution and inline feedback for AL (Business Central), like [Quokka.js](h
 |---------|-------------|
 | **Scratch pad** | Create standalone AL scratch files for quick experiments (`Ctrl+Shift+A N`) |
 | **Project-aware scratch** | Add `//alchemist: project` to call the tables, codeunits and enums of an app in the workspace |
-| **Run on save** | Saving a file runs the tests the change can affect. AL Runner works out which ones |
+| **Run on save** | Saving a file runs the tests the change can affect. AL Runner works out which ones. One run at a time: a newer save stops the running save and runs when it has ended, and a save never stops a run you started in the Test Explorer |
 | **Inline values** | Captured variable values appear as ghost text at the statement that assigned them |
 | **Inline Message output** | `Message()` results appear next to the calling line (scratch runs, see Known limits) |
 | **Iteration navigation** | Step through loop iterations with the CodeLens stepper, hover links and keyboard shortcuts |
@@ -30,7 +30,7 @@ Live execution and inline feedback for AL (Business Central), like [Quokka.js](h
 | **Run one test** | Running a test, a codeunit or a selection runs only those tests |
 | **Live test results** | Marks update as each test finishes |
 | **Multi-app workspace** | Finds every AL app in every workspace folder and passes dependencies along from `app.json` |
-| **Stop** | `ALchemist: Stop Run` stops after the current test and keeps the runner warm. A test that does not end within 5 seconds gets the runner killed and restarted |
+| **Stop** | `ALchemist: Stop Run` and the stop button of Test Results stop any run, a save run too, after the current test, and keep the runner warm. When a test does not end within 5 seconds, `Stop Run` restarts the runner and says so: the next run compiles again (about a minute) |
 | **Breakpoint debugging** | Breakpoints, stepping, call stack and locals, see [Debugging](#debugging) |
 
 ## Prerequisites
@@ -118,7 +118,7 @@ ALchemist starts `al-runner debug --stdio`. Breakpoints, pause, `Step Over`, `St
 | Command | Keybinding | Description |
 |---------|------------|-------------|
 | ALchemist: New Scratch File | `Ctrl+Shift+A N` | Create a new AL scratch file |
-| ALchemist: Run Now | `Ctrl+Shift+A R` | Execute the current file immediately |
+| ALchemist: Run Now | `Ctrl+Shift+A R` | Save the file if it has changes, then run what a save runs, also when run on save is off |
 | ALchemist: Clear Results | `Ctrl+Shift+A C` | Clear all inline decorations |
 | ALchemist: Toggle Project Context | | Toggle `//alchemist: project` directive |
 | ALchemist: Delete Scratch File | | Delete the active scratch file |

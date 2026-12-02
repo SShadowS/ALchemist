@@ -63,12 +63,13 @@ suite('Runtime smoke — full extension activation against real ALProject4', fun
     const doc = await vscode.workspace.openTextDocument(CU1_PATH);
     await vscode.window.showTextDocument(doc);
 
-    // 5. Drive the engine directly. This skips the runNow / save-plan / save
-    //    paths (which need a workspace folder mount and would force us into a
-    //    dual-extension-host launchArgs setup). What we're verifying is the
-    //    seam from runtests-result → handleResult → applyResults — the path
-    //    where every prior bug stage lived.
-    const result = await hooks.runTestsAndApply([ALPROJECT4]);
+    // 5. Run the app through the test controller, the one path every run takes.
+    //    runSmokeTests.ts opens ALProject4 as the workspace folder, so the model knows it.
+    //    The document's own path: VS Code writes the drive letter in lower case, and so does the model.
+    const app = hooks.getWorkspaceModel().getAppContaining(doc.uri.fsPath);
+    assert.ok(app, `ALProject4 must be an app of the workspace model (launchArgs in runSmokeTests.ts): ${ALPROJECT4}`);
+    const result = await hooks.runApp(app.id);
+    assert.ok(result, 'the run must leave a result');
 
     // 7. Inspect the runtime data — this is where every prior bug stage lived.
     assert.strictEqual(result.exitCode, 0, `runner exited with non-zero (${result.exitCode})`);

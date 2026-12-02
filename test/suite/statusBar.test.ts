@@ -98,6 +98,64 @@ suite('StatusBarManager tooltip', () => {
     }
   });
 
+  test('setStopping says the run stops after the current test, only while a run is on', () => {
+    const sb = new StatusBarManager();
+    try {
+      sb.setStopping();
+      assert.strictEqual(getMainItem(sb).text, '$(beaker) ALchemist', 'nothing runs: nothing to stop');
+      sb.setRunning('test');
+      sb.setStopping();
+      assert.strictEqual(getMainItem(sb).text, '$(sync~spin) Stopping after the current test');
+    } finally {
+      sb.dispose();
+    }
+  });
+
+  test('clearRunning ends the spinner of a run that left no result', () => {
+    const sb = new StatusBarManager();
+    try {
+      sb.setRunning('test');
+      sb.clearRunning();
+      assert.strictEqual(getMainItem(sb).text, '$(beaker) ALchemist');
+      sb.setRunning('test');
+      sb.setStopping();
+      sb.clearRunning();
+      assert.strictEqual(getMainItem(sb).text, '$(beaker) ALchemist');
+      sb.setStopping();
+      assert.strictEqual(getMainItem(sb).text, '$(beaker) ALchemist', 'the run is over');
+    } finally {
+      sb.dispose();
+    }
+  });
+
+  test('clearRunning keeps a result, and the runner-missing state', () => {
+    const sb = new StatusBarManager();
+    try {
+      sb.setRunning('test');
+      sb.setResult(makeTestResult());
+      const text = getMainItem(sb).text;
+      sb.clearRunning();
+      assert.strictEqual(getMainItem(sb).text, text);
+      sb.setRunnerMissing('gone');
+      sb.clearRunning();
+      assert.strictEqual(getMainItem(sb).text, '$(warning) AL Runner missing');
+    } finally {
+      sb.dispose();
+    }
+  });
+
+  test('a multi-app run can still be stopped after its first result', () => {
+    const sb = new StatusBarManager();
+    try {
+      sb.setRunning('test');
+      sb.setResult(makeTestResult());
+      sb.setStopping();
+      assert.strictEqual(getMainItem(sb).text, '$(sync~spin) Stopping after the current test');
+    } finally {
+      sb.dispose();
+    }
+  });
+
   test('a later setResult replaces the runner-missing state', () => {
     const sb = new StatusBarManager();
     try {
