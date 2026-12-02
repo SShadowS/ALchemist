@@ -11,9 +11,7 @@ interface RunnerResolver {
 
 /**
  * Launch-configuration shape this module resolves paths from. `bundleDir` is
- * the single-directory form upstream's own docs still show (`al-runner --dap
- * 4711 ./src ./test` takes any number of source paths, of which a bundle
- * directory is just the one-entry case); `sourcePaths` is the explicit list
+ * the single-directory form; `sourcePaths` is the explicit list
  * for the multi-app case ALchemist already handles for ordinary test runs
  * (see `WorkspaceModel.getDependencies` / `sourcePaths` in testController.ts
  * and extension.ts) — a declared dependency does not auto-resolve from a
@@ -24,6 +22,8 @@ interface DebugLaunchConfig {
   bundleDir?: string;
   program?: string;
   sourcePaths?: string[];
+  /** The one test to run: a method name or `Codeunit<id>.<method>`, matched exactly. */
+  testFilter?: string;
 }
 
 /**
@@ -43,7 +43,7 @@ function resolveSingleBundleDir(config: DebugLaunchConfig, workspaceFolder: stri
 }
 
 /**
- * Source paths to hand AL.Runner after `--dap stdio`. An explicit,
+ * The app folders to hand `al-runner debug`. An explicit,
  * non-empty `sourcePaths` list wins and is resolved entry-by-entry;
  * otherwise this falls back to a single-entry list built from `bundleDir`,
  * `program`, or the workspace folder (see `resolveSingleBundleDir`).
@@ -62,18 +62,7 @@ export function resolveSourcePaths(config: DebugLaunchConfig, workspaceFolder: s
   return [resolveSingleBundleDir(config, workspaceFolder)];
 }
 
-/**
- * Launches `al-runner --dap stdio <path> [<path> ...]` and speaks DAP over
- * its stdio pipes.
- *
- * Two tokens, `--dap` and `stdio`: AL.Runner 2.7.0 takes the transport as a
- * separate argument. `--dap [PORT]` still selects TCP, which ALchemist does
- * not use — TCP would mean spawning the process ourselves, detecting when it
- * is listening, and handling port collisions between sessions.
- *
- * In stdio mode the runner's stdout carries only the DAP wire format; all of
- * its logging goes to stderr.
- */
+/** Starts `al-runner debug --stdio [--test-exact NAME] APP...` and speaks DAP over its stdin and stdout. */
 export class AlchemistDebugAdapterFactory implements vscode.DebugAdapterDescriptorFactory {
   constructor(private readonly runnerManager: RunnerResolver) {}
 
@@ -93,6 +82,11 @@ export class AlchemistDebugAdapterFactory implements vscode.DebugAdapterDescript
       session.workspaceFolder?.uri.fsPath,
     );
 
-    return new vscode.DebugAdapterExecutable(runnerPath, ['--dap', 'stdio', ...sourcePaths]);
+    const testFilter = (session.configuration as DebugLaunchConfig).testFilter;
+    return new vscode.DebugAdapterExecutable(runnerPath, [
+      'debug', '--stdio',
+      ...(testFilter ? ['--test-exact', testFilter] : []),
+      ...sourcePaths,
+    ]);
   }
 }

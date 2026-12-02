@@ -9,7 +9,13 @@ import { WorkspaceModel } from '../workspace/workspaceModel';
 import { AlApp } from '../workspace/types';
 import { toVsCodeCoverage, getDetails } from '../execution/coverageAdapter';
 import { v2ToV1Captured } from '../execution/captureValueAdapter';
-import { buildDebugConfiguration, shouldWarnAboutStepping, STEPPING_CAVEAT } from '../debug/debugLaunch';
+import { buildDebugConfiguration } from '../debug/debugLaunch';
+
+/** `Codeunit<id>.<method>` for a test item (`test-<app guid>-<codeunit id>-<method>`); undefined for any other item. */
+export function exactTestName(item: { id: string } | undefined): string | undefined {
+  const m = /^test-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}-(\d+)-(.+)$/i.exec(item?.id ?? '');
+  return m ? `Codeunit${m[1]}.${m[2]}` : undefined;
+}
 
 export interface TestTreeAppNode {
   app: AlApp;
@@ -91,14 +97,6 @@ export class AlchemistTestController {
    */
   private reportedItemIds = new Set<string>();
 
-  /**
-   * Whether `debugTests` has already shown the stepping caveat on this
-   * controller instance. Guards `shouldWarnAboutStepping` so the notice
-   * appears once per session (controller lifetime), not once per debug
-   * launch.
-   */
-  private warnedAboutStepping = false;
-
   /** The item of a v3 test line: codeunit id and method, in the app being run. */
   private resolveTestItem(event: TestEvent): vscode.TestItem | undefined {
     if (event.codeunit === undefined || !event.method) { return undefined; }
@@ -145,10 +143,7 @@ export class AlchemistTestController {
       };
     }
 
-    // Debug profile: the Debug gutter action on any test starts a DAP
-    // session against the same runner the Run profile uses. Breakpoints
-    // do the work; see STEPPING_CAVEAT for what the adapter does not
-    // implement yet.
+    // Debug profile: the Debug gutter action starts a DAP session on the same runner.
     this.controller.createRunProfile(
       'Debug Tests',
       vscode.TestRunProfileKind.Debug,
@@ -171,16 +166,12 @@ export class AlchemistTestController {
       return;
     }
 
-    if (shouldWarnAboutStepping(this.warnedAboutStepping)) {
-      this.warnedAboutStepping = true;
-      vscode.window.showInformationMessage(STEPPING_CAVEAT);
-    }
-
     const selected = request.include?.[0];
     const config = buildDebugConfiguration({
       bundleDir: folder.uri.fsPath,
       sourcePaths: this.resolveDebugSourcePaths(selected),
       testName: selected?.label,
+      testFilter: exactTestName(selected),
     });
     await vscode.debug.startDebugging(folder, config);
   }
@@ -195,7 +186,9 @@ export class AlchemistTestController {
    * emitting an empty list.
    */
   private resolveDebugSourcePaths(selected: vscode.TestItem | undefined): string[] | undefined {
-    if (!this.model || !selected) { return undefined; }
+    if (!this.model) { return undefined; }
+    // Nothing selected: every app. v3 takes app folders only, so the workspace folder will not do.
+    if (!selected) { return this.model.getApps().map(a => a.path); }
     const [appId] = groupTestItemsByApp([selected]).keys();
     if (!appId) { return undefined; }
     const app = this.model.getApps().find(a => a.id === appId);

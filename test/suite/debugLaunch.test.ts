@@ -1,8 +1,8 @@
 import * as assert from 'assert';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { buildDebugConfiguration, shouldWarnAboutStepping } from '../../src/debug/debugLaunch';
-import { AlchemistTestController } from '../../src/testing/testController';
+import { buildDebugConfiguration } from '../../src/debug/debugLaunch';
+import { AlchemistTestController, exactTestName } from '../../src/testing/testController';
 import { WorkspaceModel } from '../../src/workspace/workspaceModel';
 
 const FIX = path.resolve(__dirname, '../../../test/fixtures');
@@ -17,10 +17,15 @@ suite('buildDebugConfiguration', () => {
     assert.strictEqual(config.bundleDir, WS);
   });
 
-  test('a selected test becomes testFilter and names the session', () => {
-    const config = buildDebugConfiguration({ bundleDir: WS, testName: 'TestCustomerInsert' });
-    assert.strictEqual(config.testFilter, 'TestCustomerInsert');
+  test('a selected test names the session and carries its exact filter', () => {
+    const config = buildDebugConfiguration({ bundleDir: WS, testName: 'TestCustomerInsert', testFilter: 'Codeunit50100.TestCustomerInsert' });
+    assert.strictEqual(config.testFilter, 'Codeunit50100.TestCustomerInsert');
     assert.ok(String(config.name).includes('TestCustomerInsert'));
+  });
+
+  test('a name without an exact filter sends no filter', () => {
+    const config = buildDebugConfiguration({ bundleDir: WS, testName: 'MainApp.Test' });
+    assert.ok(!('testFilter' in config));
   });
 
   test('no selected test omits testFilter entirely', () => {
@@ -49,10 +54,18 @@ suite('buildDebugConfiguration', () => {
   });
 });
 
-suite('shouldWarnAboutStepping', () => {
-  test('warns the first time only', () => {
-    assert.strictEqual(shouldWarnAboutStepping(false), true);
-    assert.strictEqual(shouldWarnAboutStepping(true), false);
+suite('exactTestName', () => {
+  const APP = '11111111-2222-3333-4444-555555555555';
+  test('a test item gives Codeunit<id>.<method>', () => {
+    assert.strictEqual(exactTestName({ id: `test-${APP}-50100-ComputeDoubles` }), 'Codeunit50100.ComputeDoubles');
+  });
+  test('a method name with dashes or spaces is kept whole', () => {
+    assert.strictEqual(exactTestName({ id: `test-${APP}-50100-Space Step-2` }), 'Codeunit50100.Space Step-2');
+  });
+  test('an app item, a codeunit item and nothing give no filter', () => {
+    assert.strictEqual(exactTestName({ id: `app-${APP}` }), undefined);
+    assert.strictEqual(exactTestName({ id: `codeunit-${APP}-50100` }), undefined);
+    assert.strictEqual(exactTestName(undefined), undefined);
   });
 });
 
@@ -77,11 +90,12 @@ suite('AlchemistTestController — Debug profile', () => {
     const profiles = (controller as any).controller.__runProfiles as Array<{ kind: number; runHandler: Function }>;
     const debugProfile = profiles.find(p => p.kind === vscode.TestRunProfileKind.Debug)!;
 
-    await debugProfile.runHandler({ include: [{ id: 'test-x', label: 'TestCustomerInsert' }] }, {});
+    await debugProfile.runHandler({ include: [{ id: 'test-11111111-2222-3333-4444-555555555555-50100-TestCustomerInsert', label: 'TestCustomerInsert' }] }, {});
 
     const calls = (vscode as any).debug.startDebuggingCalls;
     assert.strictEqual(calls.length, 1);
-    assert.strictEqual(calls[0].config.testFilter, 'TestCustomerInsert');
+    assert.strictEqual(calls[0].config.testFilter, 'Codeunit50100.TestCustomerInsert');
+    assert.ok(String(calls[0].config.name).includes('TestCustomerInsert'));
     assert.strictEqual(calls[0].config.type, 'alchemist');
 
     (vscode as any).workspace.workspaceFolders = [];
@@ -100,7 +114,7 @@ suite('AlchemistTestController — Debug profile', () => {
     assert.strictEqual((vscode as any).debug.startDebuggingCalls.length, 0, 'no session should start without a workspace folder');
   });
 
-  test('the stepping caveat is shown once per session, not once per launch', async () => {
+  test('v3 steps for real: no stepping caveat is shown', async () => {
     (vscode as any).workspace.workspaceFolders = [{ uri: { fsPath: path.resolve('/ws') }, name: 'ws', index: 0 }];
     (vscode as any).debug.startDebuggingCalls.length = 0;
 
@@ -116,7 +130,7 @@ suite('AlchemistTestController — Debug profile', () => {
       await debugProfile.runHandler({ include: undefined }, {});
       await debugProfile.runHandler({ include: undefined }, {});
 
-      assert.strictEqual(messages.length, 1, 'the caveat must appear exactly once across both launches on this controller');
+      assert.strictEqual(messages.length, 0);
     } finally {
       (vscode as any).window.showInformationMessage = originalShowInfo;
       (vscode as any).workspace.workspaceFolders = [];
@@ -154,12 +168,31 @@ suite('AlchemistTestController — Debug profile', () => {
     // same multi-app derivation runTests uses (testController.ts).
     const testApp = model.getApps().find(a => a.name === 'MainApp.Test')!;
     const mainApp = model.getApps().find(a => a.name === 'MainApp')!;
+    // The filter is the exact v3 name, so the same method in another codeunit does not run.
+    assert.strictEqual(calls[0].config.testFilter, 'Codeunit50100.ComputeDoubles');
     assert.ok(Array.isArray(calls[0].config.sourcePaths), 'expected sourcePaths to be set');
     assert.deepStrictEqual(
       new Set(calls[0].config.sourcePaths),
       new Set([testApp.path, mainApp.path]),
     );
 
+    (vscode as any).workspace.workspaceFolders = [];
+  });
+
+  test('nothing selected in a multi-app workspace: every app folder, and no filter', async () => {
+    const model = new WorkspaceModel([path.join(FIX, 'multi-app')]);
+    await model.scan();
+    const controller = new AlchemistTestController(() => undefined, model);
+    await controller.refreshTestsFromModel(model);
+    (vscode as any).workspace.workspaceFolders = [{ uri: { fsPath: path.join(FIX, 'multi-app') }, name: 'ws', index: 0 }];
+    (vscode as any).debug.startDebuggingCalls.length = 0;
+
+    const profiles = (controller as any).controller.__runProfiles as Array<{ kind: number; runHandler: Function }>;
+    await profiles.find(p => p.kind === vscode.TestRunProfileKind.Debug)!.runHandler({ include: undefined }, {});
+
+    const config = (vscode as any).debug.startDebuggingCalls[0].config;
+    assert.deepStrictEqual(new Set(config.sourcePaths), new Set(model.getApps().map(a => a.path)));
+    assert.ok(!('testFilter' in config));
     (vscode as any).workspace.workspaceFolders = [];
   });
 

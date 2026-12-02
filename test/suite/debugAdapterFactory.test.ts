@@ -22,21 +22,28 @@ suite('AlchemistDebugAdapterFactory', () => {
     });
   }
 
-  test('spawns the runner with the two-token --dap stdio form', async () => {
+  test('spawns `al-runner debug --stdio APP`', async () => {
     const factory = factoryWith(RUNNER);
     const session: any = { configuration: { bundleDir: path.join(WS, 'app') }, workspaceFolder: undefined };
 
     const descriptor: any = await factory.createDebugAdapterDescriptor(session);
 
     assert.strictEqual(descriptor.command, RUNNER);
-    assert.deepStrictEqual(descriptor.args, ['--dap', 'stdio', path.join(WS, 'app')]);
+    assert.deepStrictEqual(descriptor.args, ['debug', '--stdio', path.join(WS, 'app')]);
   });
 
-  test('the flag is never the single-token --dap-stdio spelling', async () => {
+  test('a testFilter becomes --test-exact, before the apps', async () => {
     const factory = factoryWith(RUNNER);
-    const session: any = { configuration: { bundleDir: WS }, workspaceFolder: undefined };
+    const session: any = { configuration: { bundleDir: WS, testFilter: 'Codeunit50100.Space Step' }, workspaceFolder: undefined };
     const descriptor: any = await factory.createDebugAdapterDescriptor(session);
-    assert.ok(!descriptor.args.includes('--dap-stdio'), 'AL.Runner 2.7.0 takes two tokens');
+    assert.deepStrictEqual(descriptor.args, ['debug', '--stdio', '--test-exact', 'Codeunit50100.Space Step', WS]);
+  });
+
+  test('an empty testFilter adds no option', async () => {
+    const factory = factoryWith(RUNNER);
+    const session: any = { configuration: { bundleDir: WS, testFilter: '' }, workspaceFolder: undefined };
+    const descriptor: any = await factory.createDebugAdapterDescriptor(session);
+    assert.deepStrictEqual(descriptor.args, ['debug', '--stdio', WS]);
   });
 
   test('an explicit sourcePaths list is passed through in full — a bundle directory is one app, not the whole picture', async () => {
@@ -50,7 +57,7 @@ suite('AlchemistDebugAdapterFactory', () => {
 
     const descriptor: any = await factory.createDebugAdapterDescriptor(session);
 
-    assert.deepStrictEqual(descriptor.args, ['--dap', 'stdio', mainApp, dep]);
+    assert.deepStrictEqual(descriptor.args, ['debug', '--stdio', mainApp, dep]);
   });
 
   test('runner resolution failure surfaces an actionable error', async () => {

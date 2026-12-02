@@ -113,7 +113,8 @@ Each stage leaves a working extension. Each starts with failing tests against re
    failure locations (#9985).
    Changed from the plan: `runTests` asks for `"coverage": true`, not `"hit"`. `"hit"` leaves out the
    statements that did not run, so the Test Explorer would show every file as 100% covered.
-4. Debugger: `debug --stdio`, `--test-exact`.
+4. Debugger: `debug --stdio`, `--test-exact`. Done. Verified live: breakpoint, stack, locals,
+   `next`/`stepIn`/`stepOut`, one selected test.
 5. Selection and save: `runSelectedOnly`, `affectedOnly`, cancel; then delete routing and symbols.
 6. Settings cleanup, changelog, 1.0.0.
 

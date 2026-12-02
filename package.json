@@ -187,7 +187,7 @@
               },
               "testFilter": {
                 "type": "string",
-                "description": "Reserved: the test to run under the debugger. NOT YET VERIFIED against AL.Runner 2.7.0 — per-test selection may be ignored and the whole suite runs regardless; breakpoints do the filtering in the meantime."
+                "description": "The one test to run under the debugger: a method name or Codeunit<ID>.<Method>, matched exactly. Leave out to run every test."
               }
             }
           }
