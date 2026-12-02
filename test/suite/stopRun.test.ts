@@ -1,6 +1,7 @@
 import * as assert from 'assert';
-import { stopRun, startRunner } from '../../src/extension';
+import { stopRun, startRunner, runScratchGated } from '../../src/extension';
 import { ExecutionEngine } from '../../src/execution/executionEngine';
+import { LatestRun } from '../../src/testing/latestRun';
 
 /** Records, in order, what stopRun did with its dependencies. */
 function harness(stopped: boolean | undefined) {
@@ -42,6 +43,86 @@ suite('stopRun', () => {
     const { calls, deps } = harness(undefined);
     await stopRun(deps);
     assert.deepStrictEqual(calls, []);
+  });
+});
+
+suite('runScratchGated', () => {
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  const engine = {} as ExecutionEngine;
+
+  /** A gate, a status bar that logs, and scratch runs that log and end when the test says so. */
+  function harness(hasRunner = true) {
+    const found = hasRunner ? engine : undefined;
+    const calls: string[] = [];
+    const ends: Array<() => void> = [];
+    const deps = {
+      gate: new LatestRun(),
+      engine: async () => found,
+      status: {
+        setRunning: (mode: string) => { calls.push(`running ${mode}`); },
+        clearRunning: () => { calls.push('clear'); },
+      },
+    };
+    const scratch = (name: string) => runScratchGated(deps, 'scratch-standalone', () => {
+      calls.push(`run ${name}`);
+      return new Promise<void>(resolve => { ends.push(resolve); });
+    });
+    return { calls, ends, deps, scratch };
+  }
+
+  test('a scratch run sets the status bar running, runs, and clears it', async () => {
+    const { calls, ends, scratch } = harness();
+    const done = scratch('a');
+    await tick();
+    assert.deepStrictEqual(calls, ['running scratch-standalone', 'run a']);
+    ends[0]();
+    await done;
+    assert.deepStrictEqual(calls, ['running scratch-standalone', 'run a', 'clear']);
+  });
+
+  test('during a test run it waits: the status bar is not touched until the test run ended', async () => {
+    const { calls, ends, deps, scratch } = harness();
+    let endTests!: () => void;
+    const tests = deps.gate.request(() => new Promise<void>(resolve => { endTests = resolve; }), false);
+    const done = scratch('a');
+    await tick();
+    assert.deepStrictEqual(calls, []);
+    endTests();
+    await tests;
+    await tick();
+    assert.deepStrictEqual(calls, ['running scratch-standalone', 'run a']);
+    ends[0]();
+    await done;
+  });
+
+  test('of two scratch saves that wait, only the latest runs', async () => {
+    const { calls, ends, deps, scratch } = harness();
+    let endTests!: () => void;
+    const tests = deps.gate.request(() => new Promise<void>(resolve => { endTests = resolve; }), false);
+    const first = scratch('a');
+    const second = scratch('b');
+    await first;
+    endTests();
+    await tests;
+    await tick();
+    assert.deepStrictEqual(calls, ['running scratch-standalone', 'run b']);
+    ends[0]();
+    await second;
+  });
+
+  test('no runner: nothing runs and the status bar is not touched', async () => {
+    const { calls, scratch } = harness(false);
+    await scratch('a');
+    assert.deepStrictEqual(calls, []);
+  });
+
+  test('a run that throws still clears the status bar and frees the gate', async () => {
+    const { calls, deps } = harness();
+    await assert.rejects(runScratchGated(deps, 'scratch-project', async () => { throw new Error('boom'); }), /boom/);
+    assert.deepStrictEqual(calls, ['running scratch-project', 'clear']);
+    let ran = false;
+    await deps.gate.request(async () => { ran = true; }, true);
+    assert.strictEqual(ran, true);
   });
 });
 

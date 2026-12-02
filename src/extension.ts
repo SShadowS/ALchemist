@@ -8,7 +8,8 @@ import { DecorationManager } from './editor/decorations';
 import { CoverageHoverProvider } from './editor/hoverProvider';
 import { AlchemistDebugAdapterFactory, ALCHEMIST_DEBUG_TYPE } from './debug/debugAdapterFactory';
 import { AlchemistOutputChannel } from './output/outputChannel';
-import { StatusBarManager, menuItems } from './output/statusBar';
+import { StatusBarManager, RunMode, menuItems } from './output/statusBar';
+import { LatestRun } from './testing/latestRun';
 import { ExecutionResult } from './runner/outputParser';
 import { AlApp } from './workspace/types';
 import { ScratchManager, isScratchFile, scratchAppFor, prepareScratchApp } from './scratch/scratchManager';
@@ -49,6 +50,24 @@ export function nothingAffectedNote(result: ExecutionResult): string | undefined
   if (!affected || affected.ran !== 0) { return undefined; }
   const failing = affected.skippedFailing > 0 ? `, ${affected.skippedFailing} still failing from an earlier run` : '';
   return `No test is affected by this change: ${affected.skipped} not run again${failing}.`;
+}
+
+/** One scratch run through the run gate. The status bar says running only while the run owns the gate. */
+export function runScratchGated(
+  deps: {
+    gate: Pick<LatestRun, 'request'>;
+    engine: () => Promise<ExecutionEngine | undefined>;
+    status: { setRunning(mode: RunMode): void; clearRunning(): void };
+  },
+  mode: RunMode,
+  run: (engine: ExecutionEngine) => Promise<void>,
+): Promise<void> {
+  return deps.gate.request(async () => {
+    const engine = await deps.engine();
+    if (!engine) { return; }
+    deps.status.setRunning(mode);
+    try { await run(engine); } finally { deps.status.clearRunning(); }
+  }, true);
 }
 
 /** How long a stopped run may take to end before the runner is killed. */
@@ -224,7 +243,8 @@ export function documentEdited(deps: PaintDeps, filePath: string): void {
 export function handleTestResult(deps: ResultDeps, result: ExecutionResult, app: AlApp | undefined, startedAt: number): void {
   // The run compiled the app and the apps it depends on, so an edit in any of them from before the run is in it.
   const folders = app ? [app.path, ...deps.model.getDependencies(app.id).map(a => a.path)] : [];
-  const fresh = !result.cancelled && deps.manager.clearStale(startedAt, folders);
+  // A run that failed before any test ran left the old values in place: they stay stale.
+  const fresh = !result.cancelled && result.summary !== undefined && deps.manager.clearStale(startedAt, folders);
   const note = nothingAffectedNote(result);
   if (note) {
     // The last results stay on screen: this run has no values and no coverage to show.
@@ -268,12 +288,6 @@ async function readyEngine(quiet = false): Promise<ExecutionEngine | undefined> 
     vscode.window.showErrorMessage(runnerMissingReason ?? 'ALchemist: AL Runner is not available.');
   }
   return executionEngine;
-}
-
-/** Runs `fn` with the engine, or returns undefined when there is none. A save passes `quiet`. */
-async function withEngine<T>(fn: (engine: ExecutionEngine) => Promise<T>, quiet = false): Promise<T | undefined> {
-  const engine = await readyEngine(quiet);
-  return engine ? fn(engine) : undefined;
 }
 
 /**
@@ -392,17 +406,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
   /** Runs a scratch file as it is on disk, alone or against the app picked in its lens. */
   async function runScratch(filePath: string, quiet = false): Promise<void> {
     const app = scratchAppFor(workspaceModel.getApps(), scratchManager.getAppId(filePath));
-    const sourcePaths = prepareScratchApp(filePath, app);
-    const startedAt = decorationManager.stamp();
-    try {
-      const result = await withEngine(eng => {
-        statusBar.setRunning(app ? 'scratch-project' : 'scratch-standalone');
-        return eng.executeScratch({ sourcePaths, captureValues: true, iterationTracking: true });
-      }, quiet);
-      if (result) { handleScratchResult(result, filePath, startedAt); }
-    } finally {
-      statusBar.clearRunning();
-    }
+    await runScratchGated(
+      { gate: testController.gate, engine: () => readyEngine(quiet), status: statusBar },
+      app ? 'scratch-project' : 'scratch-standalone',
+      async eng => {
+        const sourcePaths = prepareScratchApp(filePath, app);
+        const startedAt = decorationManager.stamp();
+        handleScratchResult(await eng.executeScratch({ sourcePaths, captureValues: true, iterationTracking: true }), filePath, startedAt);
+      },
+    );
   }
 
   const setContext = (key: string, value: boolean) => { void vscode.commands.executeCommand('setContext', key, value); };

@@ -483,6 +483,13 @@ suite('refocus', () => {
       assert.strictEqual(isStale(), true);
     });
 
+    test('a run that failed before any test ran does not: the old values stay dimmed', () => {
+      editedFile();
+      handleTestResult(deps, testResult({ summary: undefined, exitCode: 1, stderrOutput: ['error AL0118'] }), mainApp, dm.stamp());
+      assert.deepStrictEqual(colors(), ['disabledForeground', 'disabledForeground']);
+      assert.strictEqual(isStale(), true);
+    });
+
     test('a result of an unrelated app does not', () => {
       editedFile();
       handleTestResult(deps, testResult(), unrelatedApp, dm.stamp());

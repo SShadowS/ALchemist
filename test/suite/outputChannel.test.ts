@@ -125,6 +125,27 @@ suite('AlchemistOutputChannel', () => {
     assert.strictEqual(channel.lines.filter(l => l.startsWith('━━━ ALchemist v1.2.3 ')).length, 2);
   });
 
+  test('a test run that failed to compile prints the errors', () => {
+    const output = new AlchemistOutputChannel('1.2.3');
+    const channel = lastOutputChannel();
+
+    output.displayResult(makeResult({ mode: 'test', exitCode: 1, stderrOutput: ['error AL0118: no such name', 'second line'] }), 'MainApp');
+
+    const at = channel.lines.indexOf('  Errors:');
+    assert.ok(at > 0, 'the errors block is printed');
+    assert.deepStrictEqual(channel.lines.slice(at, at + 4), ['  Errors:', '    error AL0118: no such name', '    second line', '']);
+    assert.deepStrictEqual(channel.showCalls, []);
+  });
+
+  test('a test run with no errors prints no errors block', () => {
+    const output = new AlchemistOutputChannel('1.2.3');
+    const channel = lastOutputChannel();
+
+    output.displayResult(makeResult({ mode: 'test' }), 'MainApp');
+
+    assert.ok(!channel.lines.includes('  Errors:'));
+  });
+
   test('a non-zero exit code does not open the panel', () => {
     const output = new AlchemistOutputChannel('1.2.3');
     const channel = lastOutputChannel();

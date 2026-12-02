@@ -31,6 +31,15 @@ export class AlchemistOutputChannel {
       this.displayScratchResults(result);
     }
 
+    // Compile errors and runner errors, of a test run as well.
+    if (result.stderrOutput.length > 0) {
+      this.channel.appendLine('  Errors:');
+      for (const err of result.stderrOutput) {
+        this.channel.appendLine(`    ${err}`);
+      }
+      this.channel.appendLine('');
+    }
+
     // Coverage summary
     if (result.coverage.length > 0) {
       const totalLines = result.coverage.reduce((sum, e) => sum + e.lines.length, 0);
@@ -98,14 +107,6 @@ export class AlchemistOutputChannel {
       this.channel.appendLine('  Messages:');
       for (const msg of result.messages) {
         this.channel.appendLine(`    ${msg}`);
-      }
-      this.channel.appendLine('');
-    }
-
-    if (result.stderrOutput.length > 0) {
-      this.channel.appendLine('  Errors:');
-      for (const err of result.stderrOutput) {
-        this.channel.appendLine(`    ${err}`);
       }
       this.channel.appendLine('');
     }

@@ -319,6 +319,8 @@ export class AlchemistTestController {
           // A test line resolves within the app that ran it: two apps may share a codeunit id and method.
           (event) => this.report(run, event, app.id, reported),
         );
+        // The user stopped the run and its request died with the runner: that is not a failed run.
+        if (cancelled() && !result.summary) { break; }
         // Nothing was affected: the coverage of this run is all zero, so the last one and every bucket stay.
         if (result.summary?.affected?.ran !== 0) { this.applyFinalResult(run, result, app.id, app.path); }
         this.listener.onResult?.(result, app);

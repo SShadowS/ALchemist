@@ -537,6 +537,37 @@ suite('TestController streaming (v2)', () => {
     assert.strictEqual(engine.canceled, true, 'engine.cancel() must have been forwarded');
   });
 
+  /** Runs every app with an engine that cancels the run during the first app and then returns `result`. */
+  async function resultsOfCancelledRun(result: ExecutionResult): Promise<ExecutionResult[]> {
+    const engine = new StubEngine();
+    const handed: ExecutionResult[] = [];
+    const { mockController } = await makeController(engine, { onResult: r => { handed.push(r); } });
+    const tokenSrc = new vscode.CancellationTokenSource();
+    engine.runTests = async () => { tokenSrc.cancel(); return result; };
+    await triggerRun(mockController, new vscode.TestRunRequest(), tokenSrc.token);
+    return handed;
+  }
+
+  test('a stopped run whose request died is not handed on as a failed run', async () => {
+    const died = makeEmpty({ summary: undefined, exitCode: 1, stderrOutput: ['ServerProcess disposed mid-request'] });
+    assert.deepStrictEqual(await resultsOfCancelledRun(died), []);
+  });
+
+  test('a stopped run that still ended with a summary is handed on', async () => {
+    const ended = makeEmpty({ cancelled: true });
+    assert.deepStrictEqual(await resultsOfCancelledRun(ended), [ended]);
+  });
+
+  test('a run that failed without being stopped is handed on', async () => {
+    const failed = makeEmpty({ summary: undefined, exitCode: 1, stderrOutput: ['error AL0118'] });
+    const engine = new StubEngine([[]], [failed]);
+    const handed: ExecutionResult[] = [];
+    const { mockController } = await makeController(engine, { onResult: r => { handed.push(r); } });
+    await triggerRun(mockController, new vscode.TestRunRequest(), new vscode.CancellationTokenSource().token);
+    assert.ok(handed.length > 0);
+    assert.ok(handed.every(r => r.summary === undefined && r.exitCode === 1));
+  });
+
   // C1: items that didn't get a streaming event during a cancelled run
   // should be reported as `skipped` (spec §471). Without the cleanup
   // path they'd stay stuck in the running spinner.
