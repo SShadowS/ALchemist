@@ -94,71 +94,130 @@
     ],
     "commands": [
       {
-        "command": "alchemist.newScratchFile",
-        "title": "ALchemist: New Scratch File"
-      },
-      {
-        "command": "alchemist.toggleProjectContext",
-        "title": "ALchemist: Toggle Project Context"
-      },
-      {
-        "command": "alchemist.deleteScratchFile",
-        "title": "ALchemist: Delete Scratch File"
-      },
-      {
-        "command": "alchemist.saveScratchAs",
-        "title": "ALchemist: Save Scratch As..."
-      },
-      {
         "command": "alchemist.runNow",
-        "title": "ALchemist: Run Now"
+        "title": "Run Now",
+        "category": "ALchemist"
+      },
+      {
+        "command": "alchemist.runAll",
+        "title": "Run All Tests",
+        "category": "ALchemist"
       },
       {
         "command": "alchemist.stopRun",
-        "title": "ALchemist: Stop Run"
-      },
-      {
-        "command": "alchemist.clearDecorations",
-        "title": "ALchemist: Clear Results"
-      },
-      {
-        "command": "alchemist.showOutput",
-        "title": "ALchemist: Show Output"
-      },
-      {
-        "command": "alchemist.iterationNext",
-        "title": "ALchemist: Next Iteration"
-      },
-      {
-        "command": "alchemist.iterationPrev",
-        "title": "ALchemist: Previous Iteration"
-      },
-      {
-        "command": "alchemist.iterationShowAll",
-        "title": "ALchemist: Show All Iterations"
-      },
-      {
-        "command": "alchemist.iterationTable",
-        "title": "ALchemist: Open Iteration Table"
-      },
-      {
-        "command": "alchemist.runWiderScope",
-        "title": "ALchemist: Run Every Test of This App and Its Dependents"
+        "title": "Stop Run",
+        "category": "ALchemist"
       },
       {
         "command": "alchemist.focusTest",
-        "title": "ALchemist: Focus Test..."
+        "title": "Focus Test...",
+        "category": "ALchemist"
+      },
+      {
+        "command": "alchemist.clearDecorations",
+        "title": "Clear Results",
+        "category": "ALchemist"
+      },
+      {
+        "command": "alchemist.showLog",
+        "title": "Show Log",
+        "category": "ALchemist"
+      },
+      {
+        "command": "alchemist.newScratchFile",
+        "title": "New Scratch File",
+        "category": "ALchemist"
+      },
+      {
+        "command": "alchemist.toggleProjectContext",
+        "title": "Toggle Project Context",
+        "category": "ALchemist"
+      },
+      {
+        "command": "alchemist.saveScratchAs",
+        "title": "Save Scratch As...",
+        "category": "ALchemist"
+      },
+      {
+        "command": "alchemist.deleteScratchFile",
+        "title": "Delete Scratch File",
+        "category": "ALchemist"
+      },
+      {
+        "command": "alchemist.iterationNext",
+        "title": "Next Iteration",
+        "category": "ALchemist"
+      },
+      {
+        "command": "alchemist.iterationPrev",
+        "title": "Previous Iteration",
+        "category": "ALchemist"
+      },
+      {
+        "command": "alchemist.iterationShowAll",
+        "title": "Show All Iterations",
+        "category": "ALchemist"
+      },
+      {
+        "command": "alchemist.iterationTable",
+        "title": "Open Iteration Table",
+        "category": "ALchemist"
       },
       {
         "command": "alchemist.showMenu",
-        "title": "ALchemist: Show Menu"
+        "title": "Show Menu",
+        "category": "ALchemist"
       }
     ],
     "menus": {
       "commandPalette": [
         {
+          "command": "alchemist.runNow",
+          "when": "editorLangId == al"
+        },
+        {
+          "command": "alchemist.runAll",
+          "when": "editorLangId == al"
+        },
+        {
+          "command": "alchemist.stopRun",
+          "when": "alchemist.running"
+        },
+        {
           "command": "alchemist.focusTest",
           "when": "alchemist.hasResults"
+        },
+        {
+          "command": "alchemist.clearDecorations",
+          "when": "alchemist.hasResults"
+        },
+        {
+          "command": "alchemist.toggleProjectContext",
+          "when": "alchemist.isScratchFile"
+        },
+        {
+          "command": "alchemist.saveScratchAs",
+          "when": "alchemist.isScratchFile"
+        },
+        {
+          "command": "alchemist.deleteScratchFile",
+          "when": "alchemist.isScratchFile"
+        },
+        {
+          "command": "alchemist.iterationNext",
+          "when": "alchemist.hasIterationData"
+        },
+        {
+          "command": "alchemist.iterationPrev",
+          "when": "alchemist.hasIterationData"
+        },
+        {
+          "command": "alchemist.iterationShowAll",
+          "when": "alchemist.hasIterationData"
+        },
+        {
+          "command": "alchemist.iterationTable",
+          "when": "alchemist.hasIterationData"
         },
         {
           "command": "alchemist.showMenu",
@@ -193,10 +252,6 @@
                 },
                 "description": "The app folders to pass to AL Runner: the test app and the apps it depends on. Overrides bundleDir when set; use this for multi-app workspaces."
               },
-              "program": {
-                "type": "string",
-                "description": "Fallback when bundleDir is not set: a single AL source file whose containing directory becomes the folder AL Runner debugs. Ignored when bundleDir or sourcePaths is set."
-              },
               "testFilter": {
                 "type": "string",
                 "description": "The one test to run under the debugger: a method name or Codeunit<ID>.<Method>, matched exactly. Leave out to run every test."
@@ -228,21 +283,34 @@
     ],
     "keybindings": [
       {
-        "command": "alchemist.newScratchFile",
-        "key": "ctrl+shift+a n"
-      },
-      {
         "command": "alchemist.runNow",
-        "key": "ctrl+shift+a r"
+        "key": "ctrl+shift+a r",
+        "when": "editorTextFocus && editorLangId == al"
       },
       {
-        "command": "alchemist.clearDecorations",
-        "key": "ctrl+shift+a c"
+        "command": "alchemist.runAll",
+        "key": "ctrl+shift+a shift+r",
+        "when": "editorTextFocus && editorLangId == al"
+      },
+      {
+        "command": "alchemist.stopRun",
+        "key": "ctrl+shift+a s",
+        "when": "editorTextFocus && editorLangId == al && alchemist.running"
       },
       {
         "command": "alchemist.focusTest",
         "key": "ctrl+shift+a f",
         "when": "editorTextFocus && editorLangId == al && alchemist.hasResults"
+      },
+      {
+        "command": "alchemist.clearDecorations",
+        "key": "ctrl+shift+a c",
+        "when": "editorTextFocus && editorLangId == al"
+      },
+      {
+        "command": "alchemist.newScratchFile",
+        "key": "ctrl+shift+a n",
+        "when": "editorTextFocus && editorLangId == al"
       },
       {
         "command": "alchemist.iterationNext",
@@ -257,17 +325,12 @@
       {
         "command": "alchemist.iterationShowAll",
         "key": "ctrl+shift+a a",
-        "when": "alchemist.hasIterationData"
+        "when": "editorTextFocus && editorLangId == al && alchemist.hasIterationData"
       },
       {
         "command": "alchemist.iterationTable",
         "key": "ctrl+shift+a t",
-        "when": "alchemist.hasIterationData"
-      },
-      {
-        "command": "alchemist.runWiderScope",
-        "key": "ctrl+shift+a shift+r",
-        "when": "editorTextFocus && editorLangId == al"
+        "when": "editorTextFocus && editorLangId == al && alchemist.hasIterationData"
       }
     ],
     "configuration": {
@@ -280,44 +343,34 @@
           "description": "Path to the AL Runner 3 binary (al-runner). Leave empty to use the first AL Runner 3 on PATH."
         },
         "alchemist.runOnSave": {
-          "type": "boolean",
-          "default": true,
-          "description": "Execute automatically on file save."
-        },
-        "alchemist.testRunOnSave": {
           "type": "string",
           "enum": [
-            "current",
+            "affected",
             "all",
             "off"
           ],
-          "default": "current",
-          "description": "Which tests to run on save. 'current' = the tests the change can affect, in the saved file's app and the apps that depend on it (AL Runner decides which; the first save runs them all). 'all' = every test in every AL app in the workspace. 'off' = no save-triggered runs."
+          "enumDescriptions": [
+            "Run the tests the change can affect, in the saved file's app and the apps that depend on it. AL Runner works out which ones; the first save runs them all.",
+            "Run every test of every AL app in the workspace.",
+            "Run nothing on save. Run Now still works."
+          ],
+          "default": "affected",
+          "description": "What saving an AL file runs. A scratch file runs on every save unless this is off."
         },
-        "alchemist.showInlineMessages": {
+        "alchemist.showInlineValues": {
           "type": "boolean",
           "default": true,
-          "description": "Show Message()/Error() output inline in the editor."
-        },
-        "alchemist.showGutterCoverage": {
-          "type": "boolean",
-          "default": true,
-          "description": "Show coverage gutter indicators."
+          "description": "Show values, Message() output and the marks of failed tests inline in the editor."
         },
         "alchemist.showHitCounts": {
           "type": "boolean",
           "default": true,
           "description": "Show execution counts (×N) after lines that ran more than once."
         },
-        "alchemist.dimUncoveredLines": {
+        "alchemist.showScratchCoverage": {
           "type": "boolean",
           "default": true,
-          "description": "Reduce opacity of lines not reached."
-        },
-        "alchemist.showCapturedValues": {
-          "type": "boolean",
-          "default": true,
-          "description": "Show captured variable values inline."
+          "description": "In scratch files, show a gutter mark on each line that ran and dim the lines that did not."
         },
         "alchemist.scratchProjectAppId": {
           "type": "string",

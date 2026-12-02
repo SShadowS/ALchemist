@@ -56,12 +56,12 @@ export function menuItems(state: { running: boolean; runnerMissing: boolean; has
   return [
     ...(state.running ? [{ label: 'Stop', command: 'alchemist.stopRun' }] : []),
     { label: 'Run Now', command: 'alchemist.runNow' },
-    { label: 'Run All Tests', command: 'alchemist.runWiderScope' },
+    { label: 'Run All Tests', command: 'alchemist.runAll' },
     ...(state.hasResults ? [
       { label: 'Focus Test...', command: 'alchemist.focusTest' },
       { label: 'Clear Results', command: 'alchemist.clearDecorations' },
     ] : []),
-    { label: 'Show Log', command: 'alchemist.showOutput' },
+    { label: 'Show Log', command: 'alchemist.showLog' },
   ];
 }
 

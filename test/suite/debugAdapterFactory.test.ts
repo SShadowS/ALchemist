@@ -61,12 +61,15 @@ suite('AlchemistDebugAdapterFactory', () => {
   });
 
   test('runner resolution failure surfaces an actionable error', async () => {
-    const factory = factoryWith(new Error('Could not find or install AL.Runner'));
+    const factory = factoryWith(new Error('al-runner is not on the PATH'));
     const session: any = { configuration: { bundleDir: WS }, workspaceFolder: undefined };
 
     await assert.rejects(
       () => factory.createDebugAdapterDescriptor(session),
-      /AL\.Runner/,
+      (err: Error) => {
+        assert.strictEqual(err.message, 'ALchemist debug: AL Runner is required to debug AL tests: al-runner is not on the PATH');
+        return true;
+      },
     );
   });
 
@@ -109,11 +112,10 @@ suite('resolveSourcePaths', () => {
     assert.deepStrictEqual(resolveSourcePaths({ bundleDir: 'app' }, WS), [path.join(WS, 'app')]);
   });
 
-  test('falls back to the program directory when bundleDir is absent', () => {
-    assert.deepStrictEqual(
-      resolveSourcePaths({ program: path.join(WS, 'app', 'Foo.al') }, WS),
-      [path.join(WS, 'app')],
-    );
+  test('a config with only the removed `program` falls back to the workspace folder', () => {
+    const config = { program: path.join(WS, 'app', 'Foo.al') } as Parameters<typeof resolveSourcePaths>[0];
+    assert.deepStrictEqual(resolveSourcePaths(config, WS), [WS]);
+    assert.throws(() => resolveSourcePaths(config, undefined), /bundleDir/);
   });
 
   test('falls back to the workspace folder when nothing else is given', () => {
@@ -131,16 +133,6 @@ suite('resolveSourcePaths', () => {
   // workspace, so a relative entry would silently point at the wrong place.
   // These tests pin both requirements against real on-disk fixtures.
   suite('resolveSourcePaths — directory + absoluteness contract', () => {
-    test('program fallback resolves to the containing directory, not the file itself', () => {
-      const programFile = path.join(FIX, 'multi-app', 'MainApp', 'src', 'SomeCodeunit.Codeunit.al');
-      const resolved = resolveSourcePaths({ program: programFile }, FIX);
-
-      assert.strictEqual(resolved.length, 1);
-      assert.ok(path.isAbsolute(resolved[0]), `expected an absolute path, got ${resolved[0]}`);
-      assert.ok(!resolved[0].endsWith('.al'), `sourcePaths entry must be a directory, not a file: ${resolved[0]}`);
-      assert.ok(fs.statSync(resolved[0]).isDirectory(), `expected an existing directory, got ${resolved[0]}`);
-    });
-
     test('an explicit absolute sourcePaths list resolves to existing directories', () => {
       const mainApp = path.join(FIX, 'multi-app', 'MainApp');
       const testApp = path.join(FIX, 'multi-app', 'MainApp.Test');

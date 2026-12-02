@@ -17,9 +17,9 @@ Live execution and inline feedback for AL (Business Central), like [Quokka.js](h
 
 | Feature | Description |
 |---------|-------------|
-| **Scratch pad** | Create standalone AL scratch files for quick experiments (`Ctrl+Shift+A N`) |
+| **Scratch pad** | Create standalone AL scratch files for quick experiments (`ALchemist: New Scratch File`) |
 | **Project-aware scratch** | Add `//alchemist: project` to call the tables, codeunits and enums of an app in the workspace |
-| **Run on save** | Saving a file runs the tests the change can affect. AL Runner works out which ones. One run at a time: a newer save stops the running save and runs when it has ended, and a save never stops a run you started in the Test Explorer |
+| **Run on save** | Saving a file runs the tests the change can affect. AL Runner works out which ones. One run at a time: a newer save stops the running save and runs when it has ended, and a save never stops a run you started in the Test Explorer. After the first save that runs tests in a workspace, ALchemist asks once whether to keep this on there. `alchemist.runOnSave` changes it later |
 | **Inline values** | Captured variable values appear as ghost text at the statement that assigned them. After a test run they are the values of one test: the one your cursor is in, or else the first failing test that reached the open file. Hover a line to see that test's values for it. `ALchemist: Focus Test...` (`Ctrl+Shift+A F`) picks another test that reached the file. After you edit a file its inline text is dimmed until the next run of its app ends |
 | **Status bar** | One item. While a run is on it shows `Running`, then how many tests are done, or that the runner is compiling. After a run it shows passed/total for the whole run and the name of the focused test. It turns red only when a test failed or the run itself failed. A click opens a menu: Stop, Run Now, Run All Tests, Focus Test, Clear Results, Show Log. With no runner the menu has Open Install Guide and Find AL Runner Again |
 | **Failure marks** | Every failed test gets a red mark and its message where it failed, or on its `procedure` line when the runner gives no position |
@@ -32,7 +32,7 @@ Live execution and inline feedback for AL (Business Central), like [Quokka.js](h
 | **Run one test** | Running a test, a codeunit or a selection runs only those tests |
 | **Live test results** | Marks update as each test finishes |
 | **Multi-app workspace** | Finds every AL app in every workspace folder and passes dependencies along from `app.json` |
-| **Stop** | `ALchemist: Stop Run` and the stop button of Test Results stop any run, a save run too, after the current test, and keep the runner warm. When a test does not end within 5 seconds, `Stop Run` restarts the runner and says so: the next run compiles again (about a minute) |
+| **Stop** | `ALchemist: Stop Run` (`Ctrl+Shift+A S`) and the stop button of Test Results stop any run, a save run too, after the current test, and keep the runner warm. When a test does not end within 5 seconds, `Stop Run` restarts the runner and says so: the next run compiles again (about a minute) |
 | **Breakpoint debugging** | Breakpoints, stepping, call stack and locals, see [Debugging](#debugging) |
 
 ## Prerequisites
@@ -47,7 +47,7 @@ Install from the Marketplace, or from a VSIX: `Ctrl+Shift+P` > "Extensions: Inst
 ## Quick Start
 
 1. Open any folder in VS Code
-2. Run `ALchemist: New Scratch File` (`Ctrl+Shift+A N`)
+2. Run `ALchemist: New Scratch File` from the Command Palette (`Ctrl+Shift+A N` when you are in an AL file)
 3. Write AL code in the scratch file
 4. Save (`Ctrl+S`), results appear inline
 
@@ -94,7 +94,7 @@ ALchemist starts `al-runner debug --stdio`. Breakpoints, pause, `Step Over`, `St
   ALchemist renders:
     - Inline values, messages, errors
     - Coverage
-    - Output panel, status bar
+    - Log, status bar
     - Test Explorer items
 ```
 
@@ -103,33 +103,51 @@ ALchemist starts `al-runner debug --stdio`. Breakpoints, pause, `Step Over`, `St
 | Setting | Default | Description |
 |---------|---------|-------------|
 | `alchemist.alRunnerPath` | `""` | Path to the AL Runner 3 binary. Empty: the first AL Runner 3 on PATH. |
-| `alchemist.runOnSave` | `true` | Execute automatically on file save. |
-| `alchemist.testRunOnSave` | `"current"` | `current`: the tests the change can affect. `all`: every test in every app. `off`: none. |
-| `alchemist.showInlineMessages` | `true` | Show `Message()`/`Error()` output inline in the editor. |
-| `alchemist.showGutterCoverage` | `true` | Show coverage gutter indicators. |
+| `alchemist.runOnSave` | `"affected"` | What saving an AL file runs. `affected`: the tests the change can affect, in the file's app and the apps that depend on it. `all`: every test of every app. `off`: nothing. A scratch file runs on every save unless this is `off`. An old `false` reads as `off`. |
+| `alchemist.showInlineValues` | `true` | Show values, `Message()` output and the marks of failed tests inline. |
 | `alchemist.showHitCounts` | `true` | Show `×N` after lines that ran more than once. |
-| `alchemist.showCapturedValues` | `true` | Show captured variable values inline. |
-| `alchemist.dimUncoveredLines` | `true` | Reduce opacity of lines not reached. |
+| `alchemist.showScratchCoverage` | `true` | In scratch files, show a gutter mark on each line that ran and dim the lines that did not. |
 | `alchemist.scratchProjectAppId` | `""` | App id a project-aware scratch file runs against. Empty: you are asked. |
 
 ## Commands
 
-| Command | Keybinding | Description |
-|---------|------------|-------------|
-| ALchemist: New Scratch File | `Ctrl+Shift+A N` | Create a new AL scratch file |
-| ALchemist: Run Now | `Ctrl+Shift+A R` | Save the file if it has changes, then run what a save runs, also when run on save is off |
-| ALchemist: Clear Results | `Ctrl+Shift+A C` | Remove every inline value, mark and loop. They stay gone until the next run |
-| ALchemist: Focus Test... | `Ctrl+Shift+A F` | Pick the test whose values are shown, from the tests that reached the open file |
-| ALchemist: Toggle Project Context | | Toggle `//alchemist: project` directive |
-| ALchemist: Delete Scratch File | | Delete the active scratch file |
-| ALchemist: Save Scratch As... | | Save scratch file to workspace |
-| ALchemist: Stop Run | | Stop after the current test |
-| ALchemist: Show Output | | Open the ALchemist output panel. It never opens on its own |
-| ALchemist: Next Iteration | `Alt+.` | Step the loop at the cursor to its next iteration |
-| ALchemist: Previous Iteration | `Alt+,` | Step the loop at the cursor to its previous iteration |
-| ALchemist: Show All Iterations | `Ctrl+Shift+A A` | Go back to the values of all iterations |
-| ALchemist: Open Iteration Table | `Ctrl+Shift+A T` | Open the iteration table panel |
-| ALchemist: Run Every Test of This App and Its Dependents | `Ctrl+Shift+A Shift+R` | A full run, affected or not |
+All commands are in the Command Palette under `ALchemist:`. Most show up only when they can do something.
+
+| Command | In the palette | Description |
+|---------|----------------|-------------|
+| Run Now | In an AL file | Save the file if it has changes, then run what a save runs, also when run on save is off |
+| Run All Tests | In an AL file | Run every test of this app and the apps that depend on it, affected or not |
+| Stop Run | While a test run is on | Stop after the current test |
+| Focus Test... | When there are results | Pick the test whose values are shown, from the tests that reached the open file |
+| Clear Results | When there are results | Remove every inline value, mark and loop. They stay gone until the next run |
+| Show Log | Always | Open the ALchemist log. It never opens on its own |
+| New Scratch File | Always | Create a new AL scratch file |
+| Toggle Project Context | In a scratch file | Add or remove the `//alchemist: project` line |
+| Save Scratch As... | In a scratch file | Save the scratch file to the workspace |
+| Delete Scratch File | In a scratch file | Delete the active scratch file |
+| Next Iteration | When a loop ran twice or more | Step the loop at the cursor to its next iteration |
+| Previous Iteration | When a loop ran twice or more | Step the loop at the cursor to its previous iteration |
+| Show All Iterations | When a loop ran twice or more | Go back to the values of all iterations |
+| Open Iteration Table | When a loop ran twice or more | Open the iteration table panel |
+
+## Keybindings
+
+Every key works only while the cursor is in an AL editor, so none of them is taken from other languages. `Ctrl+Shift+A` is a chord: press it, let go, then press the second key.
+
+| Key | Command | Also needs |
+|-----|---------|------------|
+| `Ctrl+Shift+A R` | Run Now | |
+| `Ctrl+Shift+A Shift+R` | Run All Tests | |
+| `Ctrl+Shift+A S` | Stop Run | A test run that is on |
+| `Ctrl+Shift+A F` | Focus Test... | Results |
+| `Ctrl+Shift+A C` | Clear Results | |
+| `Ctrl+Shift+A N` | New Scratch File | |
+| `Alt+.` | Next Iteration | A loop that ran twice or more |
+| `Alt+,` | Previous Iteration | A loop that ran twice or more |
+| `Ctrl+Shift+A A` | Show All Iterations | A loop that ran twice or more |
+| `Ctrl+Shift+A T` | Open Iteration Table | A loop that ran twice or more |
+
+On Linux `Ctrl+Shift+A` is also "Toggle Block Comment". In AL editors the chord wins, so rebind one of the two there.
 
 ## Known limits
 

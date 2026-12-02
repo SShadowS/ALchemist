@@ -34,8 +34,8 @@ suite('menuItems: the status bar menu', () => {
 
   test('every item runs a command', () => {
     assert.deepStrictEqual(commands({ running: true, hasResults: true }), [
-      'alchemist.stopRun', 'alchemist.runNow', 'alchemist.runWiderScope',
-      'alchemist.focusTest', 'alchemist.clearDecorations', 'alchemist.showOutput',
+      'alchemist.stopRun', 'alchemist.runNow', 'alchemist.runAll',
+      'alchemist.focusTest', 'alchemist.clearDecorations', 'alchemist.showLog',
     ]);
     assert.deepStrictEqual(commands({ runnerMissing: true }), ['alchemist.openInstallGuide', 'alchemist.findRunner']);
   });

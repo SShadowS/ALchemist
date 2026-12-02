@@ -10,7 +10,15 @@ Planned as 1.0.0. ALchemist now runs on AL Runner 3 (the Rust rewrite) and nothi
 - `alchemist.dotnetPath` is gone. AL Runner 3 needs no .NET SDK.
 - A dependency you only have as a compiled `.app` without source cannot be run against. AL Runner 3 compiles dependencies from source.
 - The precision/fallback tier in the status bar is gone, with the tree-sitter index behind it. AL Runner now decides which tests a change affects.
-- `alchemist.showOutputOnError` is gone. The output panel never opens on its own; open it with `ALchemist: Show Output` or `Show Log` in the status bar menu.
+- Settings, five instead of thirteen:
+  - `alchemist.runOnSave` is now `affected`, `all` or `off` (default `affected`) and replaces the old on/off `runOnSave` and `testRunOnSave`. An old `false` still reads as `off`; an old `testRunOnSave` value is not read, so set `runOnSave` again if you used `all`.
+  - `alchemist.showInlineValues` replaces `showCapturedValues` and `showInlineMessages`. It covers values, `Message()` output and the marks of failed tests.
+  - `alchemist.showScratchCoverage` replaces `showGutterCoverage` and `dimUncoveredLines`. It covers the gutter marks and the dimmed lines of scratch files.
+  - `alchemist.showOutputOnError` is gone. The log never opens on its own; open it with `ALchemist: Show Log` or `Show Log` in the status bar menu.
+- Commands: the titles have no `ALchemist:` prefix of their own any more; the palette shows the category `ALchemist` in front, so they read the same there. `alchemist.runWiderScope` is now `alchemist.runAll` (`Run All Tests`) and `alchemist.showOutput` is now `alchemist.showLog` (`Show Log`). Keybindings and tasks of your own that name the old ids need the new ones.
+- Most commands show in the Command Palette only when they can do something: `Run Now` and `Run All Tests` in an AL file, `Stop Run` while a test run is on, `Focus Test...` and `Clear Results` when there are results, the scratch commands in a scratch file, the iteration commands when a loop ran twice or more.
+- Keys: every key works only while the cursor is in an AL editor. `Ctrl+Shift+A N`, `Ctrl+Shift+A R` and `Ctrl+Shift+A C` used to work everywhere, and `Ctrl+Shift+A A` and `Ctrl+Shift+A T` in any editor.
+- The launch attribute `program` is gone. Use `bundleDir` or `sourcePaths`; with neither, the workspace folder is debugged.
 - A click on the status bar item opens a menu. It used to open the output panel.
 - The iteration stepper is the lens above the loop and nothing else. The four status bar items, the `⟳ 3/10` text after the loop line and the links in the hover are gone.
 - `Next Iteration` is `Alt+.` and `Previous Iteration` is `Alt+,`, in AL editors. `Ctrl+Shift+A` with Left, Right, Home and End is gone, and so are the `First Iteration` and `Last Iteration` commands: click the counter to go back to all iterations, or pick a row in the table.
@@ -18,12 +26,16 @@ Planned as 1.0.0. ALchemist now runs on AL Runner 3 (the Rust rewrite) and nothi
 
 ### Added
 - Running a test, a codeunit or a selection from the Test Explorer runs only those tests, not the whole app.
-- Saving a file runs the tests the change can affect (`testRunOnSave: current`). When nothing is affected, the last results stay on screen and the output panel says how many tests were left alone.
+- Saving a file runs the tests the change can affect (`runOnSave: affected`). When nothing is affected, the last results stay on screen and the log says how many tests were left alone.
+- After the first save that runs tests in a workspace, ALchemist asks once: "ALchemist runs the affected tests when you save. Keep it on in this workspace?" `Turn off here` writes `alchemist.runOnSave: off` to the workspace settings. Scratch saves do not ask.
+- `Ctrl+Shift+A S` stops the run, while a test run is on.
+- One status bar item. It shows the run while it is on, then passed/total for the whole run and the name of the focused test.
+- Latest save wins: a newer save stops the running save and runs when it has ended, and of several waiting saves only the latest runs.
 - Test Explorer states for tests the runner did not run, skipped tests and timed-out tests. They used to show as errors.
 - Inline values and loop iterations on test runs come straight from the runner, per test.
 - The debugger steps: `Step Over`, `Step Into` and `Step Out` work, and debugging one test runs only that test.
 - `ALchemist: Stop Run` stops after the current test and keeps the runner warm. The runner is restarted only when a test does not end within 5 seconds, and a message says what that costs: the next run compiles again (about a minute).
-- The stop button of Test Results stops a run that a save, `Run Now` or the run-every-test command started, not only a run started in the Test Explorer.
+- The stop button of Test Results stops a run that a save, `Run Now` or `Run All Tests` started, not only a run started in the Test Explorer.
 - Scratch runs show coverage gutters, dimmed lines and a coverage percentage again, from the runner's statement table.
 - `ALchemist: Focus Test...` (`Ctrl+Shift+A F`) lists the tests that reached the open file, failing first, and shows the values of the one you pick. It stays until the cursor enters another test.
 - The status bar menu: Stop (while a run is on), Run Now, Run All Tests, Focus Test, Clear Results, Show Log. With no runner it has Open Install Guide and Find AL Runner Again, which looks for the runner again without a window reload.
@@ -32,16 +44,18 @@ Planned as 1.0.0. ALchemist now runs on AL Runner 3 (the Rust rewrite) and nothi
 ### Changed
 - A project-aware scratch file runs as a small generated app that depends on the app you pick. ALchemist writes the `app.json` next to the scratch file and removes it with the file.
 - `Message()` output in scratch files is placed by statement, not by matching `Message(` in the source text.
-- "Run Wider Scope" is now "Run Every Test of This App and Its Dependents": a full run, affected or not.
+- "Run Wider Scope" is now `Run All Tests`: every test of this app and the apps that depend on it, affected or not.
+- The output panel is a log. It never opens on its own, and nothing in it is needed to read a result: that is in the editor, the status bar and the Test Explorer.
+- One stepper: the lens above the loop. `Alt+.` and `Alt+,` step it from the keyboard.
 - `Run Now` does what a save does: it saves the file if it has changes and runs the affected tests of its app and the apps that depend on it, as one test run. It used to run every test of the app a second way and replay the result into the Test Explorer. In a file outside every app it says "This file is not in an AL app."
-- One run at a time. A newer save stops the running save and runs when it has ended, and of several waiting saves only the latest runs. A save never stops or drops a run you started in the Test Explorer: it waits for it.
+- One run at a time. A save never stops or drops a run you started in the Test Explorer: it waits for it.
 - While any test run is on, the status bar shows it, also for a run started in the Test Explorer: `Running`, then `12 done` as tests finish. After 3 seconds with no test finished it says the runner is compiling.
 - After a test run the status bar shows passed/total for the whole run, summed over its apps (`41/41`), and the name of the focused test. It used to show the counts of the last app only. The background is red only when a test failed or the run itself failed (`Run failed`, with the first error line as tooltip); skipped and not-run tests no longer turn it red. The tooltip no longer has a coverage percentage.
 - A scratch run shows `Scratch 120 ms` or `Scratch failed` in the status bar.
 - When a save affects no test, the note also shows in the status bar for 3 seconds, and the last result stays there.
-- A save of an AL file outside every app runs nothing, also with `testRunOnSave: all`.
+- A save of an AL file outside every app runs nothing, also with `runOnSave: all`.
 - No runtime npm dependencies are left (tree-sitter and the XML parser are gone), so the extension is smaller.
-- The output panel keeps every run of a session. It used to be cleared for each app, so a run over several apps showed only the last one.
+- The log keeps every run of a session. It used to be cleared for each app, so a run over several apps showed only the last one.
 - With no usable AL Runner the status bar shows `AL Runner missing` with the reason as tooltip. A save no longer raises an error message each time, and a Test Explorer run waits for the runner lookup instead of reporting "not ready yet".
 - Inline values are those of one test, the focused one: the test the cursor is in, or else the first failing test that reached the open file, or else the first test that did. They used to be the values of every test of the last run mixed together. Every open AL editor shows the same test.
 - Values stay when another run starts. A test's values are replaced when that test runs again, and `ALchemist: Clear Results` removes them all.
@@ -52,13 +66,14 @@ Planned as 1.0.0. ALchemist now runs on AL Runner 3 (the Rust rewrite) and nothi
 - Moving the cursor no longer resets a stepped loop. A loop goes back to all iterations when another test gets the focus or a new result arrives.
 - The hover in a stepped loop shows `Iteration 3 of 10` and that iteration's values for the hovered line, with `(was X)` for a value that changed since the iteration before.
 - The iteration table has a column for every variable the loop captured, not only those of the first iteration.
-- The status bar tooltip and the output header no longer name a protocol version, and the `Inline: ...` debug lines are gone from the output panel.
+- The status bar tooltip and the output header no longer name a protocol version, and the `Inline: ...` debug lines are gone from the log.
+- Error messages say "AL Runner", not "AL.Runner".
 
 ### Fixed
 - Every failed test gets its red mark and message, not only the last one. A failure the runner gives no position for is marked on the test's `procedure` line.
 - Results no longer depend on which editor has the focus when a run ends. A result that arrived while another file or panel was active used to be painted into the wrong file, or not at all.
 - An editor you open or reveal after a run is painted too.
-- `alchemist.showCapturedValues` now does what it says: set to `false`, no captured values are painted inline. It was never read before.
+- Switching inline values off works: with `alchemist.showInlineValues` set to `false` no value is painted. The old `showCapturedValues` was never read.
 - A stepped loop places each value and message by the statement that produced it, as the all-iterations view does. It used to look for `:=` and `Message(` in the source text, so a `total += i` line showed nothing, a line with two assignments showed one, and a message could land on the wrong `Message` call.
 - `Next Iteration` and `Previous Iteration` step the loop of the file you are in. With loops on the same line number in two files they could step the other file's loop.
 - With the same file open in two editors, the highlight of a changed value now ends in both.

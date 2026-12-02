@@ -257,8 +257,8 @@ export class ServerProcess {
       // already seen partial test events that can't be unsent.
       this.inFlight = undefined;
       const reason = wasInFlight.streamed
-        ? 'AL.Runner --server crashed mid-stream after partial test events were delivered'
-        : 'AL.Runner --server crashed and respawn already attempted';
+        ? 'AL Runner crashed mid-stream after partial test events were delivered'
+        : 'AL Runner crashed and respawn already attempted';
       wasInFlight.reject(new Error(reason));
     }
     // If no in-flight: items in queue will be handled by dispatchWhenReady detecting proc===undefined
@@ -281,7 +281,7 @@ export class ServerProcess {
       const req = this.inFlight;
       this.inFlight = undefined;
       const surfaced = req.streamed
-        ? new Error('AL.Runner --server crashed mid-stream after partial test events were delivered')
+        ? new Error('AL Runner crashed mid-stream after partial test events were delivered')
         : err;
       req.reject(surfaced);
     }

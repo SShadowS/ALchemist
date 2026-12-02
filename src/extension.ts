@@ -20,7 +20,27 @@ import { registerIterationCommands, targetLoopId } from './iteration/iterationCo
 import { IterationTablePanel } from './iteration/iterationTablePanel';
 import { findEditorsForLoopSourceFile, pathsEqual } from './iteration/iterationViewSync';
 import { WorkspaceModel, bindWorkspaceModelToVsCode, FILE_WATCH_DEBOUNCE_MS } from './workspace/workspaceModel';
-import { planRun, RunPlan, SaveScope } from './testing/saveRouting';
+import { planRun, RunPlan, SaveScope, saveScope } from './testing/saveRouting';
+
+/** Asks once per workspace, after the first save that ran tests, whether run on save stays on. Not when it is off. */
+export async function askRunOnSaveOnce(
+  memento: Pick<vscode.Memento, 'get' | 'update'>,
+  readScope: () => SaveScope,
+  ask: (question: string, ...answers: string[]) => Thenable<string | undefined>,
+  writeOff: () => Thenable<void>,
+): Promise<void> {
+  const ASKED = 'alchemist.runOnSaveAsked';
+  if (readScope() === 'off' || memento.get(ASKED)) { return; }
+  await memento.update(ASKED, true);
+  const answer = await ask('ALchemist runs the affected tests when you save. Keep it on in this workspace?', 'Keep on', 'Turn off here');
+  if (answer !== 'Turn off here') { return; }
+  try {
+    await writeOff();
+  } catch (err: any) {
+    // With no folder open there are no workspace settings to write.
+    vscode.window.showWarningMessage(`Run on save could not be turned off here: ${err.message}`);
+  }
+}
 
 /** What to say when a save changed nothing any test depends on; undefined for every other result. */
 export function nothingAffectedNote(result: ExecutionResult): string | undefined {
@@ -343,27 +363,25 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
     void testController.refreshTestsFromModel(workspaceModel);
   });
 
-  /** Runs the tests of the given apps through the Test Explorer's own run, so a save streams like a click. */
-  async function runViaController(appIds: string[], opts: { affectedOnly?: boolean; quiet?: boolean } = {}): Promise<void> {
-    if (!(await readyEngine(opts.quiet))) { return; }
+  /** Runs the tests of the given apps through the Test Explorer's own run, so a save streams like a click. False when there is no runner. */
+  async function runViaController(appIds: string[], opts: { affectedOnly?: boolean; quiet?: boolean } = {}): Promise<boolean> {
+    if (!(await readyEngine(opts.quiet))) { return false; }
     await testController.runApps(appIds, { affectedOnly: opts.affectedOnly });
+    return true;
   }
 
-  /** The run-on-save setting as one scope. A scratch file runs on every save unless run on save is off. */
-  function saveScope(scratch: boolean): SaveScope {
-    const config = vscode.workspace.getConfiguration('alchemist');
-    if (!config.get<boolean>('runOnSave', true)) { return 'off'; }
-    return scratch ? 'current' : config.get<SaveScope>('testRunOnSave', 'current');
-  }
+  /** The run-on-save setting. A scratch file runs on every save unless it is off. */
+  const readScope = () => saveScope(vscode.workspace.getConfiguration('alchemist'));
 
-  /** Runs a plan that needs no save first. A save is `quiet`: it says nothing when there is no runner. */
-  async function runPlan(plan: RunPlan, doc: vscode.TextDocument, quiet: boolean): Promise<void> {
+  /** Runs a plan that needs no save first. A save is `quiet`: it says nothing when there is no runner. True when it ran tests. */
+  async function runPlan(plan: RunPlan, doc: vscode.TextDocument, quiet: boolean): Promise<boolean> {
     if (plan.kind === 'scratch') {
       await runScratch(doc.uri.fsPath, doc.getText(), quiet);
     } else if (plan.kind === 'tests') {
       // The controller hands each app's result to handleResult.
-      await runViaController(plan.appIds, { affectedOnly: plan.affectedOnly, quiet });
+      return runViaController(plan.appIds, { affectedOnly: plan.affectedOnly, quiet });
     }
+    return false;
   }
 
   /** Runs a scratch file, alone or against the app a project-aware scratch file names. */
@@ -429,6 +447,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
     setContext('alchemist.hasResults', true);
   }
 
+  /** The palette shows the scratch commands only in a scratch file. */
+  const syncScratchContext = () => {
+    const file = vscode.window.activeTextEditor?.document.uri.fsPath;
+    setContext('alchemist.isScratchFile', !!file && isScratchFile(file, scratchManager.getScratchDir()));
+  };
+  syncScratchContext();
+
   context.subscriptions.push(
     // The first edit since the last run dims the inline text of that file. An event with no change is a save.
     vscode.workspace.onDidChangeTextDocument((e) => {
@@ -438,7 +463,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
     vscode.window.onDidChangeTextEditorSelection((e) => {
       if (e.textEditor === vscode.window.activeTextEditor) { refocus(refocusDeps); }
     }),
-    vscode.window.onDidChangeActiveTextEditor(() => refocus(refocusDeps)),
+    vscode.window.onDidChangeActiveTextEditor(() => { syncScratchContext(); refocus(refocusDeps); }),
     // An editor that just became visible has no decorations yet. A stepped loop stays stepped.
     vscode.window.onDidChangeVisibleTextEditors(() => paintVisibleEditors(refocusDeps)),
     // A step from a lens, a key or the table.
@@ -460,10 +485,17 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
 
       const filePath = doc.uri.fsPath;
       const scratch = isScratchFile(filePath, scratchManager.getScratchDir());
-      // 'current': the runner works out which tests the change affects. 'all': every test, every time.
-      const scope = saveScope(scratch);
+      // 'affected': the runner works out which tests the change affects. 'all': every test, every time.
+      const scope = readScope();
       if (scope === 'off') return;
-      await runPlan(planRun(filePath, scratch, false, scope, workspaceModel), doc, true);
+      if (!(await runPlan(planRun(filePath, scratch, false, scope, workspaceModel), doc, true))) return;
+      // The first save that ran tests in this workspace.
+      void askRunOnSaveOnce(
+        context.workspaceState,
+        readScope,
+        (question, ...answers) => vscode.window.showInformationMessage(question, ...answers),
+        () => vscode.workspace.getConfiguration('alchemist').update('runOnSave', 'off', vscode.ConfigurationTarget.Workspace),
+      );
     })
   );
 
@@ -511,7 +543,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
       const doc = editor.document;
       const filePath = doc.uri.fsPath;
       const scratch = isScratchFile(filePath, scratchManager.getScratchDir());
-      const plan = planRun(filePath, scratch, doc.isDirty, saveScope(scratch), workspaceModel);
+      const plan = planRun(filePath, scratch, doc.isDirty, readScope(), workspaceModel);
       if (plan.kind === 'notInApp') {
         vscode.window.showInformationMessage('This file is not in an AL app.');
         return;
@@ -542,19 +574,19 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
     // Menu-only: shown while there is no runner.
     vscode.commands.registerCommand('alchemist.openInstallGuide', openInstallGuide),
     vscode.commands.registerCommand('alchemist.findRunner', findRunner),
-    vscode.commands.registerCommand('alchemist.showOutput', () => {
+    vscode.commands.registerCommand('alchemist.showLog', () => {
       outputChannel.show();
     }),
-    vscode.commands.registerCommand('alchemist.runWiderScope', async () => {
+    vscode.commands.registerCommand('alchemist.runAll', async () => {
       const editor = vscode.window.activeTextEditor;
       if (!editor || editor.document.languageId !== 'al') {
-        vscode.window.showInformationMessage('ALchemist: open an .al file first');
+        vscode.window.showWarningMessage('Open an AL file to run ALchemist.');
         return;
       }
       const filePath = editor.document.uri.fsPath;
       const owningApp = workspaceModel.getAppContaining(filePath);
       if (!owningApp) {
-        vscode.window.showInformationMessage('ALchemist: file is not inside a known AL app');
+        vscode.window.showInformationMessage('This file is not in an AL app.');
         return;
       }
       // Every test of the app and of the apps that depend on it, affected or not.
@@ -620,7 +652,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
       getDecorationManager: () => decorationManager,
       getWorkspaceModel: () => workspaceModel,
       awaitEngineReady: () => executionEngineReady,
-      runApp: (appId) => runViaController([appId]),
+      runApp: async (appId) => { await runViaController([appId]); },
     };
   }
   return undefined;

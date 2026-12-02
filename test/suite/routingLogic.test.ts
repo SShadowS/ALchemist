@@ -1,9 +1,30 @@
 import * as assert from 'assert';
 import * as path from 'path';
 import { WorkspaceModel } from '../../src/workspace/workspaceModel';
-import { planSaveRuns, planRun } from '../../src/testing/saveRouting';
+import { planSaveRuns, planRun, saveScope } from '../../src/testing/saveRouting';
 
 const FIX = path.resolve(__dirname, '../../../test/fixtures');
+
+suite('saveRouting.saveScope', () => {
+  const scopeOf = (value: unknown) => saveScope({ get: (key: string) => (key === 'runOnSave' ? value : 'not read') });
+
+  test('the three values read as themselves', () => {
+    assert.strictEqual(scopeOf('affected'), 'affected');
+    assert.strictEqual(scopeOf('all'), 'all');
+    assert.strictEqual(scopeOf('off'), 'off');
+  });
+
+  test('a boolean from before the rename: false is off, true is affected', () => {
+    assert.strictEqual(scopeOf(false), 'off');
+    assert.strictEqual(scopeOf(true), 'affected');
+  });
+
+  test('anything else is affected', () => {
+    for (const value of ['current', 'ALL', '', undefined, null, 0]) {
+      assert.strictEqual(scopeOf(value), 'affected', String(value));
+    }
+  });
+});
 
 suite('saveRouting.planSaveRuns (fallback tier)', () => {
   test('saving a file in MainApp triggers runs in MainApp + MainApp.Test', async () => {
@@ -11,7 +32,7 @@ suite('saveRouting.planSaveRuns (fallback tier)', () => {
     await model.scan();
 
     const file = path.join(FIX, 'multi-app/MainApp/src/SomeCodeunit.Codeunit.al');
-    const plan = planSaveRuns(file, model, 'current');
+    const plan = planSaveRuns(file, model, 'affected');
     const appNames = plan.map(p => p.appName).sort();
     assert.deepStrictEqual(appNames, ['MainApp', 'MainApp.Test']);
   });
@@ -21,7 +42,7 @@ suite('saveRouting.planSaveRuns (fallback tier)', () => {
     await model.scan();
 
     const file = path.join(FIX, 'multi-app/MainApp.Test/src/SomeTest.Codeunit.al');
-    const plan = planSaveRuns(file, model, 'current');
+    const plan = planSaveRuns(file, model, 'affected');
     assert.strictEqual(plan.length, 1);
     assert.strictEqual(plan[0].appName, 'MainApp.Test');
   });
@@ -50,7 +71,7 @@ suite('saveRouting.planSaveRuns (fallback tier)', () => {
     await model.scan();
 
     const file = path.join(FIX, 'no-app/Scratch.al');
-    const plan = planSaveRuns(file, model, 'current');
+    const plan = planSaveRuns(file, model, 'affected');
     assert.deepStrictEqual(plan, []);
   });
 
@@ -59,7 +80,7 @@ suite('saveRouting.planSaveRuns (fallback tier)', () => {
     await model.scan();
 
     const file = path.join(FIX, 'single-app/src/OnlyCodeunit.Codeunit.al');
-    const plan = planSaveRuns(file, model, 'current');
+    const plan = planSaveRuns(file, model, 'affected');
     assert.strictEqual(plan.length, 1);
     assert.strictEqual(plan[0].appName, 'SingleApp');
   });
@@ -71,7 +92,7 @@ suite('saveRouting.planSaveRuns (fallback tier)', () => {
     await model.scan();
 
     const file = path.join(FIX, 'multi-app/MainApp/src/SomeCodeunit.Codeunit.al');
-    const plan = planSaveRuns(file, model, 'current');
+    const plan = planSaveRuns(file, model, 'affected');
     const ids = plan.map(p => p.appId);
     const uniqueIds = [...new Set(ids)];
     assert.deepStrictEqual(ids.sort(), uniqueIds.sort(), 'No duplicate appIds in plan');
@@ -82,7 +103,7 @@ suite('saveRouting.planSaveRuns (fallback tier)', () => {
     await model.scan();
 
     const file = path.join(FIX, 'multi-app/MainApp/src/SomeCodeunit.Codeunit.al');
-    const plan = planSaveRuns(file, model, 'current');
+    const plan = planSaveRuns(file, model, 'affected');
     for (const entry of plan) {
       assert.ok(entry.appPath, `appPath should be non-empty for app ${entry.appName}`);
       assert.ok(typeof entry.appPath === 'string');
@@ -124,7 +145,7 @@ suite('saveRouting.planSaveRuns (fallback tier)', () => {
     await model.scan();
 
     const file = path.join(FIX, 'single-app/src/OnlyCodeunit.Codeunit.al');
-    const [entry] = planSaveRuns(file, model, 'current');
+    const [entry] = planSaveRuns(file, model, 'affected');
     assert.ok(entry.appId, 'appId should be set');
     assert.ok(entry.appName, 'appName should be set');
     assert.ok(entry.appPath, 'appPath should be set');
@@ -152,18 +173,18 @@ suite('saveRouting.planRun', () => {
   };
 
   test('a clean scratch file runs as scratch, whatever the scope', () => {
-    for (const scope of ['current', 'all', 'off'] as const) {
+    for (const scope of ['affected', 'all', 'off'] as const) {
       assert.deepStrictEqual(planRun(outside, true, false, scope, model), { kind: 'scratch' }, scope);
     }
   });
 
   test('a dirty scratch file is saved first when run on save is on, and run directly when it is off', () => {
-    assert.deepStrictEqual(planRun(outside, true, true, 'current', model), { kind: 'saveFirst' });
+    assert.deepStrictEqual(planRun(outside, true, true, 'affected', model), { kind: 'saveFirst' });
     assert.deepStrictEqual(planRun(outside, true, true, 'off', model), { kind: 'scratch' });
   });
 
   test('a dirty app file with run on save on is only saved: the save runs it', () => {
-    assert.deepStrictEqual(planRun(mainFile, false, true, 'current', model), { kind: 'saveFirst' });
+    assert.deepStrictEqual(planRun(mainFile, false, true, 'affected', model), { kind: 'saveFirst' });
     assert.deepStrictEqual(planRun(mainFile, false, true, 'all', model), { kind: 'saveFirst' });
   });
 
@@ -172,8 +193,8 @@ suite('saveRouting.planRun', () => {
   });
 
   test('a clean app file gets the affected tests of its app and the apps that depend on it', () => {
-    assert.deepStrictEqual(tests(planRun(mainFile, false, false, 'current', model)), { appIds: [MAIN, TEST], affectedOnly: true });
-    assert.deepStrictEqual(tests(planRun(testFile, false, false, 'current', model)), { appIds: [TEST], affectedOnly: true });
+    assert.deepStrictEqual(tests(planRun(mainFile, false, false, 'affected', model)), { appIds: [MAIN, TEST], affectedOnly: true });
+    assert.deepStrictEqual(tests(planRun(testFile, false, false, 'affected', model)), { appIds: [TEST], affectedOnly: true });
     assert.deepStrictEqual(tests(planRun(testFile, false, false, 'off', model)), { appIds: [TEST], affectedOnly: true });
   });
 
@@ -182,7 +203,7 @@ suite('saveRouting.planRun', () => {
   });
 
   test('a file outside every app is notInApp, dirty or clean, in every scope', () => {
-    for (const scope of ['current', 'all', 'off'] as const) {
+    for (const scope of ['affected', 'all', 'off'] as const) {
       for (const dirty of [true, false]) {
         assert.deepStrictEqual(planRun(outside, false, dirty, scope, model), { kind: 'notInApp' }, `${scope} dirty=${dirty}`);
       }

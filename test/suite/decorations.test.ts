@@ -75,33 +75,106 @@ suite('Decorations', () => {
     try { fn(); } finally { (vscode.workspace as any).getConfiguration = original; }
   }
 
-  suite('showCapturedValues', () => {
-    function paint(showCapturedValues: boolean | undefined): { calls: DecorationCall[]; dm: any } {
+  suite('showInlineValues and showScratchCoverage', () => {
+    const scratchFile = path.join(WS, 'scratch1', 'scratch1.al');
+
+    /** Paints FILE with a focused test that failed there and has a value and a hit count. */
+    function paintTest(settings: Record<string, unknown>): { calls: DecorationCall[]; dm: any } {
       const calls: DecorationCall[] = [];
       const dm = new DecorationManager(__dirname);
       dm.setTestValues(makeBucket(
-        { id: 't', captures: [capture('x', '7', 0, 'Run')] },
+        { id: 't', failed: true, message: 'boom', failure: { file: FILE, line: 3 }, captures: [capture('x', '7', 0, 'Run')] },
         coverageOf([{ id: 0, scope: 'Run', line: 12, column: 5, hits: 5 }]),
       ));
       dm.setFocusedTest('t');
-      withSettings({ showCapturedValues }, () => dm.paint(fakeEditor(FILE, calls)));
+      withSettings(settings, () => dm.paint(fakeEditor(FILE, calls)));
       dm.dispose();
       return { calls, dm };
     }
 
-    test('false paints no captured value and still paints hit counts', () => {
-      const { calls, dm } = paint(false);
-      assert.deepStrictEqual(lastRanges(calls, dm.capturedValueDecorationType), []);
-      assert.strictEqual(lastRanges(calls, dm.hitCountDecorationType).length, 1);
-    });
+    /** Paints a scratch file with a value, a message, a failure, a hit count, a line that ran and one that did not. */
+    function paintScratch(settings: Record<string, unknown>): { calls: DecorationCall[]; dm: any } {
+      const calls: DecorationCall[] = [];
+      const dm = new DecorationManager(__dirname);
+      dm.setScratchResult(scratchResult({
+        capturedValues: [capture('s', '5', 0, 'Run', 'scratch1.al')],
+        coverageV2: coverageOf([{ id: 0, scope: 'Run', line: 2, column: 1, hits: 3 }], 'scratch1.al'),
+        coverage: [{ className: 'Scratch', filename: 'scratch1.al', lineRate: 0.5, lines: [{ number: 2, hits: 3 }, { number: 4, hits: 0 }] }],
+        structuredMessages: [{ text: 'hello', scopeName: 'Run', statementId: 0 }],
+        tests: [{ name: 'OnRun', status: 'failed', durationMs: 1, message: 'div by zero', stackTrace: undefined, alSourceLine: 7, alSourceColumn: undefined }],
+      }), scratchFile, path.dirname(scratchFile));
+      withSettings(settings, () => dm.paint(fakeEditor(scratchFile, calls)));
+      dm.dispose();
+      return { calls, dm };
+    }
 
     for (const value of [true, undefined]) {
-      test(`${value} paints the captured value and the hit count`, () => {
-        const { calls, dm } = paint(value);
+      test(`showInlineValues=${value} paints the value, the failure mark and the hit count of a test`, () => {
+        const { calls, dm } = paintTest({ showInlineValues: value });
         assert.deepStrictEqual(lastTexts(calls, dm.capturedValueDecorationType), ['  x = 7']);
-        assert.strictEqual(lastRanges(calls, dm.hitCountDecorationType).length, 1);
+        assert.deepStrictEqual(lastTexts(calls, dm.errorMessageDecorationType), ['  ✗ boom']);
+        assert.strictEqual(lastRanges(calls, dm.errorLineDecorationType).length, 1);
+        assert.deepStrictEqual(lastTexts(calls, dm.hitCountDecorationType), ['  ×5']);
       });
     }
+
+    test('showInlineValues=false hides the value and the failure mark of a test, and keeps the hit count', () => {
+      const { calls, dm } = paintTest({ showInlineValues: false });
+      assert.deepStrictEqual(lastRanges(calls, dm.capturedValueDecorationType), []);
+      assert.deepStrictEqual(lastRanges(calls, dm.errorMessageDecorationType), []);
+      assert.deepStrictEqual(lastRanges(calls, dm.errorLineDecorationType), []);
+      assert.deepStrictEqual(lastTexts(calls, dm.hitCountDecorationType), ['  ×5']);
+    });
+
+    test('with both on a scratch file gets everything', () => {
+      const { calls, dm } = paintScratch({});
+      assert.deepStrictEqual(lastTexts(calls, dm.capturedValueDecorationType), ['  s = 5']);
+      assert.deepStrictEqual(lastTexts(calls, dm.messageDecorationType), ['  → hello']);
+      assert.deepStrictEqual(lastTexts(calls, dm.errorMessageDecorationType), ['  ✗ div by zero']);
+      assert.deepStrictEqual(lastTexts(calls, dm.hitCountDecorationType), ['  ×3']);
+      assert.strictEqual(lastRanges(calls, dm.coveredDecorationType).length, 1);
+      assert.strictEqual(lastRanges(calls, dm.uncoveredDecorationType).length, 1);
+      assert.strictEqual(lastRanges(calls, dm.dimmedDecorationType).length, 1);
+    });
+
+    test('showInlineValues=false hides the value, the message and the failure mark of a scratch run, and nothing else', () => {
+      const { calls, dm } = paintScratch({ showInlineValues: false });
+      assert.deepStrictEqual(lastRanges(calls, dm.capturedValueDecorationType), []);
+      assert.deepStrictEqual(lastRanges(calls, dm.messageDecorationType), []);
+      assert.deepStrictEqual(lastRanges(calls, dm.errorMessageDecorationType), []);
+      assert.deepStrictEqual(lastRanges(calls, dm.errorLineDecorationType), []);
+      assert.deepStrictEqual(lastTexts(calls, dm.hitCountDecorationType), ['  ×3']);
+      assert.strictEqual(lastRanges(calls, dm.coveredDecorationType).length, 1);
+      assert.strictEqual(lastRanges(calls, dm.dimmedDecorationType).length, 1);
+    });
+
+    test('showScratchCoverage=false hides the gutter and the dimming of a scratch run, and nothing else', () => {
+      const { calls, dm } = paintScratch({ showScratchCoverage: false });
+      assert.deepStrictEqual(lastRanges(calls, dm.coveredDecorationType), []);
+      assert.deepStrictEqual(lastRanges(calls, dm.uncoveredDecorationType), []);
+      assert.deepStrictEqual(lastRanges(calls, dm.dimmedDecorationType), []);
+      assert.deepStrictEqual(lastTexts(calls, dm.capturedValueDecorationType), ['  s = 5']);
+      assert.deepStrictEqual(lastTexts(calls, dm.messageDecorationType), ['  → hello']);
+      assert.deepStrictEqual(lastTexts(calls, dm.errorMessageDecorationType), ['  ✗ div by zero']);
+      assert.deepStrictEqual(lastTexts(calls, dm.hitCountDecorationType), ['  ×3']);
+    });
+
+    test('showScratchCoverage=false changes nothing on a test paint', () => {
+      const on = paintTest({});
+      const off = paintTest({ showScratchCoverage: false });
+      const shape = (r: { calls: DecorationCall[]; dm: any }) => r.calls.map(c => c.ranges.map(o => o.renderOptions?.after.contentText ?? o.range.start.line));
+      assert.deepStrictEqual(shape(off), shape(on));
+    });
+
+    test('the settings of before the rename are not read', () => {
+      const { calls, dm } = paintScratch({
+        showCapturedValues: false, showInlineMessages: false, showGutterCoverage: false, dimUncoveredLines: false,
+      });
+      assert.deepStrictEqual(lastTexts(calls, dm.capturedValueDecorationType), ['  s = 5']);
+      assert.deepStrictEqual(lastTexts(calls, dm.messageDecorationType), ['  → hello']);
+      assert.strictEqual(lastRanges(calls, dm.coveredDecorationType).length, 1);
+      assert.strictEqual(lastRanges(calls, dm.dimmedDecorationType).length, 1);
+    });
   });
 
   suite('failure marks', () => {
@@ -195,9 +268,9 @@ suite('Decorations', () => {
       assert.deepStrictEqual(gutterLines(), []);
     });
 
-    test('showInlineMessages=false paints no mark', () => {
+    test('showInlineValues=false paints no mark', () => {
       dm.setTestValues(makeBucket({ id: 'f', failed: true, message: 'm', declaration: { file: TESTS, procedureLine: 9 } }));
-      withSettings({ showInlineMessages: false }, () => dm.paint(fakeEditor(TESTS, calls)));
+      withSettings({ showInlineValues: false }, () => dm.paint(fakeEditor(TESTS, calls)));
       assert.strictEqual(callsFor(calls, gutter()).length, 1, 'only the clear');
       assert.deepStrictEqual(lastRanges(calls, text()), []);
     });

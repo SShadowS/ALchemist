@@ -20,7 +20,6 @@ interface RunnerResolver {
  */
 interface DebugLaunchConfig {
   bundleDir?: string;
-  program?: string;
   sourcePaths?: string[];
   /** The one test to run: a method name or `Codeunit<id>.<method>`, matched exactly. */
   testFilter?: string;
@@ -28,8 +27,7 @@ interface DebugLaunchConfig {
 
 /**
  * Single directory to fall back to when the launch configuration gives no
- * explicit `sourcePaths` list: `bundleDir` if set, else the directory
- * holding `program`, else the workspace folder.
+ * explicit `sourcePaths` list: `bundleDir` if set, else the workspace folder.
  */
 function resolveSingleBundleDir(config: DebugLaunchConfig, workspaceFolder: string | undefined): string {
   if (config.bundleDir) {
@@ -37,16 +35,15 @@ function resolveSingleBundleDir(config: DebugLaunchConfig, workspaceFolder: stri
       ? config.bundleDir
       : path.resolve(workspaceFolder ?? '', config.bundleDir);
   }
-  if (config.program) return path.dirname(config.program);
   if (workspaceFolder) return workspaceFolder;
-  throw new Error('ALchemist debug: set `bundleDir` in the launch configuration — no workspace folder to fall back to.');
+  throw new Error('ALchemist debug: set `bundleDir` in the launch configuration. There is no workspace folder to fall back to.');
 }
 
 /**
  * The app folders to hand `al-runner debug`. An explicit,
  * non-empty `sourcePaths` list wins and is resolved entry-by-entry;
- * otherwise this falls back to a single-entry list built from `bundleDir`,
- * `program`, or the workspace folder (see `resolveSingleBundleDir`).
+ * otherwise this falls back to a single-entry list built from `bundleDir`
+ * or the workspace folder (see `resolveSingleBundleDir`).
  *
  * This only makes the seam accept a list — it does not resolve a test app's
  * dependencies itself. Callers that need the multi-app case (Task 8 and
@@ -74,7 +71,7 @@ export class AlchemistDebugAdapterFactory implements vscode.DebugAdapterDescript
       runnerPath = await this.runnerManager.locate();
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
-      throw new Error(`ALchemist debug: AL.Runner is required to debug AL tests — ${detail}`, { cause: err });
+      throw new Error(`ALchemist debug: AL Runner is required to debug AL tests: ${detail}`, { cause: err });
     }
 
     const sourcePaths = resolveSourcePaths(

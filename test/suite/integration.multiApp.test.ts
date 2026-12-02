@@ -27,12 +27,12 @@ suite('Integration — multi-app fixture end-to-end', () => {
 
     // Saving a file in MainApp routes to both apps
     const mainFile = path.join(FIX, 'multi-app/MainApp/src/SomeCodeunit.Codeunit.al');
-    const plan = planSaveRuns(mainFile, model, 'current');
+    const plan = planSaveRuns(mainFile, model, 'affected');
     assert.deepStrictEqual(plan.map(p => p.appName).sort(), ['MainApp', 'MainApp.Test']);
 
     // Saving a file in MainApp.Test routes only to that app
     const testFile = path.join(FIX, 'multi-app/MainApp.Test/src/SomeTest.Codeunit.al');
-    const plan2 = planSaveRuns(testFile, model, 'current');
+    const plan2 = planSaveRuns(testFile, model, 'affected');
     assert.deepStrictEqual(plan2.map(p => p.appName), ['MainApp.Test']);
 
     // Scratch-project resolution picks between two apps
@@ -107,7 +107,7 @@ suite('Integration — multi-app fixture end-to-end', () => {
 
     // Save routing still works when workspace roots are separate folders
     const file = path.join(FIX, 'multi-app/MainApp/src/SomeCodeunit.Codeunit.al');
-    const plan = planSaveRuns(file, model, 'current');
+    const plan = planSaveRuns(file, model, 'affected');
     assert.deepStrictEqual(plan.map(p => p.appName).sort(), ['MainApp', 'MainApp.Test']);
   });
 
@@ -118,7 +118,7 @@ suite('Integration — multi-app fixture end-to-end', () => {
 
     // Use a path that is not under any known app
     const outsideFile = path.join(FIX, 'no-app', 'Scratch.al');
-    const plan = planSaveRuns(outsideFile, model, 'current');
+    const plan = planSaveRuns(outsideFile, model, 'affected');
     assert.deepStrictEqual(plan, [], 'file outside any app produces empty save plan');
   });
 

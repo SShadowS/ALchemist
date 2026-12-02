@@ -348,15 +348,15 @@ export class DecorationManager {
         ...e,
         lines: e.lines.map(l => (inLoop(l.number) ? { ...l, hits: iter.step.linesExecuted.has(l.number) ? 1 : 0 } : l)),
       }));
-      if (config.get<boolean>('showGutterCoverage', true)) {
+      if (config.get<boolean>('showScratchCoverage', true)) {
         this.applyCoverageGutters(editor, coverage, filePath, scratch.wsPath);
-      }
-      if (config.get<boolean>('dimUncoveredLines', true)) {
         this.applyDimming(editor, coverage, filePath, scratch.wsPath);
       }
     }
 
-    if (config.get<boolean>('showInlineMessages', true)) {
+    // Values, messages and failure marks.
+    const inlineValues = config.get<boolean>('showInlineValues', true);
+    if (inlineValues) {
       this.applyFailureMarks(editor, scratch ? this.scratchFailures(scratch.result) : this.bucketFailures(filePath));
       if (scratch) { this.applyInlineMessages(editor, scratch, iter, inLoop); }
     }
@@ -368,7 +368,7 @@ export class DecorationManager {
       this.applyHitCounts(editor, index, inLoop);
     }
 
-    if (source && config.get<boolean>('showCapturedValues', true)) {
+    if (source && inlineValues) {
       this.applyInlineCapturedValues(editor, source, iter, inLoop);
     }
   }

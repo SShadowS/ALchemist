@@ -388,7 +388,7 @@ suite('ServerProcess — streaming + cancel + v1 fallback', () => {
       onEventCalls.push(evt);
     });
 
-    await assert.rejects(sendPromise, /crashed mid-stream/i);
+    await assert.rejects(sendPromise, /Error: AL Runner crashed mid-stream/);
 
     // The consumer must have observed exactly the one test event before the crash.
     assert.strictEqual(onEventCalls.length, 1, 'one onEvent observed before crash');

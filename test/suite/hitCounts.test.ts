@@ -123,6 +123,19 @@ suite('hit-count decorations', () => {
     }
   });
 
+  test('showInlineValues=false and showScratchCoverage=false leave the hit counts', () => {
+    const originalGetConfiguration = vscode.workspace.getConfiguration;
+    (vscode.workspace as any).getConfiguration = () => ({
+      get: (key: string, defaultValue: any) => (['showInlineValues', 'showScratchCoverage'].includes(key) ? false : defaultValue),
+    });
+    try {
+      paintFocused(ran(10));
+      assert.deepStrictEqual(lastTexts(calls, hitType()), ['  ×10']);
+    } finally {
+      (vscode.workspace as any).getConfiguration = originalGetConfiguration;
+    }
+  });
+
   test('a stepped loop drops the whole-run count of its own lines and keeps the others', () => {
     paintFocused(ran(10));
     assert.strictEqual(lastRanges(calls, hitType()).length, 1, 'sanity check: the whole-run count was painted');

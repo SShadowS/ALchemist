@@ -1,0 +1,159 @@
+// package.json against the redesign spec: settings, commands, palette entries, keys, debugger.
+import * as assert from 'assert';
+import * as fs from 'fs';
+import * as path from 'path';
+
+const ROOT = path.resolve(__dirname, '../../..');
+const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+const contributes = manifest.contributes;
+const commands: Array<{ command: string; title: string; category?: string }> = contributes.commands;
+const commandIds = commands.map(c => c.command);
+const palette: Array<{ command: string; when: string }> = contributes.menus.commandPalette;
+const keybindings: Array<{ command: string; key: string; when?: string }> = contributes.keybindings;
+
+const paletteWhen = (command: string) => palette.find(p => p.command === command)?.when;
+const binding = (command: string) => keybindings.find(k => k.command === command);
+
+suite('package.json', () => {
+  test('the settings are the five of the spec, plus scratchProjectAppId until the scratch step', () => {
+    assert.deepStrictEqual(Object.keys(contributes.configuration.properties).sort(), [
+      'alchemist.alRunnerPath',
+      'alchemist.runOnSave',
+      'alchemist.scratchProjectAppId',
+      'alchemist.showHitCounts',
+      'alchemist.showInlineValues',
+      'alchemist.showScratchCoverage',
+    ]);
+  });
+
+  test('runOnSave is affected, all or off, and affected by default', () => {
+    const runOnSave = contributes.configuration.properties['alchemist.runOnSave'];
+    assert.deepStrictEqual(runOnSave.enum, ['affected', 'all', 'off']);
+    assert.strictEqual(runOnSave.default, 'affected');
+    assert.strictEqual(runOnSave.type, 'string');
+  });
+
+  test('the three switches are booleans that are on by default', () => {
+    for (const key of ['showInlineValues', 'showHitCounts', 'showScratchCoverage']) {
+      const setting = contributes.configuration.properties[`alchemist.${key}`];
+      assert.strictEqual(setting.type, 'boolean', key);
+      assert.strictEqual(setting.default, true, key);
+    }
+  });
+
+  test('every command has the category ALchemist and a title without the prefix', () => {
+    for (const c of commands) {
+      assert.strictEqual(c.category, 'ALchemist', c.command);
+      assert.ok(!c.title.startsWith('ALchemist'), `${c.command}: ${c.title}`);
+    }
+  });
+
+  test('the renamed commands have their new ids and titles', () => {
+    const title = (id: string) => commands.find(c => c.command === id)?.title;
+    assert.strictEqual(title('alchemist.runAll'), 'Run All Tests');
+    assert.strictEqual(title('alchemist.showLog'), 'Show Log');
+    assert.strictEqual(title('alchemist.runNow'), 'Run Now');
+    assert.strictEqual(title('alchemist.stopRun'), 'Stop Run');
+    assert.ok(!commandIds.includes('alchemist.runWiderScope'));
+    assert.ok(!commandIds.includes('alchemist.showOutput'));
+  });
+
+  test('no command is contributed twice', () => {
+    assert.strictEqual(new Set(commandIds).size, commandIds.length);
+  });
+
+  test('every contributed command is registered in the source', () => {
+    const source = ['src/extension.ts', 'src/iteration/iterationCommands.ts']
+      .map(f => fs.readFileSync(path.join(ROOT, f), 'utf8')).join('\n');
+    for (const id of commandIds) {
+      assert.ok(source.includes(`'${id}'`), `${id} is not registered`);
+    }
+  });
+
+  test('the palette entries carry the when of the spec', () => {
+    const expected: Record<string, string> = {
+      'alchemist.runNow': 'editorLangId == al',
+      'alchemist.runAll': 'editorLangId == al',
+      'alchemist.stopRun': 'alchemist.running',
+      'alchemist.focusTest': 'alchemist.hasResults',
+      'alchemist.clearDecorations': 'alchemist.hasResults',
+      'alchemist.saveScratchAs': 'alchemist.isScratchFile',
+      'alchemist.deleteScratchFile': 'alchemist.isScratchFile',
+      'alchemist.iterationNext': 'alchemist.hasIterationData',
+      'alchemist.iterationPrev': 'alchemist.hasIterationData',
+      'alchemist.iterationShowAll': 'alchemist.hasIterationData',
+      'alchemist.iterationTable': 'alchemist.hasIterationData',
+      'alchemist.showMenu': 'false',
+    };
+    for (const [command, when] of Object.entries(expected)) {
+      assert.strictEqual(paletteWhen(command), when, command);
+    }
+  });
+
+  test('Show Log and New Scratch File are always in the palette', () => {
+    assert.strictEqual(paletteWhen('alchemist.showLog'), undefined);
+    assert.strictEqual(paletteWhen('alchemist.newScratchFile'), undefined);
+  });
+
+  test('every palette entry and every keybinding names a contributed command, once', () => {
+    for (const entry of [...palette, ...keybindings]) {
+      assert.ok(commandIds.includes(entry.command), entry.command);
+    }
+    assert.strictEqual(new Set(palette.map(p => p.command)).size, palette.length);
+    assert.strictEqual(new Set(keybindings.map(k => k.key)).size, keybindings.length);
+  });
+
+  test('every keybinding is for a focused AL editor', () => {
+    for (const k of keybindings) {
+      assert.ok(k.when?.startsWith('editorTextFocus && editorLangId == al'), `${k.key}: ${k.when}`);
+    }
+  });
+
+  test('the keys are those of the spec', () => {
+    const AL = 'editorTextFocus && editorLangId == al';
+    const expected: Array<[string, string, string]> = [
+      ['ctrl+shift+a r', 'alchemist.runNow', AL],
+      ['ctrl+shift+a shift+r', 'alchemist.runAll', AL],
+      ['ctrl+shift+a s', 'alchemist.stopRun', `${AL} && alchemist.running`],
+      ['ctrl+shift+a f', 'alchemist.focusTest', `${AL} && alchemist.hasResults`],
+      ['ctrl+shift+a c', 'alchemist.clearDecorations', AL],
+      ['ctrl+shift+a n', 'alchemist.newScratchFile', AL],
+      ['alt+.', 'alchemist.iterationNext', `${AL} && alchemist.hasIterationData`],
+      ['alt+,', 'alchemist.iterationPrev', `${AL} && alchemist.hasIterationData`],
+      ['ctrl+shift+a a', 'alchemist.iterationShowAll', `${AL} && alchemist.hasIterationData`],
+      ['ctrl+shift+a t', 'alchemist.iterationTable', `${AL} && alchemist.hasIterationData`],
+    ];
+    for (const [key, command, when] of expected) {
+      assert.deepStrictEqual(binding(command), { command, key, when }, command);
+    }
+  });
+
+  test('no binding uses a bracket key or the old arrow chords', () => {
+    for (const k of keybindings) {
+      assert.ok(!/[[\]]/.test(k.key), k.key);
+      assert.ok(!/ctrl\+shift\+a (left|right|home|end)$/.test(k.key), k.key);
+    }
+  });
+
+  test('the debugger has no program attribute', () => {
+    for (const debuggerEntry of contributes.debuggers) {
+      const properties = debuggerEntry.configurationAttributes.launch.properties;
+      assert.ok(!('program' in properties));
+      assert.deepStrictEqual(Object.keys(properties).sort(), ['bundleDir', 'sourcePaths', 'testFilter']);
+    }
+  });
+
+  test('the activation events name only contributed commands', () => {
+    for (const event of manifest.activationEvents as string[]) {
+      if (event.startsWith('onCommand:')) {
+        assert.ok(commandIds.includes(event.slice('onCommand:'.length)), event);
+      }
+    }
+  });
+
+  test('no text says AL.Runner or has an em dash', () => {
+    const text = JSON.stringify(contributes);
+    assert.ok(!text.includes('AL.Runner'));
+    assert.ok(!text.includes('—'));
+  });
+});

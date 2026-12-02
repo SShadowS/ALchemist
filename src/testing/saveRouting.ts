@@ -1,6 +1,13 @@
 import { WorkspaceModel } from '../workspace/workspaceModel';
 
-export type SaveScope = 'current' | 'all' | 'off';
+export type SaveScope = 'affected' | 'all' | 'off';
+
+/** Reads `alchemist.runOnSave`. A boolean from before it was an enum: false is 'off', true is 'affected'. */
+export function saveScope(config: { get(key: string): unknown }): SaveScope {
+  const value = config.get('runOnSave');
+  if (value === false || value === 'off') { return 'off'; }
+  return value === 'all' ? 'all' : 'affected';
+}
 
 export interface SaveRunPlan {
   appId: string;
@@ -10,12 +17,12 @@ export interface SaveRunPlan {
 
 /**
  * Decide which test runs should fire on file save. Fallback-tier semantics:
- *   - 'current': run tests in the saved file's owning app plus every app
+ *   - 'affected': run tests in the saved file's owning app plus every app
  *     that transitively depends on it.
  *   - 'all': run tests in every app in the workspace.
  *   - 'off': return no runs.
  *
- * Returns [] when scope='current' and the file is outside every AL app.
+ * Returns [] when scope='affected' and the file is outside every AL app.
  */
 export function planSaveRuns(
   savedFilePath: string,
@@ -28,7 +35,7 @@ export function planSaveRuns(
     return model.getApps().map(a => ({ appId: a.id, appName: a.name, appPath: a.path }));
   }
 
-  // scope === 'current'
+  // scope === 'affected'
   const owning = model.getAppContaining(savedFilePath);
   if (!owning) return [];
   return model.getDependents(owning.id).map(a => ({ appId: a.id, appName: a.name, appPath: a.path }));
@@ -57,7 +64,7 @@ export function planRun(
   const all = scope === 'all';
   return {
     kind: 'tests',
-    appIds: planSaveRuns(filePath, model, all ? 'all' : 'current').map(p => p.appId),
+    appIds: planSaveRuns(filePath, model, all ? 'all' : 'affected').map(p => p.appId),
     affectedOnly: !all,
   };
 }

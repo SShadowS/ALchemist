@@ -63,7 +63,7 @@ function makeEmpty(): ExecutionResult {
 }
 
 suite('Save-triggered streaming via runTestsForRequest', () => {
-  for (const scope of ['current', 'all'] as const) {
+  for (const scope of ['affected', 'all'] as const) {
     test(`a save with scope '${scope}' makes one TestRun and one engine request per app of the plan`, async () => {
       const model = new WorkspaceModel([path.join(FIX, 'multi-app')]);
       await model.scan();
@@ -82,7 +82,7 @@ suite('Save-triggered streaming via runTestsForRequest', () => {
         await controller.runApps(plan.appIds, { affectedOnly: plan.affectedOnly });
         assert.strictEqual(testRuns, 1, 'one TestRun, however many apps');
         assert.strictEqual(engine.requests.length, 2, 'MainApp and the app that depends on it');
-        assert.deepStrictEqual(engine.requests.map(r => r.affectedOnly), scope === 'current' ? [true, true] : [undefined, undefined]);
+        assert.deepStrictEqual(engine.requests.map(r => r.affectedOnly), scope === 'affected' ? [true, true] : [undefined, undefined]);
         assert.ok(engine.requests.every(r => !('excludeTestsExact' in r) && !('runSelectedOnly' in r)), 'no selection on a save');
       } finally {
         controller.dispose();
