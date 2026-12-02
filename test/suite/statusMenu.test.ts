@@ -7,11 +7,17 @@ const commands = (state: Partial<typeof idle>) => menuItems({ ...idle, ...state 
 
 suite('menuItems: the status bar menu', () => {
   test('idle with no results: run actions and the log', () => {
-    assert.deepStrictEqual(labels({}), ['Run Now', 'Run All Tests', 'Show Log']);
+    assert.deepStrictEqual(labels({}), ['Run Now', 'Run All Tests', 'Open Scratch File...', 'Show Log']);
   });
 
   test('Stop is first while a run is on', () => {
-    assert.deepStrictEqual(labels({ running: true }), ['Stop', 'Run Now', 'Run All Tests', 'Show Log']);
+    assert.deepStrictEqual(labels({ running: true }), ['Stop', 'Run Now', 'Run All Tests', 'Open Scratch File...', 'Show Log']);
+  });
+
+  test('Open Scratch File... is in the menu, and not while there is no runner', () => {
+    assert.ok(labels({}).includes('Open Scratch File...'));
+    assert.ok(commands({ hasResults: true }).includes('alchemist.openScratchFile'));
+    assert.ok(!labels({ runnerMissing: true }).includes('Open Scratch File...'));
   });
 
   test('Stop is there only while a run is on', () => {
@@ -20,10 +26,13 @@ suite('menuItems: the status bar menu', () => {
   });
 
   test('Focus Test and Clear Results only with results', () => {
-    assert.deepStrictEqual(labels({ hasResults: true }), ['Run Now', 'Run All Tests', 'Focus Test...', 'Clear Results', 'Show Log']);
+    assert.deepStrictEqual(
+      labels({ hasResults: true }),
+      ['Run Now', 'Run All Tests', 'Focus Test...', 'Clear Results', 'Open Scratch File...', 'Show Log'],
+    );
     assert.deepStrictEqual(
       labels({ running: true, hasResults: true }),
-      ['Stop', 'Run Now', 'Run All Tests', 'Focus Test...', 'Clear Results', 'Show Log'],
+      ['Stop', 'Run Now', 'Run All Tests', 'Focus Test...', 'Clear Results', 'Open Scratch File...', 'Show Log'],
     );
   });
 
@@ -35,7 +44,7 @@ suite('menuItems: the status bar menu', () => {
   test('every item runs a command', () => {
     assert.deepStrictEqual(commands({ running: true, hasResults: true }), [
       'alchemist.stopRun', 'alchemist.runNow', 'alchemist.runAll',
-      'alchemist.focusTest', 'alchemist.clearDecorations', 'alchemist.showLog',
+      'alchemist.focusTest', 'alchemist.clearDecorations', 'alchemist.openScratchFile', 'alchemist.showLog',
     ]);
     assert.deepStrictEqual(commands({ runnerMissing: true }), ['alchemist.openInstallGuide', 'alchemist.findRunner']);
   });

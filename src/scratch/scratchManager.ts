@@ -3,49 +3,22 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { AlApp } from '../workspace/types';
 
-export type ScratchAppResolution =
-  | { mode: 'standalone' }
-  | { mode: 'app'; app: AlApp }
-  | { mode: 'needsPrompt'; choices: AlApp[] };
+/** The app a scratch file runs against. Undefined is standalone: no stored id, or its app left the workspace. */
+export function scratchAppFor(apps: AlApp[], storedId: string | undefined): AlApp | undefined {
+  return storedId ? apps.find(a => a.id === storedId) : undefined;
+}
 
-/**
- * Decide which AL app context to use for a project-aware scratch file.
- *
- * Priority:
- *   1. `settingAppId` (user's `alchemist.scratchProjectAppId` setting) if it
- *      matches an app in `apps`.
- *   2. `persistedAppId` (stored in ext global state keyed by scratch file
- *      path) if it matches an app in `apps`.
- *   3. With 0 apps: standalone. With 1 app: that app. With N: prompt.
- */
-export function resolveScratchProjectApp(
-  apps: AlApp[],
-  settingAppId: string | undefined,
-  persistedAppId: string | undefined,
-): ScratchAppResolution {
-  if (apps.length === 0) return { mode: 'standalone' };
-
-  if (settingAppId) {
-    const match = apps.find(a => a.id === settingAppId);
-    if (match) return { mode: 'app', app: match };
-  }
-
-  if (persistedAppId) {
-    const match = apps.find(a => a.id === persistedAppId);
-    if (match) return { mode: 'app', app: match };
-  }
-
-  if (apps.length === 1) return { mode: 'app', app: apps[0] };
-  return { mode: 'needsPrompt', choices: apps };
+/** One entry of Open Scratch File, shaped as a quick pick item. */
+export interface ScratchFileEntry {
+  path: string;
+  label: string;
+  description: string;
+  detail: string;
 }
 
 const SCRATCH_DIR_NAME = 'alchemist-scratch';
-const PROJECT_DIRECTIVE_REGEX = /^\/\/\s*alchemist:\s*project/i;
-
-export function isProjectAware(fileContent: string): boolean {
-  const firstLine = fileContent.split('\n')[0] || '';
-  return PROJECT_DIRECTIVE_REGEX.test(firstLine.trim());
-}
+const APP_ID_KEY = 'alchemist.scratchApp.';
+const NEW_SCRATCH_FILE = 'New Scratch File';
 
 /** True when `filePath` lies inside `scratchDir`; the directory itself does not count. */
 export function isScratchFile(filePath: string, scratchDir: string): boolean {
@@ -93,7 +66,8 @@ export class ScratchManager {
   private readonly scratchDir: string;
   private scratchCounter = 0;
 
-  constructor(globalStoragePath: string) {
+  /** `state` holds the app each scratch file runs against. Without it every file is standalone. */
+  constructor(globalStoragePath: string, private readonly state?: Pick<vscode.Memento, 'get' | 'update'>) {
     this.scratchDir = path.join(globalStoragePath, SCRATCH_DIR_NAME);
     if (!fs.existsSync(this.scratchDir)) {
       fs.mkdirSync(this.scratchDir, { recursive: true });
@@ -170,6 +144,49 @@ export class ScratchManager {
     return vscode.window.showTextDocument(doc);
   }
 
+  /** The id of the app `filePath` runs against, as picked in the line-1 lens. */
+  getAppId(filePath: string): string | undefined {
+    return this.state?.get<string>(APP_ID_KEY + filePath);
+  }
+
+  /** Stores the app of `filePath`. Undefined makes it standalone and removes the key. */
+  async setAppId(filePath: string, appId: string | undefined): Promise<void> {
+    await this.state?.update(APP_ID_KEY + filePath, appId);
+  }
+
+  /** Every scratch file, newest first. */
+  listScratchFiles(): ScratchFileEntry[] {
+    const files: Array<{ file: ScratchFileEntry; mtimeMs: number }> = [];
+    for (const entry of fs.readdirSync(this.scratchDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const dir = path.join(this.scratchDir, entry.name);
+      const name = fs.readdirSync(dir).find(f => f.endsWith('.al'));
+      if (!name) continue;
+      const filePath = path.join(dir, name);
+      const { mtime, mtimeMs } = fs.statSync(filePath);
+      // ponytail: naive, no parser. The first non-blank line after the first `begin`, also one in a comment.
+      const body = fs.readFileSync(filePath, 'utf-8').split(/\bbegin\b/i)[1] ?? '';
+      const description = (body.split('\n').find(line => line.trim()) ?? '').trim().slice(0, 60);
+      files.push({ file: { path: filePath, label: name, description, detail: mtime.toLocaleString() }, mtimeMs });
+    }
+    return files.sort((a, b) => b.mtimeMs - a.mtimeMs).map(f => f.file);
+  }
+
+  /** Open Scratch File...: a pick of the scratch files, or New Scratch File when there is none. */
+  async openScratchFile(extensionPath: string): Promise<void> {
+    const files = this.listScratchFiles();
+    const pick = await vscode.window.showQuickPick<vscode.QuickPickItem & { path?: string }>(
+      files.length > 0 ? files : [{ label: NEW_SCRATCH_FILE }],
+      { placeHolder: 'Open a scratch file', matchOnDescription: true },
+    );
+    if (!pick) return;
+    if (!pick.path) {
+      await this.newScratchFile(extensionPath);
+      return;
+    }
+    await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(pick.path));
+  }
+
   async deleteScratchFile(): Promise<void> {
     const editor = vscode.window.activeTextEditor;
     if (!editor || !isScratchFile(editor.document.uri.fsPath, this.scratchDir)) {
@@ -178,12 +195,19 @@ export class ScratchManager {
     }
 
     const filePath = editor.document.uri.fsPath;
-    await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
-    if (fs.existsSync(filePath)) {
-      fs.unlinkSync(filePath);
-    }
+    const answer = await vscode.window.showWarningMessage(
+      `Delete ${path.basename(filePath)}? This cannot be undone.`, { modal: true }, 'Delete');
+    if (answer !== 'Delete') return;
+    await this.discard(filePath);
+  }
+
+  /** Closes the active scratch editor without a save prompt, then removes the file, its app.json, the empty bundle dir and the stored app id. */
+  private async discard(filePath: string): Promise<void> {
+    await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');
+    fs.rmSync(filePath, { force: true });
     fs.rmSync(path.join(getScratchBundleDir(filePath), 'app.json'), { force: true });
     this.removeEmptyBundleDir(filePath);
+    await this.setAppId(filePath, undefined);
   }
 
   /** Remove a scratch file's bundle directory, but only if it is now empty and genuinely inside scratchDir. */
@@ -197,49 +221,35 @@ export class ScratchManager {
     }
   }
 
+  /** Move Scratch File to Workspace...: writes the buffer to the picked path, then removes the scratch copy. */
   async saveScratchAs(): Promise<void> {
     const editor = vscode.window.activeTextEditor;
     if (!editor || !isScratchFile(editor.document.uri.fsPath, this.scratchDir)) {
-      vscode.window.showWarningMessage('No active scratch file to save.');
+      vscode.window.showWarningMessage('No active scratch file to move.');
       return;
     }
 
     const uri = await vscode.window.showSaveDialog({
+      title: 'Move Scratch File to Workspace',
       filters: { 'AL Files': ['al'] },
       defaultUri: vscode.workspace.workspaceFolders?.[0]?.uri,
     });
-
-    if (uri) {
-      const content = editor.document.getText();
-      // Strip project directive if present when saving to workspace
-      const cleaned = content.replace(/^\/\/\s*alchemist:\s*project\n?/i, '');
-      fs.writeFileSync(uri.fsPath, cleaned, 'utf-8');
-      const doc = await vscode.workspace.openTextDocument(uri);
-      await vscode.window.showTextDocument(doc);
-      vscode.window.showInformationMessage(`Saved to ${uri.fsPath}`);
-    }
-  }
-
-  async toggleProjectContext(): Promise<void> {
-    const editor = vscode.window.activeTextEditor;
-    if (!editor) return;
-
-    const doc = editor.document;
-    const content = doc.getText();
-    const edit = new vscode.WorkspaceEdit();
-
-    if (isProjectAware(content)) {
-      // Remove directive
-      const firstLine = doc.lineAt(0);
-      const range = new vscode.Range(firstLine.range.start, doc.lineAt(0).rangeIncludingLineBreak.end);
-      edit.delete(doc.uri, range);
-    } else {
-      // Add directive
-      edit.insert(doc.uri, new vscode.Position(0, 0), '//alchemist: project\n');
+    if (!uri) return;
+    // The scratch copy is removed below, so the target must not be it.
+    if (isScratchFile(uri.fsPath, this.scratchDir)) {
+      vscode.window.showWarningMessage('Pick a folder outside the scratch folder.');
+      return;
     }
 
-    await vscode.workspace.applyEdit(edit);
-    await doc.save();
+    try {
+      fs.writeFileSync(uri.fsPath, editor.document.getText(), 'utf-8');
+    } catch (err: any) {
+      vscode.window.showErrorMessage(`The scratch file was not moved: ${err.message}`);
+      return;
+    }
+    // Close while the scratch editor is still the active one: after the target opens, the target would close.
+    await this.discard(editor.document.uri.fsPath);
+    await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(uri));
   }
 
   getScratchDir(): string {

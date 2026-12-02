@@ -61,6 +61,7 @@ export function menuItems(state: { running: boolean; runnerMissing: boolean; has
       { label: 'Focus Test...', command: 'alchemist.focusTest' },
       { label: 'Clear Results', command: 'alchemist.clearDecorations' },
     ] : []),
+    { label: 'Open Scratch File...', command: 'alchemist.openScratchFile' },
     { label: 'Show Log', command: 'alchemist.showLog' },
   ];
 }

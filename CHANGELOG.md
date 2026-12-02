@@ -15,6 +15,8 @@ Planned as 1.0.0. ALchemist now runs on AL Runner 3 (the Rust rewrite) and nothi
   - `alchemist.showInlineValues` replaces `showCapturedValues` and `showInlineMessages`. It covers values, `Message()` output and the marks of failed tests.
   - `alchemist.showScratchCoverage` replaces `showGutterCoverage` and `dimUncoveredLines`. It covers the gutter marks and the dimmed lines of scratch files.
   - `alchemist.showOutputOnError` is gone. The log never opens on its own; open it with `ALchemist: Show Log` or `Show Log` in the status bar menu.
+  - `alchemist.scratchProjectAppId` is gone. The app is picked per scratch file, in the lens on its first line.
+- The `//alchemist: project` first-line comment does nothing any more, and `Toggle Project Context` is gone. A scratch file that has the comment runs standalone until you pick an app in the lens on its first line; the comment itself is an ordinary comment and can be deleted.
 - Commands: the titles have no `ALchemist:` prefix of their own any more; the palette shows the category `ALchemist` in front, so they read the same there. `alchemist.runWiderScope` is now `alchemist.runAll` (`Run All Tests`) and `alchemist.showOutput` is now `alchemist.showLog` (`Show Log`). Keybindings and tasks of your own that name the old ids need the new ones.
 - Most commands show in the Command Palette only when they can do something: `Run Now` and `Run All Tests` in an AL file, `Stop Run` while a test run is on, `Focus Test...` and `Clear Results` when there are results, the scratch commands in a scratch file, the iteration commands when a loop ran twice or more.
 - Keys: every key works only while the cursor is in an AL editor. `Ctrl+Shift+A N`, `Ctrl+Shift+A R` and `Ctrl+Shift+A C` used to work everywhere, and `Ctrl+Shift+A A` and `Ctrl+Shift+A T` in any editor.
@@ -38,11 +40,15 @@ Planned as 1.0.0. ALchemist now runs on AL Runner 3 (the Rust rewrite) and nothi
 - The stop button of Test Results stops a run that a save, `Run Now` or `Run All Tests` started, not only a run started in the Test Explorer.
 - Scratch runs show coverage gutters, dimmed lines and a coverage percentage again, from the runner's statement table.
 - `ALchemist: Focus Test...` (`Ctrl+Shift+A F`) lists the tests that reached the open file, failing first, and shows the values of the one you pick. It stays until the cursor enters another test.
-- The status bar menu: Stop (while a run is on), Run Now, Run All Tests, Focus Test, Clear Results, Show Log. With no runner it has Open Install Guide and Find AL Runner Again, which looks for the runner again without a window reload.
+- A lens on the first line of a scratch file says what it runs against: `Runs standalone` or `Runs against: <app name>`. A click (or `ALchemist: Select Scratch App...`) lists `Standalone` and the apps of the workspace, stores the choice for that file and runs the file again. A new scratch file starts standalone.
+- `ALchemist: Open Scratch File...` (`Ctrl+Shift+A O`) lists your scratch files, newest first, with the first line of code and the date each was last changed. With no scratch file it offers `New Scratch File`.
+- The status bar menu: Stop (while a run is on), Run Now, Run All Tests, Focus Test, Clear Results, Open Scratch File, Show Log. With no runner it has Open Install Guide and Find AL Runner Again, which looks for the runner again without a window reload.
 - After you edit a file, its inline values, messages, hit counts and failure marks are dimmed. The dimming ends when a run of that file's app, or of an app that depends on it, ends without being stopped. A scratch file's dimming ends with its own run.
 
 ### Changed
-- A project-aware scratch file runs as a small generated app that depends on the app you pick. ALchemist writes the `app.json` next to the scratch file and removes it with the file.
+- A scratch file runs as a small generated app, which depends on the app you picked for it, if any. ALchemist writes the `app.json` next to the scratch file and removes it with the file.
+- `Save Scratch As...` is now `Move Scratch File to Workspace...`: it writes the file to the place you pick, closes the scratch editor, deletes the scratch copy and opens the new file. It used to leave the scratch copy behind. When the file cannot be written, nothing is closed or deleted.
+- `Delete Scratch File` asks first, and unsaved changes in the scratch file no longer raise a save prompt on the way.
 - `Message()` output in scratch files is placed by statement, not by matching `Message(` in the source text.
 - "Run Wider Scope" is now `Run All Tests`: every test of this app and the apps that depend on it, affected or not.
 - The output panel is a log. It never opens on its own, and nothing in it is needed to read a result: that is in the editor, the status bar and the Test Explorer.

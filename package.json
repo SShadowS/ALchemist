@@ -129,13 +129,18 @@
         "category": "ALchemist"
       },
       {
-        "command": "alchemist.toggleProjectContext",
-        "title": "Toggle Project Context",
+        "command": "alchemist.openScratchFile",
+        "title": "Open Scratch File...",
+        "category": "ALchemist"
+      },
+      {
+        "command": "alchemist.selectScratchApp",
+        "title": "Select Scratch App...",
         "category": "ALchemist"
       },
       {
         "command": "alchemist.saveScratchAs",
-        "title": "Save Scratch As...",
+        "title": "Move Scratch File to Workspace...",
         "category": "ALchemist"
       },
       {
@@ -192,7 +197,7 @@
           "when": "alchemist.hasResults"
         },
         {
-          "command": "alchemist.toggleProjectContext",
+          "command": "alchemist.selectScratchApp",
           "when": "alchemist.isScratchFile"
         },
         {
@@ -313,6 +318,11 @@
         "when": "editorTextFocus && editorLangId == al"
       },
       {
+        "command": "alchemist.openScratchFile",
+        "key": "ctrl+shift+a o",
+        "when": "editorTextFocus && editorLangId == al"
+      },
+      {
         "command": "alchemist.iterationNext",
         "key": "alt+.",
         "when": "editorTextFocus && editorLangId == al && alchemist.hasIterationData"
@@ -371,11 +381,6 @@
           "type": "boolean",
           "default": true,
           "description": "In scratch files, show a gutter mark on each line that ran and dim the lines that did not."
-        },
-        "alchemist.scratchProjectAppId": {
-          "type": "string",
-          "default": "",
-          "description": "GUID (app.json 'id') of the AL app to use as context for project-aware scratch files. Leave empty to be prompted."
         }
       }
     }

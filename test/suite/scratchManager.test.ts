@@ -4,9 +4,8 @@ import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import {
-  isProjectAware,
   isScratchFile,
-  resolveScratchProjectApp,
+  scratchAppFor,
   ScratchManager,
   getScratchBundleDir,
   prepareScratchApp,
@@ -18,25 +17,33 @@ const makeApp = (overrides: Partial<AlApp> = {}): AlApp => ({
   version: '1.0.0.0', dependencies: [], ...overrides,
 });
 
+/** A Memento over a Map: `update(key, undefined)` removes the key, as VS Code does. */
+function fakeMemento() {
+  const map = new Map<string, unknown>();
+  return {
+    map,
+    keys: () => [...map.keys()],
+    get: <T>(key: string, fallback?: T): T => (map.has(key) ? map.get(key) : fallback) as T,
+    update: async (key: string, value: unknown) => { if (value === undefined) { map.delete(key); } else { map.set(key, value); } },
+  };
+}
+
+/** Replaces members of the vscode mock and puts them back in `restore()`. */
+function stubber() {
+  const undo: Array<() => void> = [];
+  return {
+    set(target: any, key: string, value: unknown) {
+      const old = target[key];
+      target[key] = value;
+      undo.push(() => { target[key] = old; });
+    },
+    restore() { while (undo.length) { undo.pop()!(); } },
+  };
+}
+
+const activeEditorFor = (filePath: string, text = '') => ({ document: { uri: { fsPath: filePath }, getText: () => text } });
+
 suite('ScratchManager', () => {
-  suite('isProjectAware', () => {
-    test('detects project directive at first line', () => {
-      assert.strictEqual(isProjectAware('//alchemist: project\ncodeunit 50000 Scratch {}'), true);
-    });
-
-    test('detects directive with extra spaces', () => {
-      assert.strictEqual(isProjectAware('// alchemist: project\ncodeunit 50000 Scratch {}'), true);
-    });
-
-    test('returns false without directive', () => {
-      assert.strictEqual(isProjectAware('codeunit 50000 Scratch {}'), false);
-    });
-
-    test('returns false when directive is not on first line', () => {
-      assert.strictEqual(isProjectAware('codeunit 50000 Scratch\n//alchemist: project\n{}'), false);
-    });
-  });
-
   suite('isScratchFile', () => {
     const DIR = path.resolve('/work/alchemist-scratch');
 
@@ -78,102 +85,363 @@ suite('ScratchManager', () => {
     });
   });
 
-  suite('isProjectAware edge cases', () => {
-    test('is case-insensitive', () => {
-      assert.strictEqual(isProjectAware('//ALCHEMIST: PROJECT\ncode'), true);
-      assert.strictEqual(isProjectAware('//Alchemist: Project\ncode'), true);
-    });
+});
 
-    test('handles empty string', () => {
-      assert.strictEqual(isProjectAware(''), false);
-    });
+suite('scratchAppFor: the app a scratch file runs against', () => {
+  const a = makeApp({ id: 'a', name: 'A' });
+  const b = makeApp({ id: 'b', name: 'B', path: '/ws/B' });
+
+  test('the stored app', () => {
+    assert.strictEqual(scratchAppFor([a, b], 'b'), b);
+  });
+
+  test('standalone for no id, whatever apps there are', () => {
+    assert.strictEqual(scratchAppFor([a, b], undefined), undefined);
+    assert.strictEqual(scratchAppFor([a], undefined), undefined);
+    assert.strictEqual(scratchAppFor([a], ''), undefined);
+  });
+
+  test('standalone for an id that is no longer in the workspace', () => {
+    assert.strictEqual(scratchAppFor([a, b], 'gone'), undefined);
+    assert.strictEqual(scratchAppFor([], 'a'), undefined);
   });
 });
 
-suite('ScratchManager — resolveScratchProjectApp', () => {
-  test('0 apps → returns { mode: "standalone" }', () => {
-    const r = resolveScratchProjectApp([], undefined, undefined);
-    assert.strictEqual(r.mode, 'standalone');
+suite('ScratchManager: the stored app id', () => {
+  let tmpRoot: string;
+  setup(() => { tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'alch-scratchid-')); });
+  teardown(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+
+  test('setAppId and getAppId round-trip under the existing key', async () => {
+    const state = fakeMemento();
+    const manager = new ScratchManager(tmpRoot, state);
+    await manager.setAppId('/s/scratch1.al', 'app-1');
+    assert.strictEqual(manager.getAppId('/s/scratch1.al'), 'app-1');
+    assert.deepStrictEqual(state.keys(), ['alchemist.scratchApp./s/scratch1.al']);
   });
 
-  test('1 app → returns that app', () => {
-    const app = makeApp();
-    const r = resolveScratchProjectApp([app], undefined, undefined);
-    assert.strictEqual(r.mode, 'app');
-    if (r.mode !== 'app') return;
-    assert.strictEqual(r.app.id, 'x');
+  test('the id is per file', async () => {
+    const manager = new ScratchManager(tmpRoot, fakeMemento());
+    await manager.setAppId('/s/scratch1.al', 'app-1');
+    assert.strictEqual(manager.getAppId('/s/scratch2.al'), undefined);
   });
 
-  test('N apps + setting matches → uses setting', () => {
-    const a = makeApp({ id: 'a', name: 'A' });
-    const b = makeApp({ id: 'b', name: 'B', path: '/ws/B' });
-    const r = resolveScratchProjectApp([a, b], 'b', undefined);
-    assert.strictEqual(r.mode, 'app');
-    if (r.mode !== 'app') return;
-    assert.strictEqual(r.app.id, 'b');
+  test('undefined removes the key', async () => {
+    const state = fakeMemento();
+    const manager = new ScratchManager(tmpRoot, state);
+    await manager.setAppId('/s/scratch1.al', 'app-1');
+    await manager.setAppId('/s/scratch1.al', undefined);
+    assert.strictEqual(manager.getAppId('/s/scratch1.al'), undefined);
+    assert.deepStrictEqual(state.keys(), []);
   });
 
-  test('N apps + persisted choice matches → uses persisted', () => {
-    const a = makeApp({ id: 'a', name: 'A' });
-    const b = makeApp({ id: 'b', name: 'B', path: '/ws/B' });
-    const r = resolveScratchProjectApp([a, b], undefined, 'b');
-    assert.strictEqual(r.mode, 'app');
-    if (r.mode !== 'app') return;
-    assert.strictEqual(r.app.id, 'b');
+  test('with no memento every file is standalone and setAppId does not throw', async () => {
+    const manager = new ScratchManager(tmpRoot);
+    await manager.setAppId('/s/scratch1.al', 'app-1');
+    assert.strictEqual(manager.getAppId('/s/scratch1.al'), undefined);
   });
 
-  test('N apps + setting outranks persisted', () => {
-    const a = makeApp({ id: 'a', name: 'A' });
-    const b = makeApp({ id: 'b', name: 'B', path: '/ws/B' });
-    const r = resolveScratchProjectApp([a, b], 'a', 'b');
-    assert.strictEqual(r.mode, 'app');
-    if (r.mode !== 'app') return;
-    assert.strictEqual(r.app.id, 'a');
+  test('a new scratch file starts standalone, with no prompt', async () => {
+    const stubs = stubber();
+    let asked = 0;
+    stubs.set(vscode.window, 'showQuickPick', async () => { asked++; return undefined; });
+    try {
+      const state = fakeMemento();
+      const manager = new ScratchManager(tmpRoot, state);
+      await manager.newScratchFile(tmpRoot);
+      assert.strictEqual(asked, 0);
+      assert.strictEqual(manager.getAppId(path.join(manager.getScratchDir(), 'scratch1', 'scratch1.al')), undefined);
+      assert.deepStrictEqual(state.keys(), []);
+    } finally {
+      stubs.restore();
+    }
+  });
+});
+
+suite('ScratchManager: listScratchFiles and Open Scratch File', () => {
+  let tmpRoot: string;
+  let manager: ScratchManager;
+  const stubs = stubber();
+
+  /** Writes a scratch bundle whose file was modified `minutesAgo` minutes ago. */
+  function bundle(name: string, text: string, minutesAgo: number): string {
+    const dir = path.join(manager.getScratchDir(), name);
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, `${name}.al`);
+    fs.writeFileSync(file, text);
+    const when = new Date(Date.now() - minutesAgo * 60_000);
+    fs.utimesSync(file, when, when);
+    return file;
+  }
+
+  setup(() => {
+    tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'alch-scratchlist-'));
+    manager = new ScratchManager(tmpRoot);
+  });
+  teardown(() => {
+    stubs.restore();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   });
 
-  test('N apps + no setting + no persisted → needs prompt', () => {
-    const a = makeApp({ id: 'a', name: 'A' });
-    const b = makeApp({ id: 'b', name: 'B', path: '/ws/B' });
-    const r = resolveScratchProjectApp([a, b], undefined, undefined);
-    assert.strictEqual(r.mode, 'needsPrompt');
-    if (r.mode !== 'needsPrompt') return;
-    assert.deepStrictEqual(r.choices.map(c => c.id).sort(), ['a', 'b']);
+  test('an empty scratch dir gives no files', () => {
+    assert.deepStrictEqual(manager.listScratchFiles(), []);
   });
 
-  test('N apps + stale setting (id not found) → needs prompt', () => {
-    const a = makeApp({ id: 'a', name: 'A' });
-    const b = makeApp({ id: 'b', name: 'B', path: '/ws/B' });
-    const r = resolveScratchProjectApp([a, b], 'stale', undefined);
-    assert.strictEqual(r.mode, 'needsPrompt');
+  test('newest first, labelled by file name', () => {
+    const old = bundle('scratch1', 'codeunit 50000 A { }', 30);
+    const newest = bundle('scratch2', 'codeunit 50000 B { }', 1);
+    const middle = bundle('scratch3', 'codeunit 50000 C { }', 10);
+    const files = manager.listScratchFiles();
+    assert.deepStrictEqual(files.map(f => f.path), [newest, middle, old]);
+    assert.deepStrictEqual(files.map(f => f.label), ['scratch2.al', 'scratch3.al', 'scratch1.al']);
   });
 
-  // Extra test: empty-string settingAppId treated as undefined (falsy)
-  test('empty-string settingAppId treated as no setting → falls through to persisted', () => {
-    const a = makeApp({ id: 'a', name: 'A' });
-    const b = makeApp({ id: 'b', name: 'B', path: '/ws/B' });
-    const r = resolveScratchProjectApp([a, b], '', 'b');
-    assert.strictEqual(r.mode, 'app');
-    if (r.mode !== 'app') return;
-    assert.strictEqual(r.app.id, 'b');
+  test('a dir without an .al file is skipped, and so is a loose file', () => {
+    bundle('scratch1', 'codeunit 50000 A { }', 1);
+    fs.mkdirSync(path.join(manager.getScratchDir(), 'scratch2'));
+    fs.writeFileSync(path.join(manager.getScratchDir(), 'scratch2', 'app.json'), '{}');
+    fs.writeFileSync(path.join(manager.getScratchDir(), 'notes.txt'), 'x');
+    assert.deepStrictEqual(manager.listScratchFiles().map(f => f.label), ['scratch1.al']);
   });
 
-  // Extra test: 1 app ignores stale setting and returns that single app
-  test('1 app + stale setting → returns that app (not needsPrompt)', () => {
-    const app = makeApp({ id: 'x', name: 'X' });
-    const r = resolveScratchProjectApp([app], 'stale', undefined);
-    assert.strictEqual(r.mode, 'app');
-    if (r.mode !== 'app') return;
-    assert.strictEqual(r.app.id, 'x');
+  test('the description is the first non-blank line after the first begin', () => {
+    bundle('scratch1', 'codeunit 50000 A\n{\n    trigger OnRun()\n    begin\n\n   \n        Message(\'Hi\');\n        Error(\'no\');\n    end;\n}', 1);
+    assert.strictEqual(manager.listScratchFiles()[0].description, "Message('Hi');");
   });
 
-  // Extra test: N apps + stale persisted (id not found) → needs prompt
-  test('N apps + stale persisted (id not found) → needs prompt', () => {
-    const a = makeApp({ id: 'a', name: 'A' });
-    const b = makeApp({ id: 'b', name: 'B', path: '/ws/B' });
-    const r = resolveScratchProjectApp([a, b], undefined, 'stale');
-    assert.strictEqual(r.mode, 'needsPrompt');
-    if (r.mode !== 'needsPrompt') return;
-    assert.strictEqual(r.choices.length, 2);
+  test('the description is empty for a file with no begin', () => {
+    bundle('scratch1', 'table 50000 T\n{\n}', 1);
+    assert.strictEqual(manager.listScratchFiles()[0].description, '');
+  });
+
+  test('the description is empty when nothing follows the begin', () => {
+    bundle('scratch1', 'codeunit 50000 A { trigger OnRun() begin\n\n', 1);
+    assert.strictEqual(manager.listScratchFiles()[0].description, '');
+  });
+
+  test('the description is cut at 60 characters', () => {
+    bundle('scratch1', `begin\n    ${'x'.repeat(100)}\nend;`, 1);
+    assert.strictEqual(manager.listScratchFiles()[0].description, 'x'.repeat(60));
+  });
+
+  test('the detail is the modified date', () => {
+    const file = bundle('scratch1', 'begin end;', 5);
+    assert.strictEqual(manager.listScratchFiles()[0].detail, fs.statSync(file).mtime.toLocaleString());
+  });
+
+  test('Open Scratch File lists the files and opens the picked one', async () => {
+    bundle('scratch1', 'begin\n  a := 1;\nend;', 10);
+    const second = bundle('scratch2', 'begin\n  b := 2;\nend;', 1);
+    let offered: any[] = [];
+    const opened: string[] = [];
+    stubs.set(vscode.window, 'showQuickPick', async (items: any[]) => { offered = items; return items[0]; });
+    stubs.set(vscode.workspace, 'openTextDocument', async (file: string) => { opened.push(file); return {}; });
+    await manager.openScratchFile(tmpRoot);
+    assert.deepStrictEqual(offered.map(i => i.label), ['scratch2.al', 'scratch1.al']);
+    assert.strictEqual(offered[0].description, 'b := 2;');
+    assert.deepStrictEqual(opened, [second]);
+  });
+
+  test('with no scratch file the pick offers New Scratch File, which creates one', async () => {
+    let offered: any[] = [];
+    stubs.set(vscode.window, 'showQuickPick', async (items: any[]) => { offered = items; return items[0]; });
+    await manager.openScratchFile(tmpRoot);
+    assert.deepStrictEqual(offered.map(i => i.label), ['New Scratch File']);
+    assert.ok(fs.existsSync(path.join(manager.getScratchDir(), 'scratch1', 'scratch1.al')));
+  });
+
+  test('a cancelled pick opens and creates nothing', async () => {
+    bundle('scratch1', 'begin end;', 1);
+    const opened: string[] = [];
+    stubs.set(vscode.window, 'showQuickPick', async () => undefined);
+    stubs.set(vscode.workspace, 'openTextDocument', async (file: string) => { opened.push(file); return {}; });
+    await manager.openScratchFile(tmpRoot);
+    assert.deepStrictEqual(opened, []);
+    assert.deepStrictEqual(fs.readdirSync(manager.getScratchDir()), ['scratch1']);
+  });
+});
+
+suite('ScratchManager: move and delete', () => {
+  let tmpRoot: string;
+  let workspace: string;
+  let state: ReturnType<typeof fakeMemento>;
+  let manager: ScratchManager;
+  let filePath: string;
+  let bundleDir: string;
+  let calls: string[];
+  let warnings: string[];
+  let errors: string[];
+  const stubs = stubber();
+  const TEXT = 'codeunit 50000 Scratch\n{\n    trigger OnRun()\n    begin\n    end;\n}';
+
+  /** Makes scratch1 the active editor, with a generated app.json and a stored app id. */
+  async function activeScratch(text = TEXT): Promise<void> {
+    await manager.newScratchFile(tmpRoot);
+    prepareScratchApp(filePath);
+    await manager.setAppId(filePath, 'app-1');
+    calls.length = 0;
+    stubs.set(vscode.window, 'activeTextEditor', activeEditorFor(filePath, text));
+  }
+  const saveTo = (target: string | undefined) =>
+    stubs.set(vscode.window, 'showSaveDialog', async () => target === undefined ? undefined : { fsPath: target });
+  const answer = (value: string | undefined) =>
+    stubs.set(vscode.window, 'showWarningMessage', async (message: string) => { warnings.push(message); return value; });
+  const untouched = () => {
+    assert.ok(fs.existsSync(filePath), 'the scratch file stays');
+    assert.ok(fs.existsSync(path.join(bundleDir, 'app.json')), 'its app.json stays');
+    assert.strictEqual(manager.getAppId(filePath), 'app-1', 'the stored app id stays');
+    assert.deepStrictEqual(calls, [], 'no editor is closed or opened');
+  };
+
+  setup(() => {
+    tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'alch-scratchmove-'));
+    workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'alch-scratchws-'));
+    state = fakeMemento();
+    manager = new ScratchManager(tmpRoot, state);
+    bundleDir = path.join(manager.getScratchDir(), 'scratch1');
+    filePath = path.join(bundleDir, 'scratch1.al');
+    calls = [];
+    warnings = [];
+    errors = [];
+    stubs.set(vscode.commands, 'executeCommand', async (id: string) => { calls.push(id); });
+    stubs.set(vscode.workspace, 'openTextDocument', async (uri: any) => {
+      calls.push(`open:${uri.fsPath}:scratch ${fs.existsSync(filePath) ? 'there' : 'gone'}`);
+      return {};
+    });
+    stubs.set(vscode.window, 'showErrorMessage', (message: string) => { errors.push(message); });
+    answer(undefined);
+  });
+  teardown(() => {
+    stubs.restore();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    fs.rmSync(workspace, { recursive: true, force: true });
+  });
+
+  test('move writes the target, closes the scratch editor, removes the scratch copy, then opens the target', async () => {
+    await activeScratch();
+    const target = path.join(workspace, 'Moved.al');
+    saveTo(target);
+    await manager.saveScratchAs();
+    assert.strictEqual(fs.readFileSync(target, 'utf-8'), TEXT);
+    assert.deepStrictEqual(calls, ['workbench.action.revertAndCloseActiveEditor', `open:${target}:scratch gone`]);
+    assert.ok(!fs.existsSync(bundleDir), 'file, app.json and the bundle dir are gone');
+    assert.strictEqual(manager.getAppId(filePath), undefined);
+    assert.deepStrictEqual(state.keys(), []);
+    assert.deepStrictEqual(errors, []);
+  });
+
+  test('move writes the buffer text, not what is on disk', async () => {
+    await activeScratch('// unsaved edit');
+    const target = path.join(workspace, 'Moved.al');
+    saveTo(target);
+    await manager.saveScratchAs();
+    assert.strictEqual(fs.readFileSync(target, 'utf-8'), '// unsaved edit');
+  });
+
+  test('when the write throws everything stays in place and the error is shown', async () => {
+    await activeScratch();
+    saveTo(path.join(workspace, 'no-such-dir', 'Moved.al'));
+    await manager.saveScratchAs();
+    untouched();
+    assert.strictEqual(errors.length, 1);
+    assert.match(errors[0], /^The scratch file was not moved: .*ENOENT/);
+  });
+
+  test('a cancelled save dialog changes nothing', async () => {
+    await activeScratch();
+    saveTo(undefined);
+    await manager.saveScratchAs();
+    untouched();
+    assert.deepStrictEqual(errors, []);
+  });
+
+  test('a target inside the scratch folder is refused', async () => {
+    await activeScratch();
+    saveTo(filePath);
+    await manager.saveScratchAs();
+    untouched();
+    assert.strictEqual(fs.readFileSync(filePath, 'utf-8').includes('Scratch'), true);
+    assert.deepStrictEqual(warnings, ['Pick a folder outside the scratch folder.']);
+  });
+
+  test('move leaves a bundle dir that holds another file', async () => {
+    await activeScratch();
+    fs.writeFileSync(path.join(bundleDir, 'notes.txt'), 'keep me');
+    saveTo(path.join(workspace, 'Moved.al'));
+    await manager.saveScratchAs();
+    assert.deepStrictEqual(fs.readdirSync(bundleDir), ['notes.txt']);
+  });
+
+  test('the old first-line comment is plain text: not app-bound, and moved unchanged', async () => {
+    const old = `//alchemist: project\n${TEXT}`;
+    await manager.newScratchFile(tmpRoot);
+    fs.writeFileSync(filePath, old);
+    stubs.set(vscode.window, 'activeTextEditor', activeEditorFor(filePath, old));
+    assert.strictEqual(manager.getAppId(filePath), undefined);
+    assert.strictEqual(scratchAppFor([makeApp()], manager.getAppId(filePath)), undefined);
+    const target = path.join(workspace, 'Moved.al');
+    saveTo(target);
+    await manager.saveScratchAs();
+    assert.strictEqual(fs.readFileSync(target, 'utf-8'), old);
+  });
+
+  test('move on a non-scratch file warns and does nothing', async () => {
+    const project = path.join(workspace, 'Project.al');
+    fs.writeFileSync(project, TEXT);
+    stubs.set(vscode.window, 'activeTextEditor', activeEditorFor(project, TEXT));
+    let asked = 0;
+    stubs.set(vscode.window, 'showSaveDialog', async () => { asked++; return undefined; });
+    await manager.saveScratchAs();
+    assert.deepStrictEqual(warnings, ['No active scratch file to move.']);
+    assert.strictEqual(asked, 0);
+    assert.deepStrictEqual(calls, []);
+    assert.ok(fs.existsSync(project));
+  });
+
+  test('move with no active editor warns', async () => {
+    stubs.set(vscode.window, 'activeTextEditor', undefined);
+    await manager.saveScratchAs();
+    assert.deepStrictEqual(warnings, ['No active scratch file to move.']);
+  });
+
+  test('delete asks first, with a modal warning', async () => {
+    await activeScratch();
+    let options: any;
+    let buttons: string[] = [];
+    stubs.set(vscode.window, 'showWarningMessage', async (message: string, opts: any, ...items: string[]) => {
+      warnings.push(message); options = opts; buttons = items; return undefined;
+    });
+    await manager.deleteScratchFile();
+    assert.deepStrictEqual(warnings, ['Delete scratch1.al? This cannot be undone.']);
+    assert.deepStrictEqual(options, { modal: true });
+    assert.deepStrictEqual(buttons, ['Delete']);
+  });
+
+  test('delete without confirmation deletes nothing', async () => {
+    await activeScratch();
+    answer(undefined);
+    await manager.deleteScratchFile();
+    untouched();
+  });
+
+  test('delete with confirmation removes file, app.json, dir and stored id', async () => {
+    await activeScratch();
+    answer('Delete');
+    await manager.deleteScratchFile();
+    assert.deepStrictEqual(calls, ['workbench.action.revertAndCloseActiveEditor']);
+    assert.ok(!fs.existsSync(bundleDir));
+    assert.deepStrictEqual(state.keys(), []);
+  });
+
+  test('delete on a non-scratch file warns and does nothing', async () => {
+    const project = path.join(workspace, 'Project.al');
+    fs.writeFileSync(project, TEXT);
+    stubs.set(vscode.window, 'activeTextEditor', activeEditorFor(project, TEXT));
+    answer('Delete');
+    await manager.deleteScratchFile();
+    assert.deepStrictEqual(warnings, ['No active scratch file to delete.']);
+    assert.deepStrictEqual(calls, []);
+    assert.ok(fs.existsSync(project));
   });
 });
 
@@ -308,14 +576,13 @@ suite('ScratchManager — bundle directories', () => {
     const filePath = path.join(bundleDir, 'scratch1.al');
     assert.ok(fs.existsSync(filePath));
 
-    const origActive = vscode.window.activeTextEditor;
+    const stubs = stubber();
     try {
-      (vscode.window as any).activeTextEditor = {
-        document: { uri: { fsPath: filePath }, getText: () => '' },
-      };
+      stubs.set(vscode.window, 'activeTextEditor', activeEditorFor(filePath));
+      stubs.set(vscode.window, 'showWarningMessage', async () => 'Delete');
       await manager.deleteScratchFile();
     } finally {
-      (vscode.window as any).activeTextEditor = origActive;
+      stubs.restore();
     }
 
     assert.ok(!fs.existsSync(filePath), 'scratch file should be deleted');
@@ -330,14 +597,13 @@ suite('ScratchManager — bundle directories', () => {
     // Something else lives alongside the scratch file in its bundle dir.
     fs.writeFileSync(path.join(bundleDir, 'notes.txt'), 'keep me');
 
-    const origActive = vscode.window.activeTextEditor;
+    const stubs = stubber();
     try {
-      (vscode.window as any).activeTextEditor = {
-        document: { uri: { fsPath: filePath }, getText: () => '' },
-      };
+      stubs.set(vscode.window, 'activeTextEditor', activeEditorFor(filePath));
+      stubs.set(vscode.window, 'showWarningMessage', async () => 'Delete');
       await manager.deleteScratchFile();
     } finally {
-      (vscode.window as any).activeTextEditor = origActive;
+      stubs.restore();
     }
 
     assert.ok(!fs.existsSync(filePath), 'scratch file should still be deleted');
@@ -389,16 +655,18 @@ suite('prepareScratchApp (AL Runner v3 runs app folders only)', () => {
 suite('ScratchManager: generated app.json', () => {
   test('deleteScratchFile removes the generated app.json with the file', async () => {
     const storage = fs.mkdtempSync(path.join(os.tmpdir(), 'alch-scratchdel-'));
+    const stubs = stubber();
     try {
       const manager = new ScratchManager(storage);
       await manager.newScratchFile(storage);
       const filePath = path.join(manager.getScratchDir(), 'scratch1', 'scratch1.al');
       prepareScratchApp(filePath);
-      (vscode.window as any).activeTextEditor = { document: { uri: { fsPath: filePath }, getText: () => '' } };
+      stubs.set(vscode.window, 'activeTextEditor', activeEditorFor(filePath));
+      stubs.set(vscode.window, 'showWarningMessage', async () => 'Delete');
       await manager.deleteScratchFile();
       assert.ok(!fs.existsSync(path.dirname(filePath)), 'bundle directory is gone');
     } finally {
-      (vscode.window as any).activeTextEditor = undefined;
+      stubs.restore();
       fs.rmSync(storage, { recursive: true, force: true });
     }
   });

@@ -15,11 +15,10 @@ const paletteWhen = (command: string) => palette.find(p => p.command === command
 const binding = (command: string) => keybindings.find(k => k.command === command);
 
 suite('package.json', () => {
-  test('the settings are the five of the spec, plus scratchProjectAppId until the scratch step', () => {
+  test('the settings are exactly the five of the spec', () => {
     assert.deepStrictEqual(Object.keys(contributes.configuration.properties).sort(), [
       'alchemist.alRunnerPath',
       'alchemist.runOnSave',
-      'alchemist.scratchProjectAppId',
       'alchemist.showHitCounts',
       'alchemist.showInlineValues',
       'alchemist.showScratchCoverage',
@@ -58,6 +57,37 @@ suite('package.json', () => {
     assert.ok(!commandIds.includes('alchemist.showOutput'));
   });
 
+  test('the commands are exactly those of the spec', () => {
+    assert.deepStrictEqual([...commandIds].sort(), [
+      'alchemist.clearDecorations',
+      'alchemist.deleteScratchFile',
+      'alchemist.focusTest',
+      'alchemist.iterationNext',
+      'alchemist.iterationPrev',
+      'alchemist.iterationShowAll',
+      'alchemist.iterationTable',
+      'alchemist.newScratchFile',
+      'alchemist.openScratchFile',
+      'alchemist.runAll',
+      'alchemist.runNow',
+      'alchemist.saveScratchAs',
+      'alchemist.selectScratchApp',
+      'alchemist.showLog',
+      'alchemist.showMenu',
+      'alchemist.stopRun',
+    ]);
+  });
+
+  test('the scratch commands have the titles of the spec, and Toggle Project Context is gone', () => {
+    const title = (id: string) => commands.find(c => c.command === id)?.title;
+    assert.strictEqual(title('alchemist.openScratchFile'), 'Open Scratch File...');
+    assert.strictEqual(title('alchemist.selectScratchApp'), 'Select Scratch App...');
+    assert.strictEqual(title('alchemist.saveScratchAs'), 'Move Scratch File to Workspace...');
+    assert.strictEqual(title('alchemist.deleteScratchFile'), 'Delete Scratch File');
+    assert.ok(!commandIds.includes('alchemist.toggleProjectContext'));
+    assert.ok(!JSON.stringify(manifest).includes('toggleProjectContext'));
+  });
+
   test('no command is contributed twice', () => {
     assert.strictEqual(new Set(commandIds).size, commandIds.length);
   });
@@ -77,6 +107,7 @@ suite('package.json', () => {
       'alchemist.stopRun': 'alchemist.running',
       'alchemist.focusTest': 'alchemist.hasResults',
       'alchemist.clearDecorations': 'alchemist.hasResults',
+      'alchemist.selectScratchApp': 'alchemist.isScratchFile',
       'alchemist.saveScratchAs': 'alchemist.isScratchFile',
       'alchemist.deleteScratchFile': 'alchemist.isScratchFile',
       'alchemist.iterationNext': 'alchemist.hasIterationData',
@@ -90,9 +121,14 @@ suite('package.json', () => {
     }
   });
 
-  test('Show Log and New Scratch File are always in the palette', () => {
+  test('Show Log, New Scratch File and Open Scratch File are always in the palette', () => {
     assert.strictEqual(paletteWhen('alchemist.showLog'), undefined);
     assert.strictEqual(paletteWhen('alchemist.newScratchFile'), undefined);
+    assert.strictEqual(paletteWhen('alchemist.openScratchFile'), undefined);
+  });
+
+  test('the palette has an entry for every command of the spec that carries a when, and no other', () => {
+    assert.strictEqual(palette.length, 13);
   });
 
   test('every palette entry and every keybinding names a contributed command, once', () => {
@@ -118,6 +154,7 @@ suite('package.json', () => {
       ['ctrl+shift+a f', 'alchemist.focusTest', `${AL} && alchemist.hasResults`],
       ['ctrl+shift+a c', 'alchemist.clearDecorations', AL],
       ['ctrl+shift+a n', 'alchemist.newScratchFile', AL],
+      ['ctrl+shift+a o', 'alchemist.openScratchFile', AL],
       ['alt+.', 'alchemist.iterationNext', `${AL} && alchemist.hasIterationData`],
       ['alt+,', 'alchemist.iterationPrev', `${AL} && alchemist.hasIterationData`],
       ['ctrl+shift+a a', 'alchemist.iterationShowAll', `${AL} && alchemist.hasIterationData`],
@@ -126,6 +163,7 @@ suite('package.json', () => {
     for (const [key, command, when] of expected) {
       assert.deepStrictEqual(binding(command), { command, key, when }, command);
     }
+    assert.strictEqual(keybindings.length, expected.length);
   });
 
   test('no binding uses a bracket key or the old arrow chords', () => {

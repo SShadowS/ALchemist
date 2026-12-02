@@ -3,7 +3,7 @@ import * as path from 'path';
 import { WorkspaceModel } from '../../src/workspace/workspaceModel';
 import { buildTestTree } from '../../src/testing/testController';
 import { planSaveRuns } from '../../src/testing/saveRouting';
-import { resolveScratchProjectApp } from '../../src/scratch/scratchManager';
+import { scratchAppFor } from '../../src/scratch/scratchManager';
 
 const FIX = path.resolve(__dirname, '../../../test/fixtures');
 
@@ -35,9 +35,10 @@ suite('Integration — multi-app fixture end-to-end', () => {
     const plan2 = planSaveRuns(testFile, model, 'affected');
     assert.deepStrictEqual(plan2.map(p => p.appName), ['MainApp.Test']);
 
-    // Scratch-project resolution picks between two apps
-    const resolution = resolveScratchProjectApp(model.getApps(), undefined, undefined);
-    assert.strictEqual(resolution.mode, 'needsPrompt');
+    // A scratch file runs against the app that was picked for it, and standalone until one is
+    const picked = model.getApps()[1];
+    assert.strictEqual(scratchAppFor(model.getApps(), picked.id), picked);
+    assert.strictEqual(scratchAppFor(model.getApps(), undefined), undefined);
   });
 
   test('simulated app.json change flips tree and dep graph', async () => {
@@ -137,17 +138,16 @@ suite('Integration — multi-app fixture end-to-end', () => {
     );
   });
 
-  // Extra test 4: scratch resolution with single app returns mode='app', with 0 returns mode='standalone'
-  test('resolveScratchProjectApp: single app → app mode; no apps → standalone mode', async () => {
+  test('scratchAppFor: a single app is not picked on its own; a stored id that left the workspace is standalone', async () => {
     const singleAppModel = new WorkspaceModel([path.join(FIX, 'single-app')]);
     await singleAppModel.scan();
-    const single = resolveScratchProjectApp(singleAppModel.getApps(), undefined, undefined);
-    assert.strictEqual(single.mode, 'app');
+    const [only] = singleAppModel.getApps();
+    assert.strictEqual(scratchAppFor(singleAppModel.getApps(), undefined), undefined);
+    assert.strictEqual(scratchAppFor(singleAppModel.getApps(), only.id), only);
 
     const emptyModel = new WorkspaceModel([]);
     await emptyModel.scan();
-    const empty = resolveScratchProjectApp(emptyModel.getApps(), undefined, undefined);
-    assert.strictEqual(empty.mode, 'standalone');
+    assert.strictEqual(scratchAppFor(emptyModel.getApps(), only.id), undefined);
   });
 });
 

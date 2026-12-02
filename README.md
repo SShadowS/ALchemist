@@ -17,11 +17,11 @@ Live execution and inline feedback for AL (Business Central), like [Quokka.js](h
 
 | Feature | Description |
 |---------|-------------|
-| **Scratch pad** | Create standalone AL scratch files for quick experiments (`ALchemist: New Scratch File`) |
-| **Project-aware scratch** | Add `//alchemist: project` to call the tables, codeunits and enums of an app in the workspace |
+| **Scratch pad** | Create standalone AL scratch files for quick experiments (`ALchemist: New Scratch File`), and find them again with `ALchemist: Open Scratch File...` (`Ctrl+Shift+A O`) |
+| **Scratch against an app** | The lens on the first line of a scratch file picks an app of the workspace. The scratch code can then call its tables, codeunits and enums |
 | **Run on save** | Saving a file runs the tests the change can affect. AL Runner works out which ones. One run at a time: a newer save stops the running save and runs when it has ended, and a save never stops a run you started in the Test Explorer. After the first save that runs tests in a workspace, ALchemist asks once whether to keep this on there. `alchemist.runOnSave` changes it later |
 | **Inline values** | Captured variable values appear as ghost text at the statement that assigned them. After a test run they are the values of one test: the one your cursor is in, or else the first failing test that reached the open file. Hover a line to see that test's values for it. `ALchemist: Focus Test...` (`Ctrl+Shift+A F`) picks another test that reached the file. After you edit a file its inline text is dimmed until the next run of its app ends |
-| **Status bar** | One item. While a run is on it shows `Running`, then how many tests are done, or that the runner is compiling. After a run it shows passed/total for the whole run and the name of the focused test. It turns red only when a test failed or the run itself failed. A click opens a menu: Stop, Run Now, Run All Tests, Focus Test, Clear Results, Show Log. With no runner the menu has Open Install Guide and Find AL Runner Again |
+| **Status bar** | One item. While a run is on it shows `Running`, then how many tests are done, or that the runner is compiling. After a run it shows passed/total for the whole run and the name of the focused test. It turns red only when a test failed or the run itself failed. A click opens a menu: Stop, Run Now, Run All Tests, Focus Test, Clear Results, Open Scratch File, Show Log. With no runner the menu has Open Install Guide and Find AL Runner Again |
 | **Failure marks** | Every failed test gets a red mark and its message where it failed, or on its `procedure` line when the runner gives no position |
 | **Inline Message output** | `Message()` results appear next to the calling line (scratch runs, see Known limits) |
 | **Iteration stepper** | A loop that ran twice or more gets a lens above it: `◀  3 of 10  ▶  Table`. Step with the arrows or `Alt+.` and `Alt+,`. Click the counter to go back to all iterations. While you step, the lines of that loop show the values of one iteration; the rest of the file keeps its values. Hover a line of the loop to see that iteration's values and what they were one iteration before |
@@ -66,7 +66,13 @@ codeunit 50000 Scratch
 }
 ```
 
-For project-aware scratch files, add `//alchemist: project` as the first line. ALchemist then writes a small `app.json` next to the scratch file that depends on the app you pick, and removes it again when you delete the scratch file.
+### Scratch files
+
+- A new scratch file runs standalone. The lens on its first line says so: `Runs standalone`. Click it to pick an app of the workspace; the lens then reads `Runs against: <app name>` and the scratch code can call that app's objects. The choice is kept per scratch file. When the app is no longer in the workspace, the file runs standalone again.
+- Scratch files are kept in ALchemist's own storage, outside your workspace. `ALchemist: Open Scratch File...` (`Ctrl+Shift+A O`, or the status bar menu) lists them, newest first.
+- `ALchemist: Move Scratch File to Workspace...` writes the file where you pick, removes the scratch copy and opens the new file.
+- `ALchemist: Delete Scratch File` asks first.
+- ALchemist writes a small `app.json` next to each scratch file, because AL Runner runs app folders. It is removed with the scratch file.
 
 ## Debugging
 
@@ -107,8 +113,6 @@ ALchemist starts `al-runner debug --stdio`. Breakpoints, pause, `Step Over`, `St
 | `alchemist.showInlineValues` | `true` | Show values, `Message()` output and the marks of failed tests inline. |
 | `alchemist.showHitCounts` | `true` | Show `×N` after lines that ran more than once. |
 | `alchemist.showScratchCoverage` | `true` | In scratch files, show a gutter mark on each line that ran and dim the lines that did not. |
-| `alchemist.scratchProjectAppId` | `""` | App id a project-aware scratch file runs against. Empty: you are asked. |
-
 ## Commands
 
 All commands are in the Command Palette under `ALchemist:`. Most show up only when they can do something.
@@ -122,9 +126,10 @@ All commands are in the Command Palette under `ALchemist:`. Most show up only wh
 | Clear Results | When there are results | Remove every inline value, mark and loop. They stay gone until the next run |
 | Show Log | Always | Open the ALchemist log. It never opens on its own |
 | New Scratch File | Always | Create a new AL scratch file |
-| Toggle Project Context | In a scratch file | Add or remove the `//alchemist: project` line |
-| Save Scratch As... | In a scratch file | Save the scratch file to the workspace |
-| Delete Scratch File | In a scratch file | Delete the active scratch file |
+| Open Scratch File... | Always | Pick one of your scratch files, newest first |
+| Select Scratch App... | In a scratch file | Pick the app the scratch file runs against, or Standalone |
+| Move Scratch File to Workspace... | In a scratch file | Write the scratch file to a place you pick and remove the scratch copy |
+| Delete Scratch File | In a scratch file | Delete the active scratch file. Asks first |
 | Next Iteration | When a loop ran twice or more | Step the loop at the cursor to its next iteration |
 | Previous Iteration | When a loop ran twice or more | Step the loop at the cursor to its previous iteration |
 | Show All Iterations | When a loop ran twice or more | Go back to the values of all iterations |
@@ -142,6 +147,7 @@ Every key works only while the cursor is in an AL editor, so none of them is tak
 | `Ctrl+Shift+A F` | Focus Test... | Results |
 | `Ctrl+Shift+A C` | Clear Results | |
 | `Ctrl+Shift+A N` | New Scratch File | |
+| `Ctrl+Shift+A O` | Open Scratch File... | |
 | `Alt+.` | Next Iteration | A loop that ran twice or more |
 | `Alt+,` | Previous Iteration | A loop that ran twice or more |
 | `Ctrl+Shift+A A` | Show All Iterations | A loop that ran twice or more |
@@ -170,6 +176,7 @@ These wait on AL Runner, and each has an issue there:
 | `src/execution/coverageModel.ts` | Statement positions: where a value, a message or a hit count goes |
 | `src/editor/decorations.ts` | Inline text, gutter icons, dimming, captured values |
 | `src/scratch/scratchManager.ts` | Scratch file lifecycle and the generated scratch app |
+| `src/scratch/scratchAppLens.ts` | The first-line lens of a scratch file and its app pick |
 | `src/testing/testDiscovery.ts` | Scans `.al` files for `[Test]` procedures |
 | `src/testing/testController.ts` | VS Code Test Explorer integration |
 | `src/debug/debugAdapterFactory.ts` | Starts `al-runner debug --stdio` |

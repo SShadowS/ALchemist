@@ -11,7 +11,8 @@ import { AlchemistOutputChannel } from './output/outputChannel';
 import { StatusBarManager, menuItems } from './output/statusBar';
 import { ExecutionResult } from './runner/outputParser';
 import { AlApp } from './workspace/types';
-import { ScratchManager, isScratchFile, isProjectAware, resolveScratchProjectApp, prepareScratchApp } from './scratch/scratchManager';
+import { ScratchManager, isScratchFile, scratchAppFor, prepareScratchApp } from './scratch/scratchManager';
+import { ScratchAppLens } from './scratch/scratchAppLens';
 import { AlchemistTestController } from './testing/testController';
 import { testAtCursor, pickFocusedTest, focusChoices, DeclaredTest } from './editor/focus';
 import { IterationStore } from './iteration/iterationStore';
@@ -303,7 +304,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
     outputChannel = new AlchemistOutputChannel(extVersion);
     console.log(`ALchemist v${extVersion} activating from ${context.extensionPath}`);
     statusBar = new StatusBarManager();
-    scratchManager = new ScratchManager(context.globalStorageUri.fsPath);
+    scratchManager = new ScratchManager(context.globalStorageUri.fsPath, context.globalState);
     iterationStore = new IterationStore();
     iterationTablePanel = new IterationTablePanel(iterationStore, context.extensionUri);
 
@@ -358,9 +359,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
   // Initial populate of Test Explorer
   await testController.refreshTestsFromModel(workspaceModel);
 
+  // A new app choice reruns the scratch file as it was last saved.
+  const scratchAppLens = new ScratchAppLens(scratchManager, () => workspaceModel.getApps(), filePath => runScratch(filePath));
+
   // Refresh on app.json changes
   modelChangeUnsub = workspaceModel.onDidChange(() => {
     void testController.refreshTestsFromModel(workspaceModel);
+    scratchAppLens.refresh();
   });
 
   /** Runs the tests of the given apps through the Test Explorer's own run, so a save streams like a click. False when there is no runner. */
@@ -376,7 +381,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
   /** Runs a plan that needs no save first. A save is `quiet`: it says nothing when there is no runner. True when it ran tests. */
   async function runPlan(plan: RunPlan, doc: vscode.TextDocument, quiet: boolean): Promise<boolean> {
     if (plan.kind === 'scratch') {
-      await runScratch(doc.uri.fsPath, doc.getText(), quiet);
+      await runScratch(doc.uri.fsPath, quiet);
     } else if (plan.kind === 'tests') {
       // The controller hands each app's result to handleResult.
       return runViaController(plan.appIds, { affectedOnly: plan.affectedOnly, quiet });
@@ -384,25 +389,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
     return false;
   }
 
-  /** Runs a scratch file, alone or against the app a project-aware scratch file names. */
-  async function runScratch(filePath: string, content: string, quiet = false): Promise<void> {
-    let app: import('./workspace/types').AlApp | undefined;
-    if (isProjectAware(content)) {
-      const settingAppId = vscode.workspace.getConfiguration('alchemist').get<string>('scratchProjectAppId', '');
-      const persistedAppId = context.globalState.get<string>(`alchemist.scratchApp.${filePath}`);
-      const resolution = resolveScratchProjectApp(workspaceModel.getApps(), settingAppId || undefined, persistedAppId);
-      if (resolution.mode === 'app') {
-        app = resolution.app;
-      } else if (resolution.mode === 'needsPrompt') {
-        const pick = await vscode.window.showQuickPick(
-          resolution.choices.map(c => ({ label: c.name, description: c.path, app: c })),
-          { placeHolder: 'Select AL app context for this scratch file' },
-        );
-        if (!pick) { return; }
-        await context.globalState.update(`alchemist.scratchApp.${filePath}`, pick.app.id);
-        app = pick.app;
-      }
-    }
+  /** Runs a scratch file as it is on disk, alone or against the app picked in its lens. */
+  async function runScratch(filePath: string, quiet = false): Promise<void> {
+    const app = scratchAppFor(workspaceModel.getApps(), scratchManager.getAppId(filePath));
     const sourcePaths = prepareScratchApp(filePath, app);
     const startedAt = decorationManager.stamp();
     try {
@@ -522,8 +511,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
         vscode.window.showErrorMessage(`ALchemist: Failed to create scratch file: ${err.message}`);
       }
     }),
-    vscode.commands.registerCommand('alchemist.toggleProjectContext', () =>
-      scratchManager.toggleProjectContext()
+    vscode.commands.registerCommand('alchemist.openScratchFile', () =>
+      scratchManager.openScratchFile(context.extensionPath)
+    ),
+    vscode.commands.registerCommand('alchemist.selectScratchApp', (filePath?: string) =>
+      scratchAppLens.select(filePath)
     ),
     vscode.commands.registerCommand('alchemist.deleteScratchFile', () =>
       scratchManager.deleteScratchFile()
@@ -620,6 +612,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
   context.subscriptions.push(
     vscode.languages.registerCodeLensProvider({ language: 'al' }, codeLensProvider),
     codeLensProvider,
+    // Line 1 of a scratch file: the app it runs against.
+    vscode.languages.registerCodeLensProvider({ language: 'al' }, scratchAppLens),
+    scratchAppLens,
   );
 
   // --- Hover provider ---
