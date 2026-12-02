@@ -102,7 +102,17 @@ Each stage leaves a working extension. Each starts with failing tests against re
 0. Record the wire: probe app and responses as contract fixtures; rewrite `test/contract`. Done.
 1. Transport: locator, `serve`, line router, shutdown. Done (the files stay in `execution/` until stage 2 moves them).
 2. Model and Test Explorer: `RunResult`, `runnerClient`, item lookup, new states, exit codes 7 and 8.
+   Done so far: item lookup by codeunit and method, not-run/skipped/timed-out/flagged states
+   (`runner/testOutcome.ts`), `"coverage": "hit"`, v1 paths removed from `runTests` and the controller.
+   Left: the `RunResult` type and `runnerClient` rename. `ExecutionResult` still carries the result, and
+   `execute` still goes through `upstreamExecuteNormalizer`; both change with the positions work in stage 3.
 3. Positions: `StatementIndex`, captures, messages, loops, failure locations.
+   Done: a capture gets its file from the coverage table (`statementFiles`), loops on test lines become
+   iterations, scratch messages are placed by statement (the `Message()` regex is gone), scratch runs as
+   a generated app (`prepareScratchApp`). Waiting for the runner: messages on test runs (#9984) and
+   failure locations (#9985).
+   Changed from the plan: `runTests` asks for `"coverage": true`, not `"hit"`. `"hit"` leaves out the
+   statements that did not run, so the Test Explorer would show every file as 100% covered.
 4. Debugger: `debug --stdio`, `--test-exact`.
 5. Selection and save: `runSelectedOnly`, `affectedOnly`, cancel; then delete routing and symbols.
 6. Settings cleanup, changelog, 1.0.0.

@@ -4,6 +4,33 @@ import * as path from 'path';
 import { toVsCodeCoverage, getDetails } from '../../src/execution/coverageAdapter';
 import { FileCoverage } from '../../src/execution/protocolV2Types';
 
+suite('coverageAdapter: v3 sends only file and statements', () => {
+  test('counts come from the statement table', () => {
+    const input = [{
+      file: path.resolve('/tmp/Foo.al'),
+      statements: [
+        { id: 0, scope: 'S', line: 1, column: 1, hits: 2 },
+        { id: 1, scope: 'S', line: 2, column: 1, hits: 0 },
+        { id: 2, scope: 'S', line: 3, column: 1, hits: 1 },
+      ],
+    }] as unknown as FileCoverage[];
+    const out: any = toVsCodeCoverage(input)[0];
+    assert.strictEqual(out.statementCoverage.covered, 2);
+    assert.strictEqual(out.statementCoverage.total, 3);
+    assert.strictEqual(getDetails(out)!.length, 3);
+  });
+
+  test('counts the runner sent win over the table', () => {
+    const input: FileCoverage[] = [{
+      file: path.resolve('/tmp/Foo.al'), lines: [], totalStatements: 10, hitStatements: 4,
+      statements: [{ id: 0, scope: 'S', line: 1, column: 1, hits: 2 }],
+    }];
+    const out: any = toVsCodeCoverage(input)[0];
+    assert.strictEqual(out.statementCoverage.covered, 4);
+    assert.strictEqual(out.statementCoverage.total, 10);
+  });
+});
+
 suite('coverageAdapter', () => {
   test('one input file → one FileCoverage', () => {
     const input: FileCoverage[] = [{

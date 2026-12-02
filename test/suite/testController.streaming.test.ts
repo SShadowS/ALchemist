@@ -35,7 +35,9 @@ class StubEngine implements ExecutionEngine {
     if (onTest) {
       for (const ev of events) { onTest(ev); }
     }
-    return this.summaries[Math.min(idx, this.summaries.length - 1)] ?? makeEmpty();
+    // Like the engine: the result carries the test lines it streamed.
+    const summary = this.summaries[Math.min(idx, this.summaries.length - 1)] ?? makeEmpty();
+    return { ...summary, testEvents: summary.testEvents ?? events };
   }
   async executeScratch(_req: ExecuteScratchRequest): Promise<ExecutionResult> {
     throw new Error('not used in tests');
@@ -127,8 +129,8 @@ suite('TestController streaming (v2)', () => {
 
   test('streaming events fire run.passed/failed in declared order', async () => {
     const events: TestEvent[] = [
-      { type: 'test', name: 'ComputeDoubles', status: 'pass', durationMs: 12 },
-      { type: 'test', name: 'ComputeZero', status: 'fail', durationMs: 7, message: 'expected 0 got 1' },
+      { type: 'test', codeunit: 50100, method: 'ComputeDoubles', name: 'Codeunit50100.ComputeDoubles', status: 'pass', durationMs: 12 },
+      { type: 'test', codeunit: 50100, method: 'ComputeZero', name: 'Codeunit50100.ComputeZero', status: 'fail', durationMs: 7, message: 'expected 0 got 1' },
     ];
     // multi-app fixture order is [MainApp, MainApp.Test] (alphabetical).
     // Tests live only in MainApp.Test (the second app), so events must
@@ -183,7 +185,7 @@ suite('TestController streaming (v2)', () => {
     const events: TestEvent[] = [
       {
         type: 'test',
-        name: 'ComputeZero',
+        codeunit: 50100, method: 'ComputeZero', name: 'Codeunit50100.ComputeZero',
         status: 'fail',
         durationMs: 3,
         message: 'AssertionFailed',
@@ -217,7 +219,7 @@ suite('TestController streaming (v2)', () => {
     const events: TestEvent[] = [
       {
         type: 'test',
-        name: 'ComputeZero',
+        codeunit: 50100, method: 'ComputeZero', name: 'Codeunit50100.ComputeZero',
         status: 'fail',
         message: 'boom',
         alSourceFile: '/abs/Test.al',
@@ -281,52 +283,137 @@ suite('TestController streaming (v2)', () => {
     assert.strictEqual(engine.canceled, true, 'engine.cancel() should be called via token forwarding');
   });
 
-  test('v1 fallback: protocolVersion undefined → applyV1Result populates run.passed/failed', async () => {
-    // Build a v1-shape result (no protocolVersion, no streaming events).
-    const v1Summary: ExecutionResult = {
-      mode: 'test',
-      tests: [
-        { name: 'ComputeDoubles', status: 'passed', durationMs: 8, message: undefined, stackTrace: undefined, alSourceLine: undefined, alSourceColumn: undefined },
-        { name: 'ComputeZero',    status: 'failed', durationMs: 3, message: 'oh no', stackTrace: undefined, alSourceLine: 42, alSourceColumn: 5 },
-      ],
-      messages: [],
-      stderrOutput: [],
-      summary: { passed: 1, failed: 1, errors: 0, total: 2 },
-      coverage: [],
-      exitCode: 1,
-      durationMs: 11,
-      capturedValues: [],
-      cached: false,
-      iterations: [],
-      // protocolVersion intentionally omitted → v1 path.
-    };
-    const engine = new StubEngine([[], []], [v1Summary, v1Summary]);
+  /** Runs one event on the test-owning app and returns the run. */
+  async function runOne(event: TestEvent): Promise<any> {
+    const engine = new StubEngine([[], [event]], [makeEmpty(), makeEmpty()]);
     const { mockController } = await makeController(engine);
-    const tokenSrc = new vscode.CancellationTokenSource();
-    await triggerRun(mockController, new vscode.TestRunRequest(), tokenSrc.token);
-    const run = mockController.__lastTestRun;
+    await triggerRun(mockController, new vscode.TestRunRequest(), new vscode.CancellationTokenSource().token);
+    return mockController.__lastTestRun;
+  }
 
-    // Both apps run; only MainApp.Test contributes test items in the
-    // fixture. applyV1Result resolves names through the app-scoped
-    // resolveTestItemByName, so the MainApp iteration finds nothing
-    // and only the MainApp.Test iteration emits run.passed/failed.
-    // Net: exactly one passed + one failed (the previous bare-name
-    // implementation duplicated across iterations; that duplication is
-    // fixed by Plan E2.1 T5).
-    assert.strictEqual(run.passedCalls.length, 1, 'one pass — only the test-owning app contributes');
-    assert.strictEqual(run.failedCalls.length, 1, 'one failure — only the test-owning app contributes');
+  test('an item is found by codeunit id and method, not by its label', async () => {
+    const run = await runOne({ type: 'test', codeunit: 50100, method: 'ComputeDoubles', name: 'anything', status: 'pass' });
+    assert.strictEqual(run.passedCalls.length, 1);
+    assert.strictEqual(run.passedCalls[0].item.label, 'ComputeDoubles');
+  });
 
-    // Verify TestMessage.location was built from alSourceLine + item.uri.
-    const failMsg: any = run.failedCalls[0].message;
-    assert.ok(failMsg.location, 'v1 failure should set message.location');
-    assert.strictEqual(failMsg.location.range.start.line, 41);
-    assert.strictEqual(failMsg.location.range.start.character, 4);
+  test('the same method in another codeunit does not match', async () => {
+    const run = await runOne({ type: 'test', codeunit: 50199, method: 'ComputeDoubles', name: 'x', status: 'pass' });
+    assert.strictEqual(run.passedCalls.length, 0);
+  });
+
+  test('a result with no item is dropped: nothing is matched by label', async () => {
+    const run = await runOne({ type: 'test', name: 'ComputeDoubles', status: 'pass' });
+    assert.strictEqual(run.passedCalls.length, 0);
+  });
+
+  test('a test the runner refused is skipped with its reason, not errored', async () => {
+    const run = await runOne({
+      type: 'test', codeunit: 50100, method: 'ComputeZero', name: 'Codeunit50100.ComputeZero',
+      status: 'error', notRun: true, message: 'NotRun: out-of-scope: Foo',
+    });
+    assert.strictEqual(run.erroredCalls.length, 0);
+    assert.strictEqual(run.skippedCalls.length, 1);
+    assert.strictEqual(run.skippedCalls[0].item.label, 'ComputeZero');
+    assert.strictEqual(run.outputCalls.length, 1);
+    assert.ok(run.outputCalls[0].output.includes('NotRun: out-of-scope: Foo'));
+    assert.strictEqual(run.outputCalls[0].item.label, 'ComputeZero');
+  });
+
+  test('a test the runner codeunit skipped is skipped', async () => {
+    const run = await runOne({
+      type: 'test', codeunit: 50100, method: 'ComputeZero', name: 'Codeunit50100.ComputeZero',
+      status: 'skipped', skipped: true, message: 'OnBeforeTestRun answered false',
+    });
+    assert.strictEqual(run.skippedCalls.length, 1);
+    assert.ok(run.outputCalls[0].output.includes('OnBeforeTestRun answered false'));
+  });
+
+  test('a timed-out test is errored', async () => {
+    const run = await runOne({
+      type: 'test', codeunit: 50100, method: 'ComputeZero', name: 'Codeunit50100.ComputeZero',
+      status: 'error', notRun: true, clock: 'cpu', message: 'Test exceeded 20s timeout.',
+    });
+    assert.strictEqual(run.skippedCalls.length, 0);
+    assert.strictEqual(run.erroredCalls.length, 1);
+    assert.strictEqual(run.erroredCalls[0].message.message, 'Test exceeded 20s timeout.');
+  });
+
+  test('a flagged pass passes and says it is flagged', async () => {
+    const run = await runOne({
+      type: 'test', codeunit: 50100, method: 'ComputeDoubles', name: 'Codeunit50100.ComputeDoubles',
+      status: 'pass', flagged: true,
+    });
+    assert.strictEqual(run.passedCalls.length, 1);
+    assert.strictEqual(run.outputCalls.length, 1);
+    assert.ok(/flagged/i.test(run.outputCalls[0].output));
+  });
+
+  test('an unflagged pass writes no output', async () => {
+    const run = await runOne({ type: 'test', codeunit: 50100, method: 'ComputeDoubles', name: 'x', status: 'pass' });
+    assert.strictEqual(run.outputCalls.length, 0);
+  });
+
+  test('v3 stack frames are text: each becomes a frame with a label and no position', async () => {
+    const frame = '"ProbeLib"(CodeUnit 50300).Boom line 2 - ProbeApp by ALchemist version 1.0.0.0';
+    const run = await runOne({
+      type: 'test', codeunit: 50100, method: 'ComputeZero', name: 'Codeunit50100.ComputeZero',
+      status: 'fail', message: 'boom 5', stackFrames: [frame],
+    });
+    const msg: any = run.failedCalls[0].message;
+    assert.strictEqual(msg.stackTrace.length, 1);
+    assert.strictEqual(msg.stackTrace[0].label, frame);
+    assert.strictEqual(msg.stackTrace[0].uri, undefined);
+    assert.strictEqual(msg.stackTrace[0].position, undefined);
+  });
+
+  test('updateFromResult reports the raw test lines of a result, in the given app only', async () => {
+    const { controller, model, mockController } = await makeController(new StubEngine());
+    const testApp = model.getApps().find(a => a.name === 'MainApp.Test')!;
+    const other = model.getApps().find(a => a.name !== 'MainApp.Test')!;
+    const result = makeEmpty({
+      testEvents: [
+        { type: 'test', codeunit: 50100, method: 'ComputeDoubles', name: 'Codeunit50100.ComputeDoubles', status: 'pass' },
+        { type: 'test', codeunit: 50100, method: 'ComputeZero', name: 'Codeunit50100.ComputeZero', status: 'error', notRun: true, message: 'NotRun: out-of-scope: x' },
+      ],
+    });
+
+    controller.updateFromResult(result, testApp.id);
+    let run = mockController.__lastTestRun;
+    assert.strictEqual(run.passedCalls.length, 1);
+    assert.strictEqual(run.skippedCalls.length, 1);
+    assert.strictEqual(run.ended, true);
+
+    controller.updateFromResult(result, other.id);
+    run = mockController.__lastTestRun;
+    assert.strictEqual(run.passedCalls.length + run.skippedCalls.length, 0, 'no item of the other app matches');
+
+    controller.updateFromResult(result);
+    assert.strictEqual(mockController.__lastTestRun.passedCalls.length, 1, 'no app given: any app with that codeunit and method');
+  });
+
+  test('updateFromResult ignores a scratch result', async () => {
+    const { controller, mockController } = await makeController(new StubEngine());
+    const before = mockController.__lastTestRun;
+    controller.updateFromResult(makeEmpty({ mode: 'scratch' }));
+    assert.strictEqual(mockController.__lastTestRun, before);
+  });
+
+  test('a result without protocolVersion is not replayed from result.tests', async () => {
+    const summary = makeEmpty({
+      protocolVersion: undefined,
+      tests: [{ name: 'ComputeDoubles', status: 'passed', durationMs: 8, message: undefined, stackTrace: undefined, alSourceLine: undefined, alSourceColumn: undefined }],
+    });
+    const engine = new StubEngine([[], []], [summary, summary]);
+    const { mockController } = await makeController(engine);
+    await triggerRun(mockController, new vscode.TestRunRequest(), new vscode.CancellationTokenSource().token);
+    assert.strictEqual(mockController.__lastTestRun.passedCalls.length, 0);
   });
 
   test('test item not found in map: streaming event silently dropped', async () => {
     const events: TestEvent[] = [
-      { type: 'test', name: 'NotInTree', status: 'pass', durationMs: 1 },
-      { type: 'test', name: 'ComputeDoubles', status: 'pass', durationMs: 5 },
+      { type: 'test', codeunit: 50100, method: 'NotInTree', name: 'Codeunit50100.NotInTree', status: 'pass', durationMs: 1 },
+      { type: 'test', codeunit: 50100, method: 'ComputeDoubles', name: 'Codeunit50100.ComputeDoubles', status: 'pass', durationMs: 5 },
     ];
     const engine = new StubEngine([[], events], [makeEmpty(), makeEmpty()]);
     const { mockController } = await makeController(engine);
@@ -341,7 +428,7 @@ suite('TestController streaming (v2)', () => {
 
   test('error status routes to run.errored with TestMessage', async () => {
     const events: TestEvent[] = [
-      { type: 'test', name: 'ComputeZero', status: 'error', durationMs: 4, message: 'compile error' },
+      { type: 'test', codeunit: 50100, method: 'ComputeZero', name: 'Codeunit50100.ComputeZero', status: 'error', durationMs: 4, message: 'compile error' },
     ];
     const engine = new StubEngine([[], events], [makeEmpty(), makeEmpty()]);
     const { mockController } = await makeController(engine);
@@ -497,7 +584,7 @@ suite('TestController streaming (v2)', () => {
     // after iteration 2 runs, leaving ComputeZero unreported so the
     // cancel-cleanup path marks it as skipped.
     const events: TestEvent[] = [
-      { type: 'test', name: 'ComputeDoubles', status: 'pass', durationMs: 4 },
+      { type: 'test', codeunit: 50100, method: 'ComputeDoubles', name: 'Codeunit50100.ComputeDoubles', status: 'pass', durationMs: 4 },
     ];
     const engine = new StubEngine([[], events], [makeEmpty(), makeEmpty()]);
     const { mockController } = await makeController(engine);
@@ -555,7 +642,7 @@ suite('TestController streaming (v2)', () => {
       const events: TestEvent[] = [
         {
           type: 'test',
-          name: 'ComputeZero',
+          codeunit: 50100, method: 'ComputeZero', name: 'Codeunit50100.ComputeZero',
           status: 'fail',
           message: 'boom',
           stackFrames: [
@@ -589,10 +676,10 @@ suite('TestController streaming (v2)', () => {
   // their own __lastTestRun and reset reportedItemIds between runs.
   test('two sequential runs on same controller resolve correctly (M6)', async () => {
     const events1: TestEvent[] = [
-      { type: 'test', name: 'ComputeDoubles', status: 'pass', durationMs: 1 },
+      { type: 'test', codeunit: 50100, method: 'ComputeDoubles', name: 'Codeunit50100.ComputeDoubles', status: 'pass', durationMs: 1 },
     ];
     const events2: TestEvent[] = [
-      { type: 'test', name: 'ComputeZero', status: 'fail', durationMs: 2, message: 'second-run failure' },
+      { type: 'test', codeunit: 50100, method: 'ComputeZero', name: 'Codeunit50100.ComputeZero', status: 'fail', durationMs: 2, message: 'second-run failure' },
     ];
     // 4 invocations total (2 apps × 2 runs); the StubEngine clamps so
     // we provide enough batches and summaries. Each pair of slots maps
@@ -649,7 +736,7 @@ suite('TestController streaming (v2)', () => {
         [
           {
             type: 'test',
-            name: 'ComputeDoubles',
+            codeunit: 50100, method: 'ComputeDoubles', name: 'Codeunit50100.ComputeDoubles',
             status: 'pass',
             durationMs: 12,
             capturedValues: [
@@ -696,7 +783,7 @@ suite('TestController streaming (v2)', () => {
         [
           {
             type: 'test',
-            name: 'ComputeDoubles',
+            codeunit: 50100, method: 'ComputeDoubles', name: 'Codeunit50100.ComputeDoubles',
             status: 'pass',
             durationMs: 12,
             capturedValues: [
@@ -752,10 +839,10 @@ suite('TestController streaming (v2)', () => {
     // ComputeDoubles again to prove repeat-name events also drive
     // setActive (LRU-style).
     const events: TestEvent[] = [
-      { type: 'test', name: 'ComputeDoubles', status: 'pass', durationMs: 1 },
+      { type: 'test', codeunit: 50100, method: 'ComputeDoubles', name: 'Codeunit50100.ComputeDoubles', status: 'pass', durationMs: 1 },
       {
         type: 'test',
-        name: 'ComputeZero',
+        codeunit: 50100, method: 'ComputeZero', name: 'Codeunit50100.ComputeZero',
         status: 'fail',
         durationMs: 2,
         message: 'boom',
@@ -763,7 +850,7 @@ suite('TestController streaming (v2)', () => {
           { scopeName: 'local', objectName: 'Test.al', variableName: 'x', value: '0', statementId: 0 },
         ],
       },
-      { type: 'test', name: 'ComputeDoubles', status: 'pass', durationMs: 3 },
+      { type: 'test', codeunit: 50100, method: 'ComputeDoubles', name: 'Codeunit50100.ComputeDoubles', status: 'pass', durationMs: 3 },
     ];
     // Two apps in the fixture; events fire on the test-owning app's
     // iteration (slot 1, MainApp.Test) so resolveTestItemByName can
@@ -814,8 +901,8 @@ suite('TestController streaming (v2)', () => {
     };
 
     const events: TestEvent[] = [
-      { type: 'test', name: 'NotInTree', status: 'pass', durationMs: 1 },
-      { type: 'test', name: 'ComputeDoubles', status: 'pass', durationMs: 2 },
+      { type: 'test', codeunit: 50100, method: 'NotInTree', name: 'Codeunit50100.NotInTree', status: 'pass', durationMs: 1 },
+      { type: 'test', codeunit: 50100, method: 'ComputeDoubles', name: 'Codeunit50100.ComputeDoubles', status: 'pass', durationMs: 2 },
     ];
     // Events on the test-owning app's iteration (slot 1).
     const engine = new StubEngine([[], events], [makeEmpty(), makeEmpty()]);
@@ -844,7 +931,7 @@ suite('TestController streaming (v2)', () => {
     };
 
     const events: TestEvent[] = [
-      { type: 'test', name: 'ComputeDoubles', status: 'pass', durationMs: 1 },
+      { type: 'test', codeunit: 50100, method: 'ComputeDoubles', name: 'Codeunit50100.ComputeDoubles', status: 'pass', durationMs: 1 },
     ];
     // Events on the test-owning app's iteration (slot 1).
     const engine = new StubEngine([[], events], [makeEmpty(), makeEmpty()]);

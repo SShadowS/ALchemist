@@ -55,6 +55,15 @@ export class FileStatementIndex {
   }
 }
 
+/** Statement id to file. v3 ids are unique across the files of one response, and a capture carries only the id. */
+export function statementFiles(coverage: FileCoverage[] | undefined): Map<number, string> {
+  const files = new Map<number, string>();
+  for (const entry of coverage ?? []) {
+    for (const s of entry.statements ?? []) { files.set(s.id, entry.file); }
+  }
+  return files;
+}
+
 /**
  * Statement indexes for every file in one run's coverage, keyed by a
  * normalized absolute path.

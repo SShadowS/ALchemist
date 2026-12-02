@@ -59,7 +59,11 @@ export function toVsCodeCoverage(input: FileCoverage[]): vscode.FileCoverage[] {
   return input.map(fc => {
     const fileCoverage = new vscode.FileCoverage(
       vscode.Uri.file(fc.file),
-      new vscode.TestCoverageCount(fc.hitStatements, fc.totalStatements),
+      // v3 sends no counts; the full statement table has them.
+      new vscode.TestCoverageCount(
+        fc.hitStatements ?? (fc.statements ?? []).filter(s => s.hits > 0).length,
+        fc.totalStatements ?? (fc.statements ?? []).length,
+      ),
     );
     // Details come from AL.Runner >= 2.7.0's statement table: a real Range per
     // statement with its own count, so several statements on one line render

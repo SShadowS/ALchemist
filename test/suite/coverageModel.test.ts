@@ -1,6 +1,6 @@
 import * as assert from 'assert';
 import * as path from 'path';
-import { CoverageModel } from '../../src/execution/coverageModel';
+import { CoverageModel, statementFiles } from '../../src/execution/coverageModel';
 import { FileCoverage } from '../../src/execution/protocolV2Types';
 
 const WS = path.resolve('/ws');
@@ -8,6 +8,24 @@ const WS = path.resolve('/ws');
 function fc(file: string, statements: FileCoverage['statements']): FileCoverage {
   return { file, lines: [], totalStatements: statements?.length ?? 0, hitStatements: 0, statements };
 }
+
+suite('statementFiles', () => {
+  test('maps every statement id to its file, across files', () => {
+    const files = statementFiles([
+      fc('C:/app/src/A.al', [{ id: 1, scope: 'P', line: 1, column: 1, hits: 1 }, { id: 2, scope: 'P', line: 2, column: 1, hits: 0 }]),
+      fc('C:/app/src/B.al', [{ id: 3, scope: 'Q', line: 1, column: 1, hits: 1 }]),
+    ]);
+    assert.strictEqual(files.get(1), 'C:/app/src/A.al');
+    assert.strictEqual(files.get(2), 'C:/app/src/A.al');
+    assert.strictEqual(files.get(3), 'C:/app/src/B.al');
+    assert.strictEqual(files.get(4), undefined);
+  });
+
+  test('a file without a statement table adds nothing', () => {
+    assert.strictEqual(statementFiles([fc('a.al', undefined)]).size, 0);
+    assert.strictEqual(statementFiles(undefined).size, 0);
+  });
+});
 
 suite('CoverageModel', () => {
   test('lookup by (scope, id) returns the statement record', () => {

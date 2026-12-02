@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import { ExecutionResult } from '../runner/outputParser';
+import { countsLine } from '../runner/testOutcome';
 
 export class AlchemistOutputChannel {
   private readonly channel: vscode.OutputChannel;
@@ -99,7 +100,7 @@ export class AlchemistOutputChannel {
 
     if (result.summary) {
       this.channel.appendLine('');
-      this.channel.appendLine(`  Results: ${result.summary.passed} passed, ${result.summary.failed} failed`);
+      this.channel.appendLine(`  Results: ${countsLine(result.summary)}`);
     }
 
     this.channel.appendLine('');

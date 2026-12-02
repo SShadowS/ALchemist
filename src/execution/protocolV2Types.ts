@@ -21,7 +21,7 @@ export type AlErrorKind =
   | 'timeout'
   | 'unknown';
 
-export type TestStatus = 'pass' | 'fail' | 'error';
+export type TestStatus = 'pass' | 'fail' | 'error' | 'skipped';
 
 export interface AlStackFrame {
   name: string;
@@ -88,18 +88,29 @@ export interface UpstreamMessage {
 
 export interface TestEvent {
   type: 'test';
+  /** `Codeunit<id>.<method>`. Not the Test Explorer label. */
   name: string;
+  codeunit?: number;
+  codeunitName?: string;
+  method?: string;
   status: TestStatus;
+  /** Refused or timed out (`clock` says timed out). Sent with `status: "error"`. */
+  notRun?: boolean;
+  skipped?: boolean;
+  flagged?: boolean;
+  clock?: string;
   durationMs?: number;
   message?: string;
   errorKind?: AlErrorKind;
   alSourceFile?: string;
   alSourceLine?: number;     // 1-based
   alSourceColumn?: number;   // 1-based
-  stackFrames?: AlStackFrame[];
-  stackTrace?: string;       // raw .NET StackTrace text — fallback only
+  /** v3 sends text frames until AL Runner #9985 adds positions. */
+  stackFrames?: Array<AlStackFrame | string>;
+  stackTrace?: string;
   messages?: string[];
   capturedValues?: CapturedValue[];
+  loops?: UpstreamLoop[];
 }
 
 export interface FileCoverageLine {
@@ -128,9 +139,10 @@ export interface StatementRecord {
 
 export interface FileCoverage {
   file: string;                // relative path, forward-slash
-  lines: FileCoverageLine[];
-  totalStatements: number;
-  hitStatements: number;
+  /** v3 does not send `lines` or the two counts. */
+  lines?: FileCoverageLine[];
+  totalStatements?: number;
+  hitStatements?: number;
   /** AL.Runner >= 2.7.0. Absent on older runners — see MIN_AL_RUNNER_VERSION. */
   statements?: StatementRecord[];
 }

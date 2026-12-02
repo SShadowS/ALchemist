@@ -2,7 +2,9 @@ import { ExecutionEngine, RunTestsRequest, ExecuteScratchRequest } from './execu
 import { ExecutionResult, TestResult } from '../runner/outputParser';
 import { TestEvent, FileCoverage, ProtocolLine } from './protocolV2Types';
 import { v2ToV1Captured } from './captureValueAdapter';
-import { normalizeExecuteResponse } from './upstreamExecuteNormalizer';
+import { normalizeExecuteResponse, adaptUpstreamLoop } from './upstreamExecuteNormalizer';
+import { statementFiles } from './coverageModel';
+import { classifyTest } from '../runner/testOutcome';
 
 const STATUS_MAP: Record<string, 'passed' | 'failed' | 'errored'> = {
   pass: 'passed',
@@ -28,17 +30,15 @@ export class ServerExecutionEngine implements ExecutionEngine {
       captureValues: req.captureValues ?? true,
     };
     if (req.iterationTracking) { payload.iterationTracking = true; }
+    // The full table, not "hit": the Test Explorer's coverage needs the statements that did not run.
     if (req.coverage) { payload.coverage = true; }
-    if (req.cobertura) { payload.cobertura = true; }
-    if (req.testFilter) { payload.testFilter = req.testFilter; }
 
-    const accumulated: TestResult[] = [];
+    const testEvents: TestEvent[] = [];
     const onEvent = (event: ProtocolLine) => {
       if (event.type === 'test') {
-        accumulated.push(this.mapTestEvent(event));
+        testEvents.push(event);
         if (onTest) { onTest(event); }
       }
-      // 'progress' / 'ack' / 'summary' types ignored here; summary terminates upstream.
     };
 
     let response: any;
@@ -48,73 +48,49 @@ export class ServerExecutionEngine implements ExecutionEngine {
       return failureResult(err.message ?? String(err), startTime, 'test');
     }
 
-    // Either v1 error response (no type) or v2 error-summary
-    // (type === 'summary' carrying a string `error`). Both should fail fast.
     if (response.error && typeof response.error === 'string') {
       return failureResult(response.error, startTime, 'test');
     }
-
-    // Tighten v2 discriminator: ONLY treat as v2 when type==='summary' AND
-    // protocolVersion===2. A hypothetical v1 server emitting {type:'summary'}
-    // without protocolVersion falls through to the v1 path that reads
-    // response.tests[] inline.
-    const isV2Summary = response.type === 'summary' && response.protocolVersion === 2;
-
-    let tests: TestResult[];
-    if (isV2Summary) {
-      // v2 streaming path — events accumulated above.
-      tests = accumulated;
-    } else {
-      // v1 fallback — tests inline on response.
-      const rawTests: any[] = response.tests ?? [];
-      tests = rawTests.map((t: any) => this.mapV1Test(t));
+    if (response.type !== 'summary') {
+      return failureResult('AL Runner answered runTests without a summary line.', startTime, 'test');
     }
 
-    const summary = isV2Summary
-      ? {
-          passed: response.passed ?? 0,
-          failed: response.failed ?? 0,
-          errors: response.errors ?? 0,
-          total: response.total ?? 0,
-        }
-      : ((response.passed !== undefined || response.total !== undefined)
-          ? {
-              passed: response.passed ?? 0,
-              failed: response.failed ?? 0,
-              errors: response.errors ?? 0,
-              total: response.total ?? 0,
-            }
-          : undefined);
+    // A v3 capture has no file (AL Runner #9986): the coverage table of the summary has it.
+    const files = statementFiles(Array.isArray(response.coverage) ? response.coverage : undefined);
+    for (const e of testEvents) {
+      for (const cv of e.capturedValues ?? []) { cv.alSourceFile ??= files.get(cv.statementId); }
+    }
+    // ponytail: the loops of every test are loaded together; filter by active test if that gets noisy.
+    const iterations = testEvents.flatMap((e, i) =>
+      (e.loops ?? []).map(l => adaptUpstreamLoop(l, e.capturedValues ?? [], [], `${i}.`)));
 
+    const tests = testEvents.map(e => this.mapTestEvent(e));
     return {
       mode: 'test',
       tests,
-      // v2: per-test messages / capturedValues also live on each TestResult. The
-      // top-level fields are populated by FLATTENING across tests so existing v1
-      // consumers (DecorationManager.applyInlineMessages, OutputChannel) keep
-      // rendering. Per-test scoping is also available via TestResult.{messages,
-      // capturedValues} for v2-aware consumers (DecorationManager.setCapturedValuesForTest).
-      messages: isV2Summary
-        ? tests.flatMap(t => t.messages ?? [])
-        : (response.messages ?? []),
+      testEvents,
+      // Flattened across tests for the consumers that paint one result.
+      messages: tests.flatMap(t => t.messages ?? []),
       stderrOutput: [],
-      summary,
-      coverage: (!isV2Summary && Array.isArray(response.coverage)) ? response.coverage : [],
-      coverageV2: isV2Summary && Array.isArray(response.coverage)
-        ? (response.coverage as FileCoverage[])
-        : undefined,
+      summary: {
+        passed: response.passed ?? 0,
+        failed: response.failed ?? 0,
+        errors: response.errors ?? 0,
+        total: response.total ?? 0,
+        notRun: response.notRun ?? 0,
+        skipped: response.skipped ?? 0,
+        flagged: response.flagged ?? 0,
+      },
+      coverage: [],
+      coverageV2: Array.isArray(response.coverage) ? (response.coverage as FileCoverage[]) : undefined,
       exitCode: response.exitCode ?? 0,
       durationMs: Date.now() - startTime,
-      // v2: per-test capturedValues also live on each TestResult. Top-level
-      // fields are flattened for v1 consumers. v2-aware consumers can use per-test fields.
-      capturedValues: isV2Summary
-        ? tests.flatMap(t =>
-            (t.capturedValues ?? []).map(cv => v2ToV1Captured(cv, t.alSourceFile)))
-        : (response.capturedValues ?? []),
+      capturedValues: tests.flatMap(t =>
+        (t.capturedValues ?? []).map(cv => v2ToV1Captured(cv, t.alSourceFile))),
       cached: response.cached ?? false,
       cancelled: response.cancelled === true,
       protocolVersion: typeof response.protocolVersion === 'number' ? response.protocolVersion : undefined,
-      iterations: response.iterations ?? [],
+      iterations,
     };
   }
 
@@ -127,6 +103,8 @@ export class ServerExecutionEngine implements ExecutionEngine {
     if (req.inlineCode !== undefined) { payload.code = req.inlineCode; }
     if (req.sourcePaths !== undefined) { payload.sourcePaths = req.sourcePaths; }
     if (req.iterationTracking) { payload.iterationTracking = true; }
+    // `execute` takes true or false only (AL Runner #9983).
+    payload.coverage = true;
     return this.executeSingle(payload, startTime, 'scratch');
   }
 
@@ -168,8 +146,13 @@ export class ServerExecutionEngine implements ExecutionEngine {
         : undefined
     );
 
-    // #2056: normalize whichever iteration wire the runner produced (upstream tagged
-    // shape or the fork's copied steps) into the projections the consumers read.
+    // As in runTests: the coverage table is the only place a capture's file is.
+    const coverageV2: FileCoverage[] | undefined = Array.isArray(response.coverage) ? response.coverage : undefined;
+    const files = statementFiles(coverageV2);
+    for (const t of rawTests) {
+      for (const cv of t.capturedValues ?? []) { cv.alSourceFile ??= files.get(cv.statementId); }
+    }
+
     const norm = normalizeExecuteResponse(response);
     if (norm.conflict) {
       console.warn('ALchemist: response carried both upstream loops and fork iterations; using upstream.');
@@ -180,7 +163,8 @@ export class ServerExecutionEngine implements ExecutionEngine {
       messages: norm.messages.length > 0 ? norm.messages : (response.messages ?? []),
       stderrOutput: [],
       summary,
-      coverage: response.coverage ?? [],
+      coverage: [],
+      coverageV2,
       exitCode: response.exitCode ?? 0,
       durationMs: Date.now() - startTime,
       capturedValues: norm.capturedValues.length > 0 ? norm.capturedValues : (response.capturedValues ?? []),
@@ -192,9 +176,12 @@ export class ServerExecutionEngine implements ExecutionEngine {
   }
 
   private mapTestEvent(event: any): TestResult {
+    const state = classifyTest(event).state;
     return {
-      name: event.name,
-      status: STATUS_MAP[event.status] ?? 'errored',
+      // The procedure name: what the Test Explorer, the output and the decorations key on.
+      name: event.method ?? event.name,
+      // ponytail: not run, skipped and timed out all show as errored outside the Test Explorer.
+      status: state === 'passed' || state === 'failed' ? state : 'errored',
       durationMs: event.durationMs ?? undefined,
       message: event.message ?? undefined,
       stackTrace: event.stackTrace ?? undefined,

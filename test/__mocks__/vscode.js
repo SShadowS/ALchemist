@@ -25,8 +25,10 @@ class MockTestRun {
     this.erroredCalls = [];
     this.skippedCalls = [];
     this.coverageCalls = [];
+    this.outputCalls = [];
     this.ended = false;
   }
+  appendOutput(output, location, item) { this.outputCalls.push({ output, item }); }
   passed(item, duration) { this.passedCalls.push({ item, duration }); }
   failed(item, message, duration) { this.failedCalls.push({ item, message, duration }); }
   errored(item, message, duration) { this.erroredCalls.push({ item, message, duration }); }

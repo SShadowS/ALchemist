@@ -44,8 +44,12 @@ export interface CoverageEntry {
 export interface RunSummary {
   passed: number;
   failed: number;
+  /** v3: the same number as `notRun`. */
   errors: number;
   total: number;
+  notRun?: number;
+  skipped?: number;
+  flagged?: number;
 }
 
 export interface ExecutionResult {
@@ -65,6 +69,9 @@ export interface ExecutionResult {
   unresolvedScopes?: string[];
   /** #2056 upstream: retained message records (statementId) for exact placement. */
   structuredMessages?: import('../execution/protocolV2Types').UpstreamMessage[];
+
+  /** The `test` lines of a runTests run, as the runner sent them. */
+  testEvents?: import('../execution/protocolV2Types').TestEvent[];
 
   /** v2: true if a runtests request received a cancel mid-stream. */
   cancelled?: boolean;

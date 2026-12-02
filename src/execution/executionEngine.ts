@@ -6,10 +6,6 @@ export interface RunTestsRequest {
   captureValues?: boolean;
   iterationTracking?: boolean;
   coverage?: boolean;
-  /** v2: narrow which tests run. */
-  testFilter?: { codeunitNames?: string[]; procNames?: string[] };
-  /** v2: also write cobertura.xml (default false in server mode). */
-  cobertura?: boolean;
 }
 
 export interface ExecuteScratchRequest {

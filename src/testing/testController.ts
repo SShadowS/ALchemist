@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
-import { discoverTestsInWorkspace, discoverTestsInWorkspaceSync, DiscoveredTestCodeunit } from './testDiscovery';
+import { discoverTestsInWorkspaceSync, DiscoveredTestCodeunit } from './testDiscovery';
+import { classifyTest } from '../runner/testOutcome';
 import { ExecutionEngine } from '../execution/executionEngine';
 import { ExecutionResult, CapturedValue } from '../runner/outputParser';
 import { TestEvent } from '../execution/protocolV2Types';
@@ -98,34 +99,13 @@ export class AlchemistTestController {
    */
   private warnedAboutStepping = false;
 
-  /**
-   * Resolve a TestItem by procedure name in the context of the currently
-   * running app. Used by `handleStreamingEvent`, `applyV1Result`, and
-   * `updateFromResult` to map a v2 TestEvent (which carries only the
-   * procedure name, no app context) back to the compound-id TestItem.
-   *
-   * For multi-app workspaces with same-named tests across apps, the
-   * appId scope avoids collisions. When no run is active
-   * (`currentAppId` undefined), the lookup walks `testItemsById` and
-   * returns the first test with a matching label — preserving the
-   * single-app behaviour at the cost of the documented collision risk
-   * in legacy save paths.
-   */
-  private resolveTestItemByName(testName: string): vscode.TestItem | undefined {
-    if (this.currentAppId) {
-      const prefix = `test-${this.currentAppId}-`;
-      for (const [id, item] of this.testItemsById) {
-        if (id.startsWith(prefix) && item.label === testName) {
-          return item;
-        }
-      }
-      return undefined;
-    }
-    // Fallback: any app, first match.
-    for (const item of this.testItemsById.values()) {
-      if (item.id.startsWith('test-') && item.label === testName) {
-        return item;
-      }
+  /** The item of a v3 test line: codeunit id and method, in the app being run. */
+  private resolveTestItem(event: TestEvent): vscode.TestItem | undefined {
+    if (event.codeunit === undefined || !event.method) { return undefined; }
+    const tail = `-${event.codeunit}-${event.method}`;
+    if (this.currentAppId) { return this.testItemsById.get(`test-${this.currentAppId}${tail}`); }
+    for (const [id, item] of this.testItemsById) {
+      if (id.endsWith(tail)) { return item; }
     }
     return undefined;
   }
@@ -263,81 +243,14 @@ export class AlchemistTestController {
     return found;
   }
 
-  /** @deprecated use refreshTestsFromModel; legacy path retained for backward compat. Will be removed once all callers migrate. */
-  async refreshTests(workspacePath: string): Promise<void> {
-    const codeunits = await discoverTestsInWorkspace(workspacePath);
-
-    // Clear existing items
-    this.controller.items.replace([]);
-    this.testItemsById.clear();
-
-    for (const codeunit of codeunits) {
-      const codeunitItem = this.controller.createTestItem(
-        `codeunit-${codeunit.codeunitId}`,
-        codeunit.codeunitName,
-        vscode.Uri.file(path.join(workspacePath, codeunit.fileName))
-      );
-
-      for (const test of codeunit.tests) {
-        const testItem = this.controller.createTestItem(
-          `test-${codeunit.codeunitId}-${test.name}`,
-          test.name,
-          vscode.Uri.file(path.join(workspacePath, codeunit.fileName))
-        );
-        testItem.range = new vscode.Range(test.line, 0, test.line, 0);
-        codeunitItem.children.add(testItem);
-        // Legacy single-folder path predates compound app-scoped ids.
-        // testItemsById is keyed by the legacy `test-<codeunitId>-<name>`
-        // shape here; the resolver's app-scoped prefix won't match these
-        // entries (no app guid in the id), so this path effectively only
-        // works when currentAppId is undefined and the fallback walk
-        // matches by label.
-        this.testItemsById.set(`test-${codeunit.codeunitId}-${test.name}`, testItem);
-      }
-
-      this.controller.items.add(codeunitItem);
-    }
-  }
-
-  /**
-   * Secondary fallback path for save-triggered runs when runTestsForRequest
-   * cannot construct a valid v2-streaming request (e.g. router returns broad scope,
-   * or affected files don't match any test items). Most save runs now flow through
-   * the streaming pipeline (Plan E2.1 task 6); this method provides resilience when
-   * that path is unavailable. Test-Explorer initiated runs bypass this entirely.
-   */
+  /** Shows a test result that did not come through this controller's own run (run-now, wider scope). */
   updateFromResult(result: ExecutionResult, appId?: string): void {
     if (result.mode !== 'test') { return; }
-
-    // Scope test-name resolution to the caller-supplied app for the
-    // duration of this method. If the caller doesn't have app context
-    // (single-folder workspace, scratch path, etc.), `currentAppId`
-    // stays whatever it was — typically undefined — and the resolver
-    // falls back to a label-only search across all known items.
     const prevAppId = this.currentAppId;
     this.currentAppId = appId ?? prevAppId;
     try {
       const run = this.controller.createTestRun(new vscode.TestRunRequest());
-
-      for (const testResult of result.tests) {
-        const item = this.resolveTestItemByName(testResult.name);
-        if (!item) { continue; }
-
-        if (testResult.status === 'passed') {
-          run.passed(item, testResult.durationMs);
-        } else if (testResult.status === 'failed') {
-          const message = new vscode.TestMessage(testResult.message || 'Test failed');
-          if (testResult.alSourceLine && item.uri) {
-            const col = testResult.alSourceColumn ? testResult.alSourceColumn - 1 : 0;
-            message.location = new vscode.Location(item.uri, new vscode.Position(testResult.alSourceLine - 1, col));
-          }
-          run.failed(item, message, testResult.durationMs);
-        } else {
-          const message = new vscode.TestMessage(testResult.message || 'Test errored');
-          run.errored(item, message, testResult.durationMs);
-        }
-      }
-
+      for (const event of result.testEvents ?? []) { this.report(run, event); }
       run.end();
     } finally {
       this.currentAppId = prevAppId;
@@ -488,40 +401,43 @@ export class AlchemistTestController {
    * are silently dropped — this typically means the discovered tree is
    * stale; the next refresh will re-include them.
    */
+  /** Reports one test line on the run. Returns its item, or undefined when the tree has none. */
+  private report(run: vscode.TestRun, event: TestEvent): vscode.TestItem | undefined {
+    const item = this.resolveTestItem(event);
+    if (!item) { return undefined; }
+    // Before dispatching, so cancel cleanup does not also mark it skipped.
+    this.reportedItemIds.add(item.id);
+    const outcome = classifyTest(event);
+    switch (outcome.state) {
+      case 'passed':
+        run.passed(item, event.durationMs);
+        if (outcome.flagged) {
+          run.appendOutput('Flagged: passed through behaviour AL Runner has not checked against Business Central.\r\n', undefined, item);
+        }
+        break;
+      case 'failed':
+        run.failed(item, this.buildTestMessage(event), event.durationMs);
+        break;
+      case 'notRun':
+      case 'skipped':
+        // VS Code has no "not run" state; skipped plus the reason is the closest.
+        run.skipped(item);
+        run.appendOutput(`${outcome.state === 'notRun' ? 'Not run' : 'Skipped'}: ${outcome.reason ?? 'no reason given'}\r\n`, undefined, item);
+        break;
+      default:
+        run.errored(item, this.buildTestMessage(event), event.durationMs);
+    }
+    return item;
+  }
+
   private handleStreamingEvent(run: vscode.TestRun, event: TestEvent): void {
     if (event.type !== 'test') { return; }
-    const item = this.resolveTestItemByName(event.name);
+    const item = this.report(run, event);
     if (!item) { return; }
-    // Track the item id BEFORE dispatching so the cancel-cleanup path
-    // (C1) doesn't double-report a still-running event as skipped.
-    this.reportedItemIds.add(item.id);
-    if (event.status === 'pass') {
-      run.passed(item, event.durationMs);
-    } else if (event.status === 'fail') {
-      run.failed(item, this.buildTestMessage(event), event.durationMs);
-    } else {
-      // 'error' — runtime/compile/setup categories all collapse to the
-      // run.errored channel, which VS Code renders distinctly from
-      // failed assertions.
-      run.errored(item, this.buildTestMessage(event), event.durationMs);
-    }
 
-    // Route per-test capturedValues to DecorationManager for inline display.
-    if (this.decorationManager) {
-      if (event.capturedValues && event.capturedValues.length > 0) {
-        // Translate v2 CapturedValue → v1 CapturedValue shape via the adapter.
-        const translated = event.capturedValues.map(cv => v2ToV1Captured(cv, event.alSourceFile));
-        this.decorationManager.setCapturedValuesForTest(event.name, translated);
-      }
-      // Active-test heuristic (Plan E2.1 task 4): the most-recent streaming
-      // test becomes the active test by default. After the run, the LAST test's
-      // captures are what shows in the editor — usually the user's focus. We fire
-      // this for every streaming `test` event regardless of whether captures were
-      // attached, so the active scope tracks emission order. Cursor-driven selection
-      // (extension.ts) overrides this: when user's cursor enters a [Test] proc,
-      // that test becomes active, showing its captures.
-      this.decorationManager.setActiveTest(event.name);
-    }
+    // The most recent test is the active one until the cursor picks another (extension.ts).
+    // The decoration manager is keyed by procedure name, the Test Explorer label.
+    this.decorationManager?.setActiveTest(item.label);
   }
 
   /**
@@ -543,7 +459,7 @@ export class AlchemistTestController {
       // ('normal' | 'subtle' | 'deemphasize' | 'label') is dropped here.
       // When the VS Code API gains a hint parameter, thread
       // f.presentationHint through to the constructor.
-      (message as unknown as { stackTrace?: unknown[] }).stackTrace = event.stackFrames.map(f => new StackFrameCtor(
+      (message as unknown as { stackTrace?: unknown[] }).stackTrace = event.stackFrames.map(f => typeof f === 'string' ? new StackFrameCtor(f) : new StackFrameCtor(
         f.name ?? '',
         f.source?.path ? vscode.Uri.file(f.source.path) : undefined,
         f.line !== undefined
@@ -582,42 +498,14 @@ export class AlchemistTestController {
       }
     }
 
-    // I2: v2 streaming already populated the run via
-    // handleStreamingEvent. The v1 fallback re-runs the result.tests[]
-    // walk for non-v2 servers.
-    //
-    // applyV1Result fires once per app iteration. Resolution of a
-    // result.tests[].name to a TestItem is now scoped to
-    // `currentAppId` (set by the runTests loop), so a v1 summary
-    // produced by app A only emits run.passed/failed for app-A test
-    // items even when test names collide with app B. The previous
-    // bare-name lookup duplicated emissions across apps; that
-    // duplication is fixed.
-    if (result.protocolVersion !== 2) {
-      this.applyV1Result(run, result);
-    }
-  }
-
-  private applyV1Result(run: vscode.TestRun, result: ExecutionResult): void {
-    for (const t of result.tests) {
-      const item = this.resolveTestItemByName(t.name);
-      if (!item) { continue; }
-      // C1: track this id as reported so cancel-cleanup doesn't
-      // additionally mark it skipped.
-      this.reportedItemIds.add(item.id);
-      if (t.status === 'passed') {
-        run.passed(item, t.durationMs);
-      } else if (t.status === 'failed') {
-        const msg = new vscode.TestMessage(t.message ?? 'Test failed');
-        if (t.alSourceLine && item.uri) {
-          msg.location = new vscode.Location(
-            item.uri,
-            new vscode.Position(t.alSourceLine - 1, Math.max(0, (t.alSourceColumn ?? 1) - 1)),
-          );
-        }
-        run.failed(item, msg, t.durationMs);
-      } else {
-        run.errored(item, new vscode.TestMessage(t.message ?? 'Test errored'), t.durationMs);
+    // Per-test captures go out here, not per test line: a v3 capture has no file until the
+    // summary's coverage table arrives (AL Runner #9986).
+    if (this.decorationManager) {
+      for (const event of result.testEvents ?? []) {
+        const item = this.resolveTestItem(event);
+        if (!item || !event.capturedValues?.length) { continue; }
+        this.decorationManager.setCapturedValuesForTest(
+          item.label, event.capturedValues.map(cv => v2ToV1Captured(cv, event.alSourceFile)));
       }
     }
   }

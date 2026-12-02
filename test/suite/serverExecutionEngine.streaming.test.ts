@@ -1,4 +1,6 @@
 import * as assert from 'assert';
+import * as fs from 'fs';
+import * as path from 'path';
 import { ServerExecutionEngine } from '../../src/execution/serverExecutionEngine';
 import { TestEvent } from '../../src/execution/protocolV2Types';
 
@@ -18,37 +20,158 @@ class StubProcess {
   isHealthy(): boolean { return true; }
 }
 
-suite('ServerExecutionEngine v2 passthrough', () => {
-  test('forwards testFilter to payload', async () => {
-    const stub = new StubProcess({
-      type: 'summary', exitCode: 0, passed: 0, failed: 0, errors: 0, total: 0, protocolVersion: 2,
-    });
-    const engine = new ServerExecutionEngine(stub);
-    const result = await engine.runTests({
-      sourcePaths: ['./src'],
-      testFilter: { procNames: ['Foo'] },
-    });
-    assert.deepStrictEqual(stub.lastPayload.testFilter, { procNames: ['Foo'] });
-    // Lock the empty-stream case: no test events emitted → no accumulated tests.
-    assert.deepStrictEqual(result.tests, []);
-  });
+suite('ServerExecutionEngine: recorded v3 runTests', () => {
+  const wire = fs.readFileSync(path.resolve(__dirname, '../../../test/fixtures/v3-wire/runtests.ndjson'), 'utf8')
+    .split('\n').filter(l => l).map(l => JSON.parse(l));
+  const run = () => new ServerExecutionEngine(new StubProcess(
+    wire.find(l => l.type === 'summary'), wire.filter(l => l.type === 'test'),
+  )).runTests({ sourcePaths: ['x'], iterationTracking: true, coverage: true }, () => {});
 
-  test('forwards coverage flag', async () => {
-    const stub = new StubProcess({
-      type: 'summary', exitCode: 0, passed: 0, failed: 0, errors: 0, total: 0, protocolVersion: 2,
-    });
-    const engine = new ServerExecutionEngine(stub);
-    await engine.runTests({ sourcePaths: ['./src'], coverage: true });
+  test('asks for the full coverage table: "hit" would make every file 100% covered', async () => {
+    const stub = new StubProcess({ type: 'summary', protocolVersion: 2 });
+    await new ServerExecutionEngine(stub).runTests({ sourcePaths: ['x'], coverage: true });
     assert.strictEqual(stub.lastPayload.coverage, true);
   });
 
-  test('forwards cobertura flag', async () => {
+  test('every capture gets the file of its statement from the coverage table', async () => {
+    const result = await run();
+    assert.ok(result.capturedValues.length > 0);
+    for (const cv of result.capturedValues) {
+      assert.ok(/src\/(Lib|Tests)\.al$/.test(cv.sourceFile), `${cv.scopeName}#${cv.statementId} -> ${cv.sourceFile}`);
+    }
+    const a = result.capturedValues.find(cv => cv.variableName === 'a')!;
+    assert.ok(a.sourceFile.endsWith('src/Tests.al'));
+    const i = result.capturedValues.find(cv => cv.scopeName === 'DoLoop' && cv.variableName === 'i')!;
+    assert.ok(i.sourceFile.endsWith('src/Lib.al'));
+  });
+
+  test('a capture whose statement is not in the table keeps no file and is not placed', async () => {
+    const ev: any = { type: 'test', name: 'x', method: 'X', status: 'pass',
+      capturedValues: [{ scopeName: 'X', variableName: 'v', value: 1, statementId: 999 }] };
+    const stub = new StubProcess({ type: 'summary', protocolVersion: 2, coverage: [] }, [ev]);
+    const result = await new ServerExecutionEngine(stub).runTests({ sourcePaths: ['x'] }, () => {});
+    assert.strictEqual(result.capturedValues[0].sourceFile, '');
+  });
+
+  test('loops on test lines become iterations', async () => {
+    const result = await run();
+    const ofFirstTest = result.iterations.filter(i => i.loopId.startsWith('0.'));
+    assert.strictEqual(ofFirstTest.length, 4);
+    assert.strictEqual(new Set(result.iterations.map(i => i.loopId)).size, result.iterations.length);
+    const [outer, inner] = ofFirstTest;
+    assert.ok(outer.sourceFile.endsWith('src/Lib.al'));
+    assert.strictEqual(outer.loopLine, 9);
+    assert.strictEqual(outer.iterationCount, 3);
+    assert.strictEqual(outer.parentLoopId, null);
+    assert.strictEqual(inner.parentLoopId, outer.loopId);
+    assert.strictEqual(inner.parentIteration, 1);
+    assert.deepStrictEqual(outer.steps.map(s => s.iteration), [1, 2, 3]);
+    assert.ok(outer.steps[0].capturedValues.some(cv => cv.variableName === 'i' && cv.value === '1'));
+  });
+
+  test('loop ids of two tests do not collide', async () => {
+    const loop = (id: number) => ({ id, scope: 'S', file: 'f.al', line: 1, endLine: 2, iterationCount: 1, iterations: [{ index: 1, statements: [], lines: [] }] });
+    const evs: any[] = [
+      { type: 'test', name: 'a', method: 'A', status: 'pass', loops: [loop(0)] },
+      { type: 'test', name: 'b', method: 'B', status: 'pass', loops: [loop(0), { ...loop(1), parentLoop: 0, parentIteration: 1 }] },
+    ];
+    const stub = new StubProcess({ type: 'summary', protocolVersion: 2 }, evs);
+    const result = await new ServerExecutionEngine(stub).runTests({ sourcePaths: ['x'] }, () => {});
+    const ids = result.iterations.map(i => i.loopId);
+    assert.strictEqual(new Set(ids).size, 3);
+    assert.strictEqual(result.iterations[2].parentLoopId, ids[1]);
+  });
+});
+
+suite('ServerExecutionEngine: recorded v3 execute', () => {
+  const recorded = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../../test/fixtures/v3-wire/execute-inline.json'), 'utf8'));
+  const run = async () => {
+    const stub = new StubProcess(JSON.parse(JSON.stringify(recorded)));
+    const result = await new ServerExecutionEngine(stub).executeScratch({ sourcePaths: ['x'], iterationTracking: true });
+    return { stub, result };
+  };
+
+  test('asks for coverage: it is the only source of positions', async () => {
+    const { stub } = await run();
+    assert.deepStrictEqual(stub.lastPayload, {
+      command: 'execute', captureValues: true, sourcePaths: ['x'], iterationTracking: true, coverage: true,
+    });
+  });
+
+  test('the statement table lands in coverageV2, never in the cobertura field', async () => {
+    const { result } = await run();
+    assert.deepStrictEqual(result.coverage, []);
+    assert.strictEqual(result.coverageV2!.length, 1);
+    assert.ok(result.coverageV2![0].statements!.length > 0);
+  });
+
+  test('every capture gets the file of its statement', async () => {
+    const { result } = await run();
+    assert.ok(result.capturedValues.length > 0);
+    for (const cv of result.capturedValues) { assert.ok(cv.sourceFile.endsWith('/Inline.al'), cv.sourceFile); }
+  });
+
+  test('messages keep their statement ids, and the loop its steps', async () => {
+    const { result } = await run();
+    assert.deepStrictEqual(result.messages, ['LOOP_MSG_1', 'LOOP_MSG_2', 'LOOP_MSG_3', 'FINAL_MSG']);
+    assert.deepStrictEqual(result.structuredMessages!.map(m => m.statementId), [4, 4, 4, 6]);
+    assert.strictEqual(result.iterations.length, 1);
+    assert.deepStrictEqual(result.iterations[0].steps.map(s => s.messages), [['LOOP_MSG_1'], ['LOOP_MSG_2'], ['LOOP_MSG_3']]);
+  });
+
+  test('a not-run scratch codeunit is reported with its reason', async () => {
+    const stub = new StubProcess({ exitCode: 7, messages: [], coverage: [],
+      tests: [{ name: 'Codeunit50000.OnRun', method: 'OnRun', status: 'error', notRun: true, message: 'NotRun: out-of-scope: x is outside the workspace' }] });
+    const result = await new ServerExecutionEngine(stub).executeScratch({ sourcePaths: ['x'] });
+    assert.strictEqual(result.exitCode, 7);
+    assert.strictEqual(result.tests[0].status, 'errored');
+    assert.ok(result.tests[0].message!.includes('outside the workspace'));
+  });
+});
+
+suite('ServerExecutionEngine v2 passthrough', () => {
+  test('no test lines: no tests and no events', async () => {
     const stub = new StubProcess({
       type: 'summary', exitCode: 0, passed: 0, failed: 0, errors: 0, total: 0, protocolVersion: 2,
     });
-    const engine = new ServerExecutionEngine(stub);
-    await engine.runTests({ sourcePaths: ['./src'], cobertura: true });
-    assert.strictEqual(stub.lastPayload.cobertura, true);
+    const result = await new ServerExecutionEngine(stub).runTests({ sourcePaths: ['./src'] });
+    assert.deepStrictEqual(result.tests, []);
+    assert.deepStrictEqual(result.testEvents, []);
+  });
+
+  test('no coverage asked: the field is left out', async () => {
+    const stub = new StubProcess({ type: 'summary', protocolVersion: 2 });
+    await new ServerExecutionEngine(stub).runTests({ sourcePaths: ['./src'] });
+    assert.ok(!('coverage' in stub.lastPayload));
+  });
+
+  test('a v3 test line: the result is named by method, the raw line is kept', async () => {
+    const ev: any = { type: 'test', name: 'Codeunit50301.RunsLoop', codeunit: 50301, method: 'RunsLoop', status: 'pass' };
+    const stub = new StubProcess({ type: 'summary', protocolVersion: 2, passed: 1, total: 1 }, [ev]);
+    const result = await new ServerExecutionEngine(stub).runTests({ sourcePaths: ['./src'] }, () => {});
+    assert.strictEqual(result.tests[0].name, 'RunsLoop');
+    assert.deepStrictEqual(result.testEvents, [ev]);
+  });
+
+  test('not run, skipped and timed out are errored in result.tests', async () => {
+    const evs: any[] = [
+      { type: 'test', name: 'a', method: 'A', status: 'error', notRun: true },
+      { type: 'test', name: 'b', method: 'B', status: 'skipped', skipped: true },
+      { type: 'test', name: 'c', method: 'C', status: 'error', notRun: true, clock: 'cpu' },
+    ];
+    const stub = new StubProcess({ type: 'summary', protocolVersion: 2 }, evs);
+    const result = await new ServerExecutionEngine(stub).runTests({ sourcePaths: ['./src'] }, () => {});
+    assert.deepStrictEqual(result.tests.map(t => t.status), ['errored', 'errored', 'errored']);
+  });
+
+  test('the summary keeps notRun, skipped and flagged', async () => {
+    const stub = new StubProcess({
+      type: 'summary', protocolVersion: 2, exitCode: 7,
+      passed: 3, failed: 0, errors: 2, notRun: 2, skipped: 1, flagged: 1, total: 6,
+    });
+    const result = await new ServerExecutionEngine(stub).runTests({ sourcePaths: ['./src'] });
+    assert.deepStrictEqual(result.summary, { passed: 3, failed: 0, errors: 2, total: 6, notRun: 2, skipped: 1, flagged: 1 });
+    assert.strictEqual(result.exitCode, 7);
   });
 
   test('onTest callback fires per streaming test event', async () => {
@@ -110,18 +233,15 @@ suite('ServerExecutionEngine v2 passthrough', () => {
     assert.deepStrictEqual(result.coverage, []);
   });
 
-  test('v1 fallback: response without type still maps tests', async () => {
-    const v1Response = {
-      tests: [{ name: 'X', status: 'pass', durationMs: 5, alSourceLine: 12 }],
+  test('an answer without a summary line is a failure, not a v1 result', async () => {
+    const stub = new StubProcess({
+      tests: [{ name: 'X', status: 'pass', durationMs: 5 }],
       passed: 1, failed: 0, errors: 0, total: 1, exitCode: 0,
-    };
-    const stub = new StubProcess(v1Response);
-    const engine = new ServerExecutionEngine(stub);
-    const result = await engine.runTests({ sourcePaths: ['./src'] });
-    assert.strictEqual(result.tests.length, 1);
-    assert.strictEqual(result.tests[0].name, 'X');
-    assert.strictEqual(result.tests[0].alSourceLine, 12);
-    assert.strictEqual(result.protocolVersion, undefined);
+    });
+    const result = await new ServerExecutionEngine(stub).runTests({ sourcePaths: ['./src'] });
+    assert.deepStrictEqual(result.tests, []);
+    assert.strictEqual(result.exitCode, 1);
+    assert.ok(result.stderrOutput[0].includes('without a summary'));
   });
 
   test('v2 test event populates v2 fields on TestResult', async () => {
@@ -188,17 +308,14 @@ suite('ServerExecutionEngine v2 passthrough', () => {
       sourcePaths: ['./src'],
       iterationTracking: true,
       coverage: true,
-      cobertura: true,
-      testFilter: { codeunitNames: ['CalcTest'], procNames: ['Foo'] },
     });
+    // v3 refuses a request with a field it does not know, so this is the whole payload.
     assert.deepStrictEqual(stub.lastPayload, {
       command: 'runtests',
       sourcePaths: ['./src'],
       captureValues: true,           // default
       iterationTracking: true,
       coverage: true,
-      cobertura: true,
-      testFilter: { codeunitNames: ['CalcTest'], procNames: ['Foo'] },
     });
   });
 
