@@ -15,7 +15,7 @@ suite('AlchemistDebugAdapterFactory', () => {
 
   function factoryWith(runnerPath: string | Error) {
     return new AlchemistDebugAdapterFactory({
-      ensureInstalled: async () => {
+      locate: async () => {
         if (runnerPath instanceof Error) throw runnerPath;
         return runnerPath;
       },

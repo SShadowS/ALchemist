@@ -16,6 +16,8 @@ class MockChildProcess extends EventEmitter {
     this.stdin = new Writable({
       write(chunk: any, _enc: any, cb: any) {
         self.emitted.push(chunk.toString());
+        // The real server exits by itself after `shutdown`.
+        if (chunk.toString().includes('"shutdown"')) { setImmediate(() => self.emit('exit', 0, null)); }
         cb();
       }
     });

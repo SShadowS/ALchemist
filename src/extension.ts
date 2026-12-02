@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
-import { AlRunnerManager, MIN_AL_RUNNER_VERSION } from './runner/alRunnerManager';
+import { RunnerLocator, MIN_AL_RUNNER_VERSION, INSTALL_GUIDE_URL } from './runner/runnerLocator';
 import { ServerProcess } from './execution/serverProcess';
 import { ServerExecutionEngine } from './execution/serverExecutionEngine';
 import { ExecutionEngine } from './execution/executionEngine';
@@ -94,7 +94,7 @@ export function shouldLogMissingStatementTable(
   return !stats.statementsAvailable && stats.captureCount > 0;
 }
 
-let runnerManager: AlRunnerManager;
+let runnerManager: RunnerLocator;
 let serverProcess: ServerProcess | undefined;
 let executionEngine: ExecutionEngine | undefined;
 let executionEngineReady: Promise<void> = Promise.resolve();
@@ -155,7 +155,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
 
   try {
     // Initialize runtime infra first
-    runnerManager = new AlRunnerManager();
+    runnerManager = new RunnerLocator(() =>
+      vscode.workspace.getConfiguration('alchemist').get<string>('alRunnerPath', '')
+      || process.env.ALCHEMIST_RUNNER_PATH
+      || '');
     decorationManager = new DecorationManager(context.extensionPath);
     const extVersion = (context.extension?.packageJSON?.version as string | undefined) ?? 'unknown';
     outputChannel = new AlchemistOutputChannel(extVersion);
@@ -203,24 +206,17 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
 
   // Ensure AL.Runner is available (non-blocking — don't delay command registration).
   // Chain ServerProcess + engine construction once the runner path is known.
-  executionEngineReady = runnerManager.ensureInstalled()
+  executionEngineReady = runnerManager.locate()
     .then((runnerPath) => {
-      // Plan E3 Group A: AL.Runner emits source paths via Path.GetFullPath
-      // (absolute, fwd-slash) regardless of cwd. The v0.5.4 cwd pin we
-      // used as a workaround for Path.GetRelativePath emission is no
-      // longer needed — the wire format is cwd-independent. ServerProcess
-      // still accepts a cwd option for diagnostic scenarios but the
-      // happy path inherits whatever cwd the extension host has.
       serverProcess = new ServerProcess({ runnerPath });
       executionEngine = new ServerExecutionEngine(serverProcess);
     })
     .catch((err) => {
-      console.error('ALchemist: failed to ensure AL.Runner:', err);
-      // Will show error when user tries to run via withEngine()
+      console.error('ALchemist: no usable AL Runner:', err);
+      void vscode.window.showErrorMessage(err.message, 'Open install guide').then((action) => {
+        if (action) { void vscode.env.openExternal(vscode.Uri.parse(INSTALL_GUIDE_URL)); }
+      });
     });
-
-  // Check for updates (non-blocking)
-  void runnerManager.checkForUpdates();
 
   // Initial populate of Test Explorer
   await testController.refreshTestsFromModel(workspaceModel);

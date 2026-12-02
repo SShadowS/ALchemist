@@ -18,6 +18,8 @@ class MockChildProcess extends EventEmitter {
   stdin: any;
   pid = 5678;
   killed = false;
+  /** Set to model a hung server that never answers `shutdown`. */
+  ignoreShutdown = false;
 
   constructor() {
     super();
@@ -25,6 +27,10 @@ class MockChildProcess extends EventEmitter {
     this.stdin = new Writable({
       write(chunk: any, _enc: any, cb: any) {
         self.emitted.push(chunk.toString());
+        // The real server exits by itself after `shutdown`.
+        if (!self.ignoreShutdown && chunk.toString().includes('"shutdown"')) {
+          setImmediate(() => self.emit('exit', 0, null));
+        }
         cb();
       }
     });
@@ -32,6 +38,14 @@ class MockChildProcess extends EventEmitter {
 
   kill(_sig?: NodeJS.Signals) { this.killed = true; this.emit('exit', 0, null); }
   pushStdout(line: string) { this.stdout.push(line + '\n'); }
+}
+
+/** Sends ready, then runs `respond` once the request is on stdin: a line pushed earlier is dropped. */
+function whenRequestSent(proc: MockChildProcess, respond: () => void): void {
+  setImmediate(() => proc.pushStdout('{"ready":true}'));
+  const timer = setInterval(() => {
+    if (proc.emitted.length > 0) { clearInterval(timer); respond(); }
+  }, 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -384,5 +398,72 @@ suite('ServerProcess — streaming + cancel + v1 fallback', () => {
     assert.strictEqual(spawner.callCount, 1, 'must NOT respawn after a streamed mid-stream crash');
 
     await sp.dispose();
+  });
+
+  // --- AL Runner v3 transport ---
+
+  test('spawns `serve` by default', async () => {
+    const sp = new ServerProcess({ runnerPath: 'al-runner', spawner });
+    whenRequestSent(proc, () => proc.pushStdout('{"type":"summary","protocolVersion":2}'));
+    await sp.send({ command: 'runtests' });
+    assert.deepStrictEqual(spawner.firstCall.args[1], ['serve']);
+    await sp.dispose();
+  });
+
+  test('a line with an unknown type is an event, not the answer', async () => {
+    const sp = new ServerProcess({ runnerPath: 'al-runner', spawner });
+    const events: any[] = [];
+    whenRequestSent(proc, () => {
+      proc.pushStdout('{"type":"started","codeunit":50301,"test":"RunsLoop"}');
+      proc.pushStdout('{"type":"entrySummary","entry":0}');
+      proc.pushStdout('{"type":"summary","protocolVersion":2,"total":0}');
+    });
+    const result = await sp.send({ command: 'runtests' }, e => events.push(e));
+    assert.strictEqual(result.type, 'summary');
+    assert.deepStrictEqual(events.map(e => e.type), ['started', 'entrySummary']);
+    await sp.dispose();
+  });
+
+  test('a cancel ack during a run does not answer the run; the cancelled summary does', async () => {
+    const sp = new ServerProcess({ runnerPath: 'al-runner', spawner });
+    whenRequestSent(proc, () => {
+      proc.pushStdout('{"type":"ack","command":"cancel","noop":false}');
+      proc.pushStdout('{"type":"summary","protocolVersion":2,"cancelled":true,"exitCode":130}');
+    });
+    const result = await sp.send({ command: 'runtests' });
+    assert.strictEqual(result.type, 'summary');
+    assert.strictEqual(result.cancelled, true);
+    await sp.dispose();
+  });
+
+  test('an untyped error line answers the request', async () => {
+    const sp = new ServerProcess({ runnerPath: 'al-runner', spawner });
+    whenRequestSent(proc, () => {
+      proc.pushStdout('{"error":"unknown field `cobertura` for runTests"}');
+    });
+    const result = await sp.send({ command: 'runtests' });
+    assert.match(result.error, /unknown field/);
+    await sp.dispose();
+  });
+
+  test('dispose lets the server exit on shutdown without killing it', async () => {
+    const sp = new ServerProcess({ runnerPath: 'al-runner', spawner });
+    whenRequestSent(proc, () => {
+      proc.pushStdout('{"type":"summary","protocolVersion":2}');
+    });
+    await sp.send({ command: 'runtests' });
+    await sp.dispose();
+    assert.strictEqual(proc.killed, false, 'a kill would lose the compile cache write on Windows');
+  });
+
+  test('dispose kills a server that does not exit in time', async () => {
+    proc.ignoreShutdown = true;
+    const sp = new ServerProcess({ runnerPath: 'al-runner', spawner, shutdownTimeoutMs: 20 });
+    whenRequestSent(proc, () => {
+      proc.pushStdout('{"type":"summary","protocolVersion":2}');
+    });
+    await sp.send({ command: 'runtests' });
+    await sp.dispose();
+    assert.strictEqual(proc.killed, true);
   });
 });

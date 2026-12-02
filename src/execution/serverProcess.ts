@@ -1,5 +1,5 @@
 import * as cp from 'child_process';
-import { isProtocolV2Line, ProtocolLine } from './protocolV2Types';
+import { ProtocolLine } from './protocolV2Types';
 
 export type ServerSpawner = (
   runnerPath: string,
@@ -123,7 +123,9 @@ export class ServerProcess {
   }
 
   private spawnProcess(): void {
-    const args = this.opts.args ?? ['--server'];
+    const args = this.opts.args ?? ['serve'];
+    // v3 prints a stderr note when another al-runner is on PATH; nobody reads it here.
+    process.env.ALRUNNER_NO_PATH_NOTE ??= '1';
     const spawner: ServerSpawner = this.opts.spawner ?? (cp.spawn as any);
     const spawnOpts = this.opts.cwd ? { cwd: this.opts.cwd } : undefined;
     // spawner may throw (e.g. spawn ENOENT)
@@ -198,20 +200,18 @@ export class ServerProcess {
 
   private routeLine(obj: any): void {
     const req = this.inFlight!;
-    if (isProtocolV2Line(obj)) {
+    if (obj && typeof obj.type === 'string') {
+      if (obj.type === 'ack') {
+        // `cancel` is answered at once; the run it stops still ends with its own summary.
+        if ((req.payload as { command?: string }).command !== 'cancel') { return; }
+      }
       if (obj.type === 'summary' || obj.type === 'ack') {
-        // Terminal line — resolve. The summary's `protocolVersion` field
-        // (if present) flows downstream as part of the resolved object;
-        // ServerExecutionEngine.runTests reads it from there and surfaces
-        // it on `ExecutionResult.protocolVersion`. No probe API is kept
-        // on ServerProcess — the resolved-payload path is the single
-        // source of truth.
         this.inFlight = undefined;
         req.resolve(obj);
         this.pump();
         return;
       }
-      // Non-terminal v2 line (test / progress) — fire onEvent, keep buffering.
+      // Any other typed line (test, started, entrySummary, ...) is an event.
       // Mark `streamed` BEFORE invoking the callback so handleExit/handleProcError
       // know not to respawn-retry even if onEvent throws.
       try {
@@ -225,7 +225,7 @@ export class ServerProcess {
       }
       return;
     }
-    // Not a v2 line. v1 fallback: a single-line response. Resolve directly.
+    // Untyped line: the `execute` answer or `{"error": ...}`.
     this.inFlight = undefined;
     req.resolve(obj);
     this.pump();
@@ -300,12 +300,8 @@ export class ServerProcess {
           try { this.proc?.kill('SIGKILL'); } catch { /* ignore */ }
           resolve();
         }, timeout);
-        // Register exit listener first, then send SIGTERM so mock's synchronous emit is caught.
+        // No signal before the timeout: the server exits by itself once its compile cache is written.
         this.proc!.once('exit', () => { clearTimeout(t); resolve(); });
-        // Send SIGTERM to encourage the process to exit after receiving the shutdown command.
-        // In tests the mock's kill() emits exit synchronously; in production this ensures
-        // the server terminates even if it ignores the JSON shutdown command.
-        try { this.proc!.kill('SIGTERM'); } catch { /* ignore — process may already be gone */ }
       });
     }
     for (const req of this.queue) {

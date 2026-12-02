@@ -6,7 +6,7 @@ export const ALCHEMIST_DEBUG_TYPE = 'alchemist';
 
 /** The subset of AlRunnerManager this factory needs, so tests can supply a stub. */
 interface RunnerResolver {
-  ensureInstalled(): Promise<string>;
+  locate(): Promise<string>;
 }
 
 /**
@@ -82,7 +82,7 @@ export class AlchemistDebugAdapterFactory implements vscode.DebugAdapterDescript
   ): Promise<vscode.DebugAdapterDescriptor> {
     let runnerPath: string;
     try {
-      runnerPath = await this.runnerManager.ensureInstalled();
+      runnerPath = await this.runnerManager.locate();
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       throw new Error(`ALchemist debug: AL.Runner is required to debug AL tests — ${detail}`, { cause: err });

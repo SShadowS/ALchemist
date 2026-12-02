@@ -269,12 +269,8 @@
         "alchemist.alRunnerPath": {
           "type": "string",
           "default": "",
-          "description": "Custom path to al-runner binary. Leave empty for auto-managed."
-        },
-        "alchemist.dotnetPath": {
-          "type": "string",
-          "default": "",
-          "description": "Custom path to dotnet SDK."
+          "scope": "machine",
+          "description": "Path to the AL Runner 3 binary (al-runner). Leave empty to use the first AL Runner 3 on PATH."
         },
         "alchemist.runOnSave": {
           "type": "boolean",
