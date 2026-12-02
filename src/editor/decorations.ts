@@ -296,7 +296,7 @@ export class DecorationManager {
 
     this.capturedValuesByTest.set(LEGACY_SCOPE_KEY, captured);
     stats.captureCount = captured.length;
-    if (captured.length > 0 && this.coverageModel !== undefined) {
+    if (config.get<boolean>('showCapturedValues', true) && captured.length > 0 && this.coverageModel !== undefined) {
       const inlineStats = this.applyInlineCapturedValues(editor, captured, this.coverageModel, workspacePath);
       stats.capturesForActiveFile = inlineStats.capturesForActiveFile;
       stats.coverageMatched = inlineStats.coverageMatched;

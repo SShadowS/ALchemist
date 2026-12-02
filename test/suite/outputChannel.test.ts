@@ -88,11 +88,10 @@ suite('AlchemistOutputChannel', () => {
       ],
     }), 'Scratch.al');
 
-    assert.strictEqual(channel.clearCalls, 1);
-    assert.ok(
-      channel.lines[0].startsWith('━━━ ALchemist v1.2.3 · protocol v2 '),
-      `unexpected header: ${channel.lines[0]}`,
-    );
+    assert.strictEqual(channel.clearCalls, 0);
+    assert.strictEqual(channel.lines[0], 'ALchemist v1.2.3 loaded');
+    assert.ok(channel.lines[1].startsWith('━━━ ALchemist v1.2.3 ━'), `unexpected header: ${channel.lines[1]}`);
+    assert.ok(!channel.lines.some(l => /protocol/i.test(l)), 'no protocol text anywhere');
     assert.ok(channel.lines.includes('  ▶ Scratch.al (scratch)'));
     assert.ok(channel.lines.includes('  ⏱ 37ms'));
 
@@ -111,11 +110,29 @@ suite('AlchemistOutputChannel', () => {
     assert.ok(channel.lines.includes('  Coverage: 2/3 statements (66.7%)'));
     assert.strictEqual(channel.lines[channel.lines.length - 1], '━'.repeat(60));
 
-    assert.deepStrictEqual(
-      channel.showCalls,
-      [true],
-      'stderr should focus output under the default onlyOnFailure setting',
-    );
+    assert.deepStrictEqual(channel.showCalls, [], 'stderr output must not open the panel');
+  });
+
+  test('two results keep both blocks: the channel is never cleared', () => {
+    const output = new AlchemistOutputChannel('1.2.3');
+    const channel = lastOutputChannel();
+
+    output.displayResult(makeResult({ mode: 'test', durationMs: 11 }), 'First.al');
+    output.displayResult(makeResult({ mode: 'test', durationMs: 22 }), 'Second.al');
+
+    assert.strictEqual(channel.clearCalls, 0);
+    assert.ok(channel.lines.includes('  ▶ First.al (test)'));
+    assert.ok(channel.lines.includes('  ▶ Second.al (test)'));
+    assert.strictEqual(channel.lines.filter(l => l.startsWith('━━━ ALchemist v1.2.3 ')).length, 2);
+  });
+
+  test('a non-zero exit code does not open the panel', () => {
+    const output = new AlchemistOutputChannel('1.2.3');
+    const channel = lastOutputChannel();
+
+    output.displayResult(makeResult({ exitCode: 1 }), 'Scratch.al');
+
+    assert.deepStrictEqual(channel.showCalls, []);
   });
 
   test('displayResult formats passed, failed, and errored test results', () => {
@@ -173,7 +190,7 @@ suite('AlchemistOutputChannel', () => {
     assert.ok(channel.lines.includes('  ⚠ Crashes'));
     assert.ok(channel.lines.includes('    → Unexpected error'));
     assert.ok(channel.lines.includes('  Results: 1 passed, 1 failed'));
-    assert.deepStrictEqual(channel.showCalls, [true]);
+    assert.deepStrictEqual(channel.showCalls, [], 'a failing test must not open the panel');
   });
 
   test('appendLine and show delegate to the underlying channel', () => {
@@ -187,33 +204,5 @@ suite('AlchemistOutputChannel', () => {
 
     assert.strictEqual(channel.lines[channel.lines.length - 1], 'manual diagnostic');
     assert.deepStrictEqual(channel.showCalls, [true]);
-  });
-
-  test('respects always and never output-focus settings', () => {
-    const originalGetConfiguration = vscode.workspace.getConfiguration;
-    try {
-      (vscode.workspace as any).getConfiguration = () => ({
-        get: () => 'always',
-      });
-
-      const alwaysOutput = new AlchemistOutputChannel('1.0.0');
-      const alwaysChannel = lastOutputChannel();
-      alwaysOutput.displayResult(makeResult(), 'Passed.al');
-      assert.deepStrictEqual(alwaysChannel.showCalls, [true]);
-
-      (vscode.workspace as any).getConfiguration = () => ({
-        get: () => 'never',
-      });
-
-      const neverOutput = new AlchemistOutputChannel('1.0.0');
-      const neverChannel = lastOutputChannel();
-      neverOutput.displayResult(makeResult({
-        exitCode: 1,
-        stderrOutput: ['failed'],
-      }), 'Failed.al');
-      assert.deepStrictEqual(neverChannel.showCalls, []);
-    } finally {
-      (vscode.workspace as any).getConfiguration = originalGetConfiguration;
-    }
   });
 });

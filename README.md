@@ -103,7 +103,6 @@ ALchemist starts `al-runner debug --stdio`. Breakpoints, pause, `Step Over`, `St
 | `alchemist.alRunnerPath` | `""` | Path to the AL Runner 3 binary. Empty: the first AL Runner 3 on PATH. |
 | `alchemist.runOnSave` | `true` | Execute automatically on file save. |
 | `alchemist.testRunOnSave` | `"current"` | `current`: the tests the change can affect. `all`: every test in every app. `off`: none. |
-| `alchemist.showOutputOnError` | `"onlyOnFailure"` | When to focus the output panel: `always`, `never`, `onlyOnFailure`. |
 | `alchemist.showInlineMessages` | `true` | Show `Message()`/`Error()` output inline in the editor. |
 | `alchemist.showGutterCoverage` | `true` | Show coverage gutter indicators. |
 | `alchemist.showHitCounts` | `true` | Show `×N` after lines that ran more than once. |
@@ -125,7 +124,7 @@ ALchemist starts `al-runner debug --stdio`. Breakpoints, pause, `Step Over`, `St
 | ALchemist: Delete Scratch File | | Delete the active scratch file |
 | ALchemist: Save Scratch As... | | Save scratch file to workspace |
 | ALchemist: Stop Run | | Stop after the current test |
-| ALchemist: Show Output | | Focus the ALchemist output panel |
+| ALchemist: Show Output | | Open the ALchemist output panel. It never opens on its own |
 | ALchemist: Next Iteration | `Ctrl+Shift+A →` | Step to next loop iteration |
 | ALchemist: Previous Iteration | `Ctrl+Shift+A ←` | Step to previous loop iteration |
 | ALchemist: First Iteration | `Ctrl+Shift+A Home` | Jump to first iteration |

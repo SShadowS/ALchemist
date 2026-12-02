@@ -120,7 +120,7 @@ export class AlchemistTestController {
   }
 
   constructor(
-    private readonly getEngine: () => ExecutionEngine | undefined,
+    private readonly getEngine: () => ExecutionEngine | undefined | Promise<ExecutionEngine | undefined>,
     private readonly model?: WorkspaceModel,
     private readonly onResult?: (result: ExecutionResult) => void,
   ) {
@@ -299,11 +299,9 @@ export class AlchemistTestController {
     token: vscode.CancellationToken,
     opts: { affectedOnly?: boolean } = {},
   ): Promise<void> {
-    const engine = this.getEngine();
-    if (!engine) {
-      vscode.window.showErrorMessage('ALchemist: AL Runner is not ready yet');
-      return;
-    }
+    // Waits for the runner lookup. With no runner the status bar already says so.
+    const engine = await this.getEngine();
+    if (!engine) { return; }
 
     const run = this.controller.createTestRun(request);
 
@@ -513,12 +511,7 @@ export class AlchemistTestController {
    *   weren't carried (i.e. v1 server, or future v2 protocol regression)
    */
   private applyFinalResult(run: vscode.TestRun, result: ExecutionResult): void {
-    // I3: v2 native coverage path. We pass each FileCoverage straight
-    // through to VS Code's gutter renderer via run.addCoverage. The
-    // legacy v1 path populates `result.coverage` (cobertura-derived) and
-    // is still rendered by the custom DecorationManager that
-    // extension.ts wires up via setDecorationManager — Task 9 retires
-    // that custom path once protocol v2 is the default everywhere.
+    // Each FileCoverage goes straight to VS Code's own coverage view.
     if (result.coverageV2 && typeof (run as unknown as { addCoverage?: (fc: vscode.FileCoverage) => void }).addCoverage === 'function') {
       const fcs = toVsCodeCoverage(result.coverageV2);
       for (const fc of fcs) {

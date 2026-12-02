@@ -47,8 +47,10 @@ export function isProjectAware(fileContent: string): boolean {
   return PROJECT_DIRECTIVE_REGEX.test(firstLine.trim());
 }
 
-export function isScratchFile(filePath: string): boolean {
-  return filePath.includes(SCRATCH_DIR_NAME);
+/** True when `filePath` lies inside `scratchDir`; the directory itself does not count. */
+export function isScratchFile(filePath: string, scratchDir: string): boolean {
+  const relative = path.relative(scratchDir, filePath);
+  return relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative);
 }
 
 const SCRATCH_BUNDLE_NAME_REGEX = /^scratch(\d+)$/;
@@ -170,7 +172,7 @@ export class ScratchManager {
 
   async deleteScratchFile(): Promise<void> {
     const editor = vscode.window.activeTextEditor;
-    if (!editor || !isScratchFile(editor.document.uri.fsPath)) {
+    if (!editor || !isScratchFile(editor.document.uri.fsPath, this.scratchDir)) {
       vscode.window.showWarningMessage('No active scratch file to delete.');
       return;
     }
@@ -187,11 +189,8 @@ export class ScratchManager {
   /** Remove a scratch file's bundle directory, but only if it is now empty and genuinely inside scratchDir. */
   private removeEmptyBundleDir(scratchFilePath: string): void {
     const bundleDir = getScratchBundleDir(scratchFilePath);
-    const relativeToScratchDir = path.relative(this.scratchDir, bundleDir);
     // Never remove scratchDir itself, and never step outside it.
-    if (relativeToScratchDir === '' || relativeToScratchDir.startsWith('..') || path.isAbsolute(relativeToScratchDir)) {
-      return;
-    }
+    if (!isScratchFile(bundleDir, this.scratchDir)) { return; }
     if (!fs.existsSync(bundleDir)) return;
     if (fs.readdirSync(bundleDir).length === 0) {
       fs.rmdirSync(bundleDir);
@@ -200,7 +199,7 @@ export class ScratchManager {
 
   async saveScratchAs(): Promise<void> {
     const editor = vscode.window.activeTextEditor;
-    if (!editor || !isScratchFile(editor.document.uri.fsPath)) {
+    if (!editor || !isScratchFile(editor.document.uri.fsPath, this.scratchDir)) {
       vscode.window.showWarningMessage('No active scratch file to save.');
       return;
     }

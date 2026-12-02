@@ -33,100 +33,79 @@ function makeTestResult(overrides: Partial<ExecutionResult> = {}): ExecutionResu
   };
 }
 
-suite('StatusBarManager — tooltip composition', () => {
-  test('setIdle composes base + v1 protocol line', () => {
+suite('StatusBarManager tooltip', () => {
+  const noProtocol = (sb: StatusBarManager, when: string) => {
+    const { tooltip } = getMainItem(sb);
+    assert.ok(tooltip, `tooltip must be set ${when}`);
+    assert.ok(!/protocol/i.test(tooltip), `no protocol text ${when}; got: ${tooltip}`);
+  };
+
+  test('never mentions a protocol: idle, running, after a result', () => {
     const sb = new StatusBarManager();
     try {
+      noProtocol(sb, 'when idle');
+      sb.setRunning('test');
+      noProtocol(sb, 'when running tests');
+      sb.setRunning('scratch-standalone');
+      noProtocol(sb, 'when running scratch');
+      sb.setResult(makeTestResult({ protocolVersion: 2 }));
+      noProtocol(sb, 'after a test result');
+      sb.setResult(makeTestResult({ mode: 'scratch' }));
+      noProtocol(sb, 'after a scratch result');
+      sb.setResult(makeTestResult({ mode: 'scratch', exitCode: 1 }));
+      noProtocol(sb, 'after a failed scratch result');
       sb.setIdle();
-      const { tooltip } = getMainItem(sb);
-      assert.ok(tooltip, 'tooltip must be set');
-      // Base portion
-      assert.ok(tooltip.includes('ALchemist — Ready') || tooltip.includes('ALchemist — Ready'),
-        `expected base text "ALchemist — Ready" in tooltip; got: ${tooltip}`);
-      // Default protocol line is v1 (no version reported yet)
-      assert.ok(tooltip.includes('AL.Runner protocol v1'),
-        `expected v1 protocol line; got: ${tooltip}`);
+      noProtocol(sb, 'when idle again');
     } finally {
       sb.dispose();
     }
   });
 
-  test('setProtocolVersion(2) preserves base tooltip and updates protocol line', () => {
+  test('a test result keeps its duration and coverage in the tooltip', () => {
     const sb = new StatusBarManager();
     try {
       sb.setResult(makeTestResult({ durationMs: 123 }));
-      sb.setProtocolVersion(2);
       const { tooltip } = getMainItem(sb);
-      assert.ok(tooltip, 'tooltip must be set');
-      // Base survives
-      assert.ok(tooltip.includes('123ms'),
-        `expected base text containing 123ms; got: ${tooltip}`);
-      assert.ok(tooltip.includes('Coverage:'),
-        `expected base text containing Coverage:; got: ${tooltip}`);
-      // Protocol line is v2
-      assert.ok(tooltip.includes('AL.Runner protocol v2'),
-        `expected v2 protocol line; got: ${tooltip}`);
-      assert.ok(!tooltip.includes('protocol v1'),
-        `should not show v1 line when v2 is set; got: ${tooltip}`);
+      assert.ok(tooltip!.includes('123ms'), `got: ${tooltip}`);
+      assert.ok(tooltip!.includes('Coverage:'), `got: ${tooltip}`);
     } finally {
       sb.dispose();
     }
   });
 
-  test('setProtocolVersion(undefined) shows v1 (upgrade) line', () => {
+  test('setRunnerMissing shows the warning and the reason as tooltip', () => {
     const sb = new StatusBarManager();
     try {
-      sb.setIdle();
-      sb.setProtocolVersion(undefined);
-      const { tooltip } = getMainItem(sb);
-      assert.ok(tooltip!.includes('AL.Runner protocol v1 (upgrade for live updates)'),
-        `expected v1 upgrade-hint line; got: ${tooltip}`);
+      sb.setRunnerMissing('No AL Runner 3 was found on PATH.');
+      const item = getMainItem(sb);
+      assert.strictEqual(item.text, '$(warning) AL Runner missing');
+      assert.strictEqual(item.tooltip, 'No AL Runner 3 was found on PATH.');
     } finally {
       sb.dispose();
     }
   });
 
-  test('subsequent setBaseTooltip-driven mutations preserve v2 protocol line', () => {
-    // Regression: the previous fragile `tooltip.includes('protocol')` heuristic
-    // could lose the protocol line on a second base-tooltip mutation. The
-    // refactored composition holds `baseTooltip` separately, so multiple
-    // mutations should always render the protocol line exactly once.
+  test('a later setRunning replaces the runner-missing state', () => {
     const sb = new StatusBarManager();
     try {
-      sb.setProtocolVersion(2);
+      sb.setRunnerMissing('gone');
       sb.setRunning('test');
-      sb.setResult(makeTestResult({ durationMs: 50 }));
-      sb.setIdle();
-      const { tooltip } = getMainItem(sb);
-      assert.ok(tooltip!.includes('ALchemist — Ready') || tooltip!.includes('ALchemist — Ready'),
-        `final base should be Ready; got: ${tooltip}`);
-      // Exactly one occurrence of the protocol line.
-      const occurrences = (tooltip!.match(/AL\.Runner protocol v2/g) || []).length;
-      assert.strictEqual(occurrences, 1,
-        `expected exactly one v2 protocol line after multiple base mutations; got ${occurrences}: ${tooltip}`);
+      const item = getMainItem(sb);
+      assert.ok(!item.text.includes('AL Runner missing'), `got: ${item.text}`);
+      assert.notStrictEqual(item.tooltip, 'gone');
     } finally {
       sb.dispose();
     }
   });
 
-  test('protocol line never appears in base tooltip portion', () => {
-    // Sanity: verify the structural separation. Splitting on the newline
-    // should yield a base portion (no "protocol") and a protocol portion.
+  test('a later setResult replaces the runner-missing state', () => {
     const sb = new StatusBarManager();
     try {
-      sb.setProtocolVersion(2);
-      sb.setIdle();
-      const { tooltip } = getMainItem(sb);
-      const lines = (tooltip ?? '').split('\n');
-      assert.ok(lines.length >= 2, `expected multi-line tooltip; got: ${tooltip}`);
-      // The last line is the protocol line.
-      assert.ok(lines[lines.length - 1].startsWith('AL.Runner protocol'),
-        `last tooltip line should be protocol; got: ${tooltip}`);
-      // Earlier lines shouldn't carry the protocol marker.
-      for (let i = 0; i < lines.length - 1; i++) {
-        assert.ok(!lines[i].includes('AL.Runner protocol'),
-          `base tooltip line ${i} unexpectedly contains protocol marker; got: ${tooltip}`);
-      }
+      sb.setRunnerMissing('gone');
+      sb.setResult(makeTestResult());
+      const item = getMainItem(sb);
+      assert.ok(!item.text.includes('AL Runner missing'), `got: ${item.text}`);
+      assert.notStrictEqual(item.tooltip, 'gone');
     } finally {
       sb.dispose();
     }

@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
-import { RunnerLocator, MIN_AL_RUNNER_VERSION, INSTALL_GUIDE_URL } from './runner/runnerLocator';
+import { RunnerLocator, INSTALL_GUIDE_URL } from './runner/runnerLocator';
 import { ServerProcess } from './execution/serverProcess';
 import { ServerExecutionEngine } from './execution/serverExecutionEngine';
 import { ExecutionEngine } from './execution/executionEngine';
@@ -31,35 +31,6 @@ export function nothingAffectedNote(result: import('./runner/outputParser').Exec
 /** How long a stopped run may take to end before the runner is killed. */
 const STOP_GRACE_MS = 5000;
 
-/**
- * Decide whether the "file filter dropped all captures" diagnostic should
- * fire. It must only fire when a statement table actually existed and the
- * file filter genuinely dropped every capture — not when there was no table
- * to begin with (a v1 result, or v2 without AL.Runner >= 2.7.0's
- * `statements[]`). Without the `statementsAvailable` guard this misdiagnoses
- * "no table" as a file-filter failure and blames a filter that never ran.
- */
-export function shouldLogCaptureFilterDrop(
-  stats: Pick<import('./editor/decorations').RenderStats, 'statementsAvailable' | 'captureCount' | 'capturesForActiveFile'>,
-): boolean {
-  return stats.statementsAvailable && stats.captureCount > 0 && stats.capturesForActiveFile === 0;
-}
-
-/**
- * Decide whether the "no statement table" version-gate notice should fire.
- * Complementary to `shouldLogCaptureFilterDrop`: that one fires when a
- * statement table existed and the file filter dropped every capture; this
- * one fires when captures arrived but there was no statement table at all —
- * a runner older than `MIN_AL_RUNNER_VERSION`, or a v1 result. The two
- * conditions differ only in `statementsAvailable`, so they can never both
- * fire for the same run.
- */
-export function shouldLogMissingStatementTable(
-  stats: Pick<import('./editor/decorations').RenderStats, 'statementsAvailable' | 'captureCount'>,
-): boolean {
-  return !stats.statementsAvailable && stats.captureCount > 0;
-}
-
 let runnerManager: RunnerLocator;
 let serverProcess: ServerProcess | undefined;
 let executionEngine: ExecutionEngine | undefined;
@@ -77,17 +48,22 @@ let modelBinding: { dispose(): void } | undefined;
 let treeRefreshTimer: NodeJS.Timeout | undefined;
 let modelChangeUnsub: (() => void) | undefined;
 
-/**
- * Await engine readiness then invoke fn. Shows an error and returns undefined
- * when the engine is not available (runner failed to install).
- */
-async function withEngine<T>(fn: (engine: ExecutionEngine) => Promise<T>): Promise<T | undefined> {
+/** Why there is no engine, as the runner lookup put it. */
+let runnerMissingReason: string | undefined;
+
+/** The engine once the runner lookup has ended. With no runner: undefined, and the reason is shown unless `quiet`. */
+async function readyEngine(quiet = false): Promise<ExecutionEngine | undefined> {
   await executionEngineReady;
-  if (!executionEngine) {
-    vscode.window.showErrorMessage('ALchemist: AL Runner is not available');
-    return undefined;
+  if (!executionEngine && !quiet) {
+    vscode.window.showErrorMessage(runnerMissingReason ?? 'ALchemist: AL Runner is not available.');
   }
-  return fn(executionEngine);
+  return executionEngine;
+}
+
+/** Runs `fn` with the engine, or returns undefined when there is none. A save passes `quiet`. */
+async function withEngine<T>(fn: (engine: ExecutionEngine) => Promise<T>, quiet = false): Promise<T | undefined> {
+  const engine = await readyEngine(quiet);
+  return engine ? fn(engine) : undefined;
 }
 
 /**
@@ -137,7 +113,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
     modelBinding = bindWorkspaceModelToVsCode(workspaceModel, vscode);
 
     // testController uses a lazy getter so it can be constructed before the engine is ready
-    testController = new AlchemistTestController(() => executionEngine, workspaceModel, handleResult);
+    testController = new AlchemistTestController(() => readyEngine(true), workspaceModel, handleResult);
     testController.setDecorationManager(decorationManager);
   } catch (err: any) {
     console.error('ALchemist: failed to initialize components:', err);
@@ -154,6 +130,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
     })
     .catch((err) => {
       console.error('ALchemist: no usable AL Runner:', err);
+      runnerMissingReason = err.message;
+      statusBar.setRunnerMissing(err.message);
       void vscode.window.showErrorMessage(err.message, 'Open install guide').then((action) => {
         if (action) { void vscode.env.openExternal(vscode.Uri.parse(INSTALL_GUIDE_URL)); }
       });
@@ -168,27 +146,23 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
   });
 
   /** Runs the tests of the given apps through the Test Explorer's own run, so a save streams like a click. */
-  async function runViaController(appIds: string[], opts: { affectedOnly?: boolean } = {}): Promise<void> {
+  async function runViaController(appIds: string[], opts: { affectedOnly?: boolean; quiet?: boolean } = {}): Promise<void> {
     if (!testController || appIds.length === 0) { return; }
-    await executionEngineReady;
-    if (!executionEngine) {
-      vscode.window.showErrorMessage('ALchemist: AL Runner is not available');
-      return;
-    }
+    if (!(await readyEngine(opts.quiet))) { return; }
     // An app the tree does not show yet leaves `include` empty: that runs every app, which is safer than none.
     const appItems = appIds.map(id => testController.getAppTestItem(id)).filter((i): i is vscode.TestItem => !!i);
     const request = new vscode.TestRunRequest(appItems.length > 0 ? appItems : undefined);
     statusBar.setRunning('test');
     const cts = new vscode.CancellationTokenSource();
     try {
-      await testController.runTestsForRequest(request, cts.token, opts);
+      await testController.runTestsForRequest(request, cts.token, { affectedOnly: opts.affectedOnly });
     } finally {
       cts.dispose();
     }
   }
 
   /** Runs a scratch file, alone or against the app a project-aware scratch file names. */
-  async function runScratch(filePath: string, content: string): Promise<void> {
+  async function runScratch(filePath: string, content: string, quiet = false): Promise<void> {
     let app: import('./workspace/types').AlApp | undefined;
     if (isProjectAware(content)) {
       const settingAppId = vscode.workspace.getConfiguration('alchemist').get<string>('scratchProjectAppId', '');
@@ -206,9 +180,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
         app = pick.app;
       }
     }
-    statusBar.setRunning(app ? 'scratch-project' : 'scratch-standalone');
     const sourcePaths = prepareScratchApp(filePath, app);
-    const result = await withEngine(eng => eng.executeScratch({ sourcePaths, captureValues: true, iterationTracking: true }));
+    const result = await withEngine(eng => {
+      statusBar.setRunning(app ? 'scratch-project' : 'scratch-standalone');
+      return eng.executeScratch({ sourcePaths, captureValues: true, iterationTracking: true });
+    }, quiet);
     if (result) { handleResult(result); }
   }
 
@@ -224,18 +200,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
     }
     statusBar.setResult(result);
 
-    // Surface protocol version on the status bar tooltip.
-    if (typeof result.protocolVersion === 'number') {
-      statusBar.setProtocolVersion(result.protocolVersion);
-    } else {
-      // result.protocolVersion is undefined for v1 servers or scratch executes.
-      // Don't downgrade the tooltip on every scratch run — only set v1 if explicit.
-      // Heuristic: only update if mode === 'test' (a runtests just completed).
-      if (result.mode === 'test') {
-        statusBar.setProtocolVersion(undefined);
-      }
-    }
-
     const activeFile = vscode.window.activeTextEditor?.document.fileName || 'unknown';
     outputChannel.displayResult(result, path.basename(activeFile));
 
@@ -246,29 +210,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
     if (editor) {
       const containingApp = workspaceModel.getAppContaining(editor.document.uri.fsPath);
       const wsPath = containingApp?.path ?? path.dirname(editor.document.uri.fsPath);
-      const renderStats = decorationManager.applyResults(editor, result, wsPath);
+      decorationManager.applyResults(editor, result, wsPath);
       resultAppId = containingApp?.id;
-      // Diagnostic: surface the render seam to the output channel so users
-      // (and us) can see at a glance whether captures arrived, whether the
-      // file filter matched, whether coverage joined, and how many ranges
-      // were actually painted. Each of those is a place a regression has
-      // bitten before.
-      outputChannel.appendLine(
-        `  Inline: ${renderStats.captureCount} captures → ${renderStats.capturesForActiveFile} for ${path.basename(renderStats.filePath)}` +
-        ` · coverageMatched=${renderStats.coverageMatched}` +
-        ` · painted=${renderStats.inlineDecorationsPainted}`,
-      );
-      if (shouldLogCaptureFilterDrop(renderStats)) {
-        outputChannel.appendLine(`    file filter dropped all. editor=${renderStats.filePath}`);
-        outputChannel.appendLine(`    workspacePath=${renderStats.workspacePath}`);
-        outputChannel.appendLine(`    sample sourceFile=${renderStats.sampleCaptureSourceFile ?? '<undefined>'}`);
-      } else if (shouldLogMissingStatementTable(renderStats)) {
-        outputChannel.appendLine(
-          `    AL.Runner sent no statement table — inline values and hit counts require ${MIN_AL_RUNNER_VERSION} or newer.`,
-        );
-      }
-    } else {
-      outputChannel.appendLine('  Inline: skipped (no active editor at result time)');
     }
 
     // resultAppId is best-effort: it's the app owning the active editor's
@@ -331,14 +274,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
 
       const filePath = doc.uri.fsPath;
 
-      if (isScratchFile(filePath)) {
-        await runScratch(filePath, doc.getText());
+      if (isScratchFile(filePath, scratchManager.getScratchDir())) {
+        await runScratch(filePath, doc.getText(), true);
       } else {
         // 'current': the runner works out which tests the change affects. 'all': every test, every time.
         const scope = config.get<SaveScope>('testRunOnSave', 'current');
         const plans = planSaveRuns(filePath, workspaceModel, scope);
         // The controller hands each app's result to handleResult.
-        await runViaController(plans.map(p => p.appId), { affectedOnly: scope === 'current' });
+        await runViaController(plans.map(p => p.appId), { affectedOnly: scope === 'current', quiet: true });
       }
     })
   );
@@ -384,15 +327,17 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
 
       const filePath = editor.document.uri.fsPath;
 
-      if (isScratchFile(filePath)) {
+      if (isScratchFile(filePath, scratchManager.getScratchDir())) {
         await runScratch(filePath, editor.document.getText());
       } else {
         const owningApp = workspaceModel.getAppContaining(filePath);
         if (owningApp) {
           const depPaths = workspaceModel.getDependencies(owningApp.id).map(a => a.path);
           const sourcePaths = depPaths.length > 0 ? depPaths : [owningApp.path];
-          statusBar.setRunning('test');
-          const result = await withEngine(eng => eng.runTests({ sourcePaths, captureValues: true, iterationTracking: true, coverage: true }));
+          const result = await withEngine(eng => {
+            statusBar.setRunning('test');
+            return eng.runTests({ sourcePaths, captureValues: true, iterationTracking: true, coverage: true });
+          });
           if (result) handleResult(result);
         }
       }
@@ -416,7 +361,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
       iterationStore.clear();
       vscode.commands.executeCommand('setContext', 'alchemist.hasIterationData', false);
       statusBar.hideIterationStepper();
-      statusBar.setIdle();
+      if (!runnerMissingReason) { statusBar.setIdle(); }
     }),
     vscode.commands.registerCommand('alchemist.showOutput', () => {
       outputChannel.show();

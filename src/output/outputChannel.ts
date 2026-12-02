@@ -16,12 +16,7 @@ export class AlchemistOutputChannel {
   }
 
   displayResult(result: ExecutionResult, fileName: string): void {
-    this.channel.clear();
-
-    const protoLabel = typeof result.protocolVersion === 'number'
-      ? ` \u00b7 protocol v${result.protocolVersion}`
-      : '';
-    const header = `\u2501\u2501\u2501 ALchemist v${this.version}${protoLabel} `;
+    const header = `\u2501\u2501\u2501 ALchemist v${this.version} `;
     const padding = '\u2501'.repeat(Math.max(3, 60 - header.length));
     this.channel.appendLine(header + padding);
 
@@ -48,21 +43,6 @@ export class AlchemistOutputChannel {
 
     const footer = '━'.repeat(60);
     this.channel.appendLine(footer);
-
-    // Auto-focus based on settings
-    const config = vscode.workspace.getConfiguration('alchemist');
-    const showOnError = config.get<string>('showOutputOnError', 'onlyOnFailure');
-
-    if (showOnError === 'always') {
-      this.channel.show(true);
-    } else if (showOnError === 'onlyOnFailure') {
-      const hasFailures = result.tests.some((t) => t.status !== 'passed')
-        || result.stderrOutput.length > 0
-        || result.exitCode !== 0;
-      if (hasFailures) {
-        this.channel.show(true);
-      }
-    }
   }
 
   appendLine(message: string): void {

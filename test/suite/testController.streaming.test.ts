@@ -1064,6 +1064,46 @@ suite('AlchemistTestController — selection and affected runs', () => {
     assert.strictEqual(mockController.__lastTestRun.coverageCalls.length, 0);
   });
 
+  test('a run waits for an engine that is still being located', async () => {
+    const engine = new StubEngine();
+    const model = new WorkspaceModel([path.join(FIX, 'multi-app')]);
+    await model.scan();
+    let ready!: (e: ExecutionEngine) => void;
+    const controller = new AlchemistTestController(() => new Promise<ExecutionEngine>(r => { ready = r; }), model);
+    await controller.refreshTestsFromModel(model);
+    const mockController = (controller as any).controller;
+
+    const running = mockController.__lastRunProfile.runHandler(new vscode.TestRunRequest(), token());
+    await new Promise(r => setImmediate(r));
+    assert.strictEqual(engine.callCount, 0, 'nothing runs before the engine is there');
+    assert.strictEqual(mockController.__lastTestRun, undefined, 'no TestRun before the engine is there');
+
+    ready(engine);
+    await running;
+    assert.ok(engine.callCount > 0, 'the run starts once the engine resolves');
+    assert.strictEqual(mockController.__lastTestRun.ended, true);
+  });
+
+  for (const [label, getEngine] of [
+    ['a promise of undefined', async () => undefined],
+    ['undefined', () => undefined],
+  ] as const) {
+    test(`with no runner (${label}) a run is silent and creates no TestRun`, async () => {
+      const errors: string[] = [];
+      const original = vscode.window.showErrorMessage;
+      (vscode.window as any).showErrorMessage = (m: string) => { errors.push(m); };
+      try {
+        const controller = new AlchemistTestController(getEngine);
+        const mockController = (controller as any).controller;
+        await mockController.__lastRunProfile.runHandler(new vscode.TestRunRequest(), token());
+        assert.deepStrictEqual(errors, []);
+        assert.strictEqual(mockController.__lastTestRun, undefined);
+      } finally {
+        (vscode.window as any).showErrorMessage = original;
+      }
+    });
+  }
+
   test('a run the runner reports as cancelled stops the loop over apps', async () => {
     const engine = new StubEngine([[]], [makeEmpty({ cancelled: true })]);
     const { mockController } = await makeController(engine);

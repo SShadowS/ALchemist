@@ -10,6 +10,7 @@ Planned as 1.0.0. ALchemist now runs on AL Runner 3 (the Rust rewrite) and nothi
 - `alchemist.dotnetPath` is gone. AL Runner 3 needs no .NET SDK.
 - A dependency you only have as a compiled `.app` without source cannot be run against. AL Runner 3 compiles dependencies from source.
 - The precision/fallback tier in the status bar is gone, with the tree-sitter index behind it. AL Runner now decides which tests a change affects.
+- `alchemist.showOutputOnError` is gone. The output panel never opens on its own; open it with `ALchemist: Show Output` or a click on the status bar.
 
 ### Added
 - Running a test, a codeunit or a selection from the Test Explorer runs only those tests, not the whole app.
@@ -25,6 +26,14 @@ Planned as 1.0.0. ALchemist now runs on AL Runner 3 (the Rust rewrite) and nothi
 - `Message()` output in scratch files is placed by statement, not by matching `Message(` in the source text.
 - "Run Wider Scope" is now "Run Every Test of This App and Its Dependents": a full run, affected or not.
 - No runtime npm dependencies are left (tree-sitter and the XML parser are gone), so the extension is smaller.
+- The output panel keeps every run of a session. It used to be cleared for each app, so a run over several apps showed only the last one.
+- With no usable AL Runner the status bar shows `AL Runner missing` with the reason as tooltip. A save no longer raises an error message each time, and a Test Explorer run waits for the runner lookup instead of reporting "not ready yet".
+- The status bar tooltip and the output header no longer name a protocol version, and the `Inline: ...` debug lines are gone from the output panel.
+
+### Fixed
+- `alchemist.showCapturedValues` now does what it says: set to `false`, no captured values are painted inline. It was never read before.
+- Clicks in the iteration table work: selecting a row, opening a nested loop, going back and "Show all". The panel's content security policy blocked the inline handlers they used.
+- A file is a scratch file only when it lies in ALchemist's scratch folder. A workspace path that merely contained `alchemist-scratch` used to be run as a scratch file.
 
 ### Known limits
 - No inline `Message()` output on test runs yet (aldevtools/BusinessCentral.AL.Runner#9984).

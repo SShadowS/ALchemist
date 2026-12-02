@@ -186,7 +186,18 @@ module.exports = {
     visibleTextEditors: [],
     createTextEditorDecorationType: (options) => new MockTextEditorDecorationType(options),
     createStatusBarItem: (alignment, priority) => new MockStatusBarItem(alignment, priority),
+    // `webview.__post(msg)` delivers a message as the page would.
+    createWebviewPanel: (viewType, title, _column, options) => {
+      const webview = {
+        html: '',
+        options,
+        __post: () => {},
+        onDidReceiveMessage: (cb) => { webview.__post = cb; return { dispose() {} }; },
+      };
+      return { viewType, title, webview, onDidDispose: () => ({ dispose() {} }), reveal() {}, dispose() {} };
+    },
   },
+  ViewColumn: { Beside: -2 },
   commands: {
     executeCommand: async () => {},
   },

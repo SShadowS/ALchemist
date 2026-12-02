@@ -145,13 +145,13 @@ export class IterationTablePanel {
       // Check for nested loops
       const nested = this.store.getNestedLoops(this.currentLoopId, i);
       const nestedCell = nested.length > 0
-        ? `<td><a href="#" aria-label="Drill into nested loop with ${nested[0].iterationCount} iterations" onclick="drillDown('${escapeHtml(nested[0].loopId)}'); return false;">\u25B6 ${nested[0].iterationCount} inner iterations</a></td>`
+        ? `<td><a href="#" aria-label="Drill into nested loop with ${nested[0].iterationCount} iterations" data-action="drillDown" data-loop-id="${escapeHtml(nested[0].loopId)}">\u25B6 ${nested[0].iterationCount} inner iterations</a></td>`
         : '<td></td>';
 
       const rowClass = isCurrent ? 'current' : '';
       const ariaCurrent = isCurrent ? ' aria-current="true"' : '';
 
-      rows.push(`<tr class="${rowClass}" tabindex="0"${ariaCurrent} data-iteration="${i}" data-loop-id="${escapeHtml(this.currentLoopId)}" onclick="selectRow(${i}, '${escapeHtml(this.currentLoopId)}')">
+      rows.push(`<tr class="${rowClass}" tabindex="0"${ariaCurrent} data-iteration="${i}" data-loop-id="${escapeHtml(this.currentLoopId)}">
         <td class="row-num">${isCurrent ? '\u25BA' : ''}${i}</td>
         ${varCells}
         ${msgCell}
@@ -169,7 +169,7 @@ export class IterationTablePanel {
     if (loop.parentLoopId) {
       try {
         const parent = this.store.getLoop(loop.parentLoopId);
-        breadcrumb = `<div class="breadcrumb"><a href="#" aria-label="Navigate back to outer loop at line ${parent.loopLine}" onclick="drillDown('${escapeHtml(loop.parentLoopId)}'); return false;"><span title="Back to outer loop">\u25C0</span> Back to outer loop (line ${parent.loopLine})</a> <span title="Current context">\u203A</span> iteration ${loop.parentIteration}</div>`;
+        breadcrumb = `<div class="breadcrumb"><a href="#" aria-label="Navigate back to outer loop at line ${parent.loopLine}" data-action="drillDown" data-loop-id="${escapeHtml(loop.parentLoopId)}"><span title="Back to outer loop">\u25C0</span> Back to outer loop (line ${parent.loopLine})</a> <span title="Current context">\u203A</span> iteration ${loop.parentIteration}</div>`;
       } catch {
         // Parent not found, skip breadcrumb
       }
@@ -178,7 +178,7 @@ export class IterationTablePanel {
     // Pagination footer
     let paginationHtml = '';
     if (isTruncated) {
-      paginationHtml = `<div class="pagination">Showing ${this.renderLimit} of ${loop.iterationCount} iterations. <a href="#" onclick="showAll(); return false;">Show all</a></div>`;
+      paginationHtml = `<div class="pagination">Showing ${this.renderLimit} of ${loop.iterationCount} iterations. <a href="#" data-action="showAll">Show all</a></div>`;
     }
 
     this.panel.webview.html = `<!DOCTYPE html>
@@ -315,17 +315,19 @@ export class IterationTablePanel {
   <script nonce="${nonce}">
     const vscode = acquireVsCodeApi();
 
-    function selectRow(iteration, loopId) {
-      vscode.postMessage({ type: 'selectIteration', iteration: iteration, loopId: loopId });
-    }
-
-    function drillDown(loopId) {
-      vscode.postMessage({ type: 'drillDown', loopId: loopId });
-    }
-
-    function showAll() {
-      vscode.postMessage({ type: 'showAll' });
-    }
+    // One listener for every link and row: the CSP allows no inline handlers.
+    document.addEventListener('click', function(e) {
+      var link = e.target.closest('[data-action]');
+      if (link) {
+        e.preventDefault();
+        vscode.postMessage({ type: link.dataset.action, loopId: link.dataset.loopId });
+        return;
+      }
+      var row = e.target.closest('tr[data-iteration]');
+      if (row) {
+        vscode.postMessage({ type: 'selectIteration', iteration: Number(row.dataset.iteration), loopId: row.dataset.loopId });
+      }
+    });
 
     // Keyboard navigation
     let focusedRow = -1;

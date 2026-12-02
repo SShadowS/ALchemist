@@ -38,24 +38,43 @@ suite('ScratchManager', () => {
   });
 
   suite('isScratchFile', () => {
-    test('identifies scratch file by path containing alchemist-scratch', () => {
-      assert.strictEqual(isScratchFile('/tmp/alchemist-scratch/scratch1.al'), true);
+    const DIR = path.resolve('/work/alchemist-scratch');
+
+    test('a file directly in the scratch dir is a scratch file', () => {
+      assert.strictEqual(isScratchFile(path.join(DIR, 'scratch1.al'), DIR), true);
     });
 
-    test('rejects normal project file', () => {
-      assert.strictEqual(isScratchFile('/workspace/src/MyCodeunit.al'), false);
+    test('a file in a bundle dir under the scratch dir is a scratch file', () => {
+      assert.strictEqual(isScratchFile(path.join(DIR, 'scratch1', 'scratch1.al'), DIR), true);
     });
 
-    test('works with Windows paths', () => {
-      assert.strictEqual(isScratchFile('C:\\Users\\user\\alchemist-scratch\\scratch1.al'), true);
+    test('a sibling folder whose name starts with the scratch dir name is not', () => {
+      assert.strictEqual(isScratchFile(path.resolve('/work/alchemist-scratch-notes/src/A.al'), DIR), false);
     });
 
-    test('rejects paths with alchemist but not alchemist-scratch', () => {
-      assert.strictEqual(isScratchFile('/workspace/alchemist/src/main.al'), false);
+    test('a workspace path that merely contains the folder name is not', () => {
+      assert.strictEqual(isScratchFile(path.resolve('/repo/alchemist-scratch/src/A.al'), DIR), false);
     });
 
-    test('recognizes a scratch file nested in its own bundle directory', () => {
-      assert.strictEqual(isScratchFile('/tmp/alchemist-scratch/scratch1/scratch1.al'), true);
+    test('a normal project file is not', () => {
+      assert.strictEqual(isScratchFile(path.resolve('/workspace/src/MyCodeunit.al'), DIR), false);
+    });
+
+    test('the scratch dir itself and its parent are not', () => {
+      assert.strictEqual(isScratchFile(DIR, DIR), false);
+      assert.strictEqual(isScratchFile(path.dirname(DIR), DIR), false);
+    });
+
+    test('a trailing separator on the scratch dir does not matter', () => {
+      assert.strictEqual(isScratchFile(path.join(DIR, 'scratch1', 'scratch1.al'), DIR + path.sep), true);
+    });
+
+    test('drive-letter case does not matter on Windows', function () {
+      if (process.platform !== 'win32') { this.skip(); }
+      assert.strictEqual(
+        isScratchFile('c:\\Store\\alchemist-scratch\\scratch1\\scratch1.al', 'C:\\Store\\alchemist-scratch'), true);
+      assert.strictEqual(
+        isScratchFile('D:\\Store\\alchemist-scratch\\scratch1\\scratch1.al', 'C:\\Store\\alchemist-scratch'), false);
     });
   });
 

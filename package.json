@@ -287,16 +287,6 @@
           "default": "current",
           "description": "Which tests to run on save. 'current' = the tests the change can affect, in the saved file's app and the apps that depend on it (AL Runner decides which; the first save runs them all). 'all' = every test in every AL app in the workspace. 'off' = no save-triggered runs."
         },
-        "alchemist.showOutputOnError": {
-          "type": "string",
-          "enum": [
-            "always",
-            "never",
-            "onlyOnFailure"
-          ],
-          "default": "onlyOnFailure",
-          "description": "When to auto-focus the output panel."
-        },
         "alchemist.showInlineMessages": {
           "type": "boolean",
           "default": true,
