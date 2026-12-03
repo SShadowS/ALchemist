@@ -28,7 +28,7 @@ function upstreamLoop(): IterationData {
       { iteration: 2, capturedValues: [{ variableName: 'i', value: '2' }, { variableName: 'total', value: '3' }], messages: ['sum=3'], linesExecuted: [10, 11], statementsExecuted: [2, 3] },
       { iteration: 3, capturedValues: [{ variableName: 'i', value: '3' }, { variableName: 'total', value: '6' }], messages: ['sum=6'], linesExecuted: [10, 11], statementsExecuted: [2, 3] },
     ],
-  } as IterationData;
+  };
 }
 
 function htmlOf(panel: IterationTablePanel): string {
@@ -72,7 +72,7 @@ suite('Integration — Iteration Table panel renders upstream data', () => {
       const html = htmlOf(panel);
       const currentRow = html.match(/<tr class="current"[^>]*data-iteration="(\d+)"/);
       assert.ok(currentRow, 'a current row should be marked after stepping');
-      assert.strictEqual(currentRow![1], '2', 'iteration 2 should be the current row');
+      assert.strictEqual(currentRow[1], '2', 'iteration 2 should be the current row');
     } finally {
       panel.dispose();
     }

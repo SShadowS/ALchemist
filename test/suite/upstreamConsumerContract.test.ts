@@ -96,7 +96,7 @@ suite('Upstream consumer contract — CodeLens', () => {
     for (const l of forLoop0) assert.strictEqual(l.range.start.line, 8, 'loopLine 9 -> 0-based line 8');
     const table = forLoop0.find(l => l.command?.command === 'alchemist.iterationTable');
     assert.ok(table, 'a Table lens exists for loop 0');
-    assert.strictEqual(table!.command!.arguments![0], '0');
+    assert.strictEqual(table.command!.arguments![0], '0');
     // The unsegmentable loop never produces lenses.
     assert.ok(!lenses.some(l => l.command?.arguments?.[0] === '2'), 'unsegmentable loop produces no lenses');
   });

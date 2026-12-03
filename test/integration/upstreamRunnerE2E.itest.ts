@@ -93,7 +93,7 @@ suite('Integration — the released AL.Runner renders inline in VS Code', functi
     assert.strictEqual(result.exitCode, 0, `runner failed: ${result.stderrOutput?.join('\n')}`);
     assert.deepStrictEqual(result.messages, ['sum=1', 'sum=3', 'sum=6']);
     assert.ok(result.iterations && result.iterations.length === 1, 'one loop expected');
-    assert.strictEqual(result.iterations![0].iterationCount, 3);
+    assert.strictEqual(result.iterations[0].iterationCount, 3);
 
     // --- Render: real DecorationManager against a real editor. ---
     const doc = await vscode.workspace.openTextDocument(alFile);
@@ -140,16 +140,16 @@ suite('Integration — the released AL.Runner renders inline in VS Code', functi
 
     // --- Iterations: load the store and step to pass 2. ---
     const store = new IterationStore();
-    store.load(result.iterations!, bundleDir);
+    store.load(result.iterations, bundleDir);
     const loop = store.getLoops()[0];
     assert.strictEqual(store.isNavigable(loop.loopId), true);
     const step = store.setIteration(loop.loopId, 2);
     assert.ok(step, 'pass 2 must resolve to a step');
-    assert.strictEqual(step!.capturedValues.get('i'), '2', 'i is 2 in pass 2');
-    assert.strictEqual(step!.capturedValues.get('total'), '3', 'total is 3 in pass 2');
+    assert.strictEqual(step.capturedValues.get('i'), '2', 'i is 2 in pass 2');
+    assert.strictEqual(step.capturedValues.get('total'), '3', 'total is 3 in pass 2');
 
     calls.length = 0;
-    dm.applyIterationView(editor, step!, [], { start: loop.loopLine, end: loop.loopEndLine });
+    dm.applyIterationView(editor, step, [], { start: loop.loopLine, end: loop.loopEndLine });
     const forLine = lineOf(doc, 'for i :=');
     const capDecos = calls.filter(c => c.type === captureType).flatMap(c => c.ranges);
     const onForLine = capDecos.find(d => d.range.start.line === forLine);

@@ -11,10 +11,10 @@ function loop(partial: Partial<UpstreamLoop> & { id: number }): UpstreamLoop {
     scope: 'OnRun', file: 'src/X.al', line: 9, endLine: 12,
     iterationCount: partial.iterations?.length ?? 0, iterations: [],
     ...partial,
-  } as UpstreamLoop;
+  };
 }
 function cap(v: Partial<CapturedValue> & { variableName: string }): CapturedValue {
-  return { scopeName: 'OnRun', statementId: 0, value: v.value ?? 0, ...v } as CapturedValue;
+  return { scopeName: 'OnRun', statementId: 0, value: v.value ?? 0, ...v };
 }
 
 suite('upstreamExecuteNormalizer', () => {
@@ -27,7 +27,7 @@ suite('upstreamExecuteNormalizer', () => {
       assert.strictEqual(toDisplayValue({ value: undefined } as any), '');
     });
     test('a capture error is distinct from a genuine null', () => {
-      const err = toDisplayValue({ value: null, captureError: 'field read threw X' } as any);
+      const err = toDisplayValue({ value: null, captureError: 'field read threw X' });
       assert.notStrictEqual(err, '');
       assert.ok(err.includes('capture error'));
     });

@@ -30,9 +30,9 @@ export function toDisplayValue(cv: Pick<CapturedValue, 'value' | 'captureError'>
   if (typeof v === 'string') return v;
   if (typeof v === 'number' || typeof v === 'boolean') return String(v);
   try {
-    return JSON.stringify(v) ?? String(v);
+    return JSON.stringify(v) ?? '';
   } catch {
-    return String(v);
+    return Object.prototype.toString.call(v);
   }
 }
 

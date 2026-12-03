@@ -17,7 +17,7 @@ export function resolveReleasedRunner(): string {
     : ['command -v al-runner', 'which al-runner'];
 
   for (const probe of probes) {
-    let out = '';
+    let out: string;
     try {
       out = cp.execSync(probe, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
     } catch {
