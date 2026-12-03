@@ -23,6 +23,8 @@ export interface DiscoveredTestCodeunit {
 // is acceptable since AL.Runner will surface the real syntax error.
 const CODEUNIT_REGEX = /codeunit\s+(\d+)\s+(?:"([^"]+)"|([A-Za-z_]\w*))/i;
 const TEST_ATTR_REGEX = /^\s*\[Test\]\s*$/i;
+/** A blank line, a `//` comment or another attribute. */
+const BETWEEN_ATTR_AND_PROCEDURE = /^\s*(\/\/.*|\[.*\]\s*(\/\/.*)?)?$/;
 const PROCEDURE_REGEX = /^\s*(?:local\s+)?procedure\s+(\w+)\s*\(/i;
 
 export function discoverTestsFromContent(content: string, fileName: string): DiscoveredTestCodeunit[] {
@@ -56,13 +58,14 @@ export function discoverTestsFromContent(content: string, fileName: string): Dis
 
     // Detect [Test] attribute
     if (TEST_ATTR_REGEX.test(line)) {
-      // Look ahead for the procedure name
-      for (let j = i + 1; j < lines.length && j <= i + 3; j++) {
+      // The procedure follows after any number of attributes, comments and blank lines.
+      for (let j = i + 1; j < lines.length; j++) {
         const procMatch = lines[j].match(PROCEDURE_REGEX);
         if (procMatch) {
           currentTests.push({ name: procMatch[1], line: i, procedureLine: j });
           break;
         }
+        if (!BETWEEN_ATTR_AND_PROCEDURE.test(lines[j])) { break; }
       }
       continue;
     }

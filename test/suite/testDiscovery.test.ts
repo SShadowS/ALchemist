@@ -147,23 +147,38 @@ codeunit 50200 "Test X"
     assert.strictEqual(result[0].tests[0].name, 'TestLocal');
   });
 
-  test('ignores [Test] with no procedure found within lookahead', () => {
+  test('finds the procedure after any number of comments, attributes and blank lines', () => {
     const content = `
 codeunit 50200 "Test X"
 {
     [Test]
     // comment
     // comment
+
+    [HandlerFunctions('H')] // why
+    [TransactionModel(TransactionModel::AutoRollback)]
     // comment
-    // comment
-    procedure TooFar()
+    procedure FarBelow()
     begin
     end;
 }`;
     const result = discoverTestsFromContent(content, 'Far.al');
-    // Lookahead is 3 lines, procedure is 4 lines away — no tests found,
-    // so codeunit is not included in results at all
-    assert.strictEqual(result.length, 0);
+    assert.deepStrictEqual(result[0].tests, [{ name: 'FarBelow', line: 3, procedureLine: 10 }]);
+  });
+
+  test('a [Test] followed by other code is not attached to a later procedure', () => {
+    const content = `
+codeunit 50200 "Test X"
+{
+    [Test]
+    var
+        x: Integer;
+
+    procedure NotATest()
+    begin
+    end;
+}`;
+    assert.strictEqual(discoverTestsFromContent(content, 'Stray.al').length, 0);
   });
 
   test('handles empty file', () => {
