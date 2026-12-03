@@ -45,6 +45,23 @@ suite('ServerExecutionEngine: recorded v3 runTests', () => {
     assert.ok(i.sourceFile.endsWith('src/Lib.al'));
   });
 
+  test('a capture takes its own file (AL Runner #9986), with no coverage table at all', async () => {
+    const ev: any = { type: 'test', name: 'x', method: 'X', status: 'pass',
+      capturedValues: [{ scopeName: 'X', variableName: 'v', value: 1, statementId: 999, file: 'C:/app/src/X.al', line: 3 }] };
+    const stub = new StubProcess({ type: 'summary', protocolVersion: 2 }, [ev]);
+    const result = await new ServerExecutionEngine(stub).runTests({ sourcePaths: ['x'] }, () => {});
+    assert.strictEqual(result.capturedValues[0].sourceFile, 'C:/app/src/X.al');
+  });
+
+  test('the Message() calls of a test come as texts on the test and on the result (AL Runner #9984)', async () => {
+    const result = await run();
+    const messages = result.tests.find(t => t.name === 'Messages')!;
+    assert.deepStrictEqual(messages.messages, ['M1', 'M2']);
+    assert.deepStrictEqual(result.messages, ['M1', 'M2', 'nobody listens']);
+    // The records, with their statement and loop tags, stay on the test line.
+    assert.strictEqual(result.testEvents!.find(e => e.method === 'Messages')!.messages![0].statementId, 26);
+  });
+
   test('a capture whose statement is not in the table keeps no file and is not placed', async () => {
     const ev: any = { type: 'test', name: 'x', method: 'X', status: 'pass',
       capturedValues: [{ scopeName: 'X', variableName: 'v', value: 1, statementId: 999 }] };
@@ -90,6 +107,29 @@ suite('ServerExecutionEngine: recorded v3 execute', () => {
     assert.strictEqual(result.coverage[0].filename, result.coverageV2![0].file);
     assert.strictEqual(result.coverageV2!.length, 1);
     assert.ok(result.coverageV2![0].statements!.length > 0);
+  });
+
+  test('inline code: every position in the generated Inline.al is moved to the scratch file', async () => {
+    const stub = new StubProcess(JSON.parse(JSON.stringify(recorded).split('${TMP}').join('C:/Temp/al-runner-execute-42')));
+    const result = await new ServerExecutionEngine(stub).executeScratch({
+      inlineCode: 'codeunit 50000 S { }', filePath: 'C:\\scratch\\scratch1.al', sourcePaths: ['C:/app'], iterationTracking: true,
+    });
+    assert.deepStrictEqual(stub.lastPayload, {
+      command: 'execute', captureValues: true, code: 'codeunit 50000 S { }', sourcePaths: ['C:/app'], iterationTracking: true, coverage: true,
+    });
+    assert.deepStrictEqual(result.coverageV2!.map(f => f.file), ['C:\\scratch\\scratch1.al']);
+    assert.strictEqual(result.coverage[0].filename, 'C:\\scratch\\scratch1.al');
+    assert.strictEqual(result.iterations[0].sourceFile, 'C:\\scratch\\scratch1.al');
+    assert.ok(result.capturedValues.length > 0);
+    for (const cv of result.capturedValues) { assert.strictEqual(cv.sourceFile, 'C:\\scratch\\scratch1.al'); }
+  });
+
+  test('inline code: a file of the app keeps its path', async () => {
+    const response = { exitCode: 0, tests: [], messages: [], coverage: [
+      { file: 'C:/Temp/al-runner-execute-42/Inline.al', statements: [] }, { file: 'C:/app/src/Lib.al', statements: [] },
+    ] };
+    const result = await new ServerExecutionEngine(new StubProcess(response)).executeScratch({ inlineCode: 'x', filePath: 'S.al' });
+    assert.deepStrictEqual(result.coverageV2!.map(f => f.file), ['S.al', 'C:/app/src/Lib.al']);
   });
 
   test('every capture gets the file of its statement', async () => {

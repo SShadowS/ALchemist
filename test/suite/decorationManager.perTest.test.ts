@@ -75,6 +75,23 @@ suite('DecorationManager: one bucket per test item id', () => {
     assert.strictEqual(lastRanges(calls, captured())[0].range.start.line, 8);
   });
 
+  test('the Message() calls of the focused test are painted on the line of their statement', () => {
+    const messages = [{ text: 'hi', scopeName: 'S', statementId: 0 }];
+    dm.setTestValues(makeBucket({ id: A, messages }, stmtOn(3)));
+    dm.setTestValues(makeBucket({ id: B, messages: [{ text: 'other', scopeName: 'S', statementId: 0 }] }, stmtOn(9)));
+    dm.setFocusedTest(A);
+    dm.paint(fakeEditor(FILE, calls));
+    const type = (dm as any).messageDecorationType;
+    assert.deepStrictEqual(lastTexts(calls, type), ['  → hi']);
+    assert.strictEqual(lastRanges(calls, type)[0].range.start.line, 2);
+  });
+
+  test('with no focused test no message is painted', () => {
+    dm.setTestValues(makeBucket({ id: A, messages: [{ text: 'hi', scopeName: 'S', statementId: 0 }] }, stmtOn(3)));
+    dm.paint(fakeEditor(FILE, calls));
+    assert.deepStrictEqual(lastRanges(calls, (dm as any).messageDecorationType), []);
+  });
+
   test('a capture in another file is not painted here', () => {
     dm.setTestValues(makeBucket({ id: A, captures: [capture('x', '1', 0, 'S', path.join(WS, 'src', 'Other.al'))] }, stmtOn(3)));
     dm.setFocusedTest(A);

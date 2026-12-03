@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import { ExecutionResult, CoverageEntry, CapturedValue } from '../runner/outputParser';
 import { CoverageModel, FileStatementIndex } from '../execution/coverageModel';
-import { CaptureRecord, IterationData, IterationStep } from '../iteration/types';
+import { CaptureRecord, IterationData, IterationStep, MessageRecord } from '../iteration/types';
 import { pathsEqual, normalizePath } from '../iteration/iterationViewSync';
 
 /** What one test did the last time it ran, keyed by its test item id. */
@@ -17,6 +17,8 @@ export interface TestBucket {
   declaration: { file: string; procedureLine: number };
   /** `sourceFile` is absolute. */
   captures: CapturedValue[];
+  /** Its Message() calls, with the statement that sent each. */
+  messages?: MessageRecord[];
   loops: IterationData[];
   /** The app folder the paths of `loops` are relative to. */
   appPath: string;
@@ -28,6 +30,7 @@ export interface TestBucket {
 export interface ValueSource {
   label: string;
   captures: CapturedValue[];
+  messages?: MessageRecord[];
   model: CoverageModel;
 }
 
@@ -251,6 +254,7 @@ export class DecorationManager {
       source: {
         label: 'Scratch run',
         captures: result.capturedValues.map(cv => ({ ...cv, sourceFile: cv.sourceFile && path.resolve(wsPath, cv.sourceFile) })),
+        messages: result.structuredMessages,
         model: CoverageModel.fromFileCoverage(result.coverageV2 ?? [], wsPath),
       },
     };
@@ -358,7 +362,7 @@ export class DecorationManager {
     const inlineValues = config.get<boolean>('showInlineValues', true);
     if (inlineValues) {
       this.applyFailureMarks(editor, scratch ? this.scratchFailures(scratch.result) : this.bucketFailures(filePath));
-      if (scratch) { this.applyInlineMessages(editor, scratch, iter, inLoop); }
+      if (source) { this.applyInlineMessages(editor, source, iter, inLoop); }
     }
 
     if (config.get<boolean>('showHitCounts', true)) {
@@ -485,14 +489,14 @@ export class DecorationManager {
   /** Each message goes on the line of the statement that sent it; one it cannot place is not shown inline. */
   private applyInlineMessages(
     editor: vscode.TextEditor,
-    scratch: ScratchRun,
+    source: ValueSource,
     iter: IterationView | undefined,
     inLoop: (line: number) => boolean,
   ): void {
-    const index = scratch.source.model.forFile(editor.document.uri.fsPath);
-    // The run's messages outside a stepped loop, the iteration's inside it. With no index nothing is placed.
+    const index = source.model.forFile(editor.document.uri.fsPath);
+    // The source's messages outside a stepped loop, the iteration's inside it. With no index nothing is placed.
     const placed = !index ? [] : [
-      ...[...messagesByLine(scratch.result.structuredMessages ?? [], index)].filter(([line]) => !inLoop(line)),
+      ...[...messagesByLine(source.messages ?? [], index)].filter(([line]) => !inLoop(line)),
       ...[...messagesByLine(iter?.step.messageRecords ?? [], index)].filter(([line]) => inLoop(line)),
     ];
 

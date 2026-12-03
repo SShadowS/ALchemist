@@ -814,6 +814,19 @@ suite('TestController: value buckets', () => {
     assert.deepStrictEqual(buckets[1].loops, []);
   });
 
+  test('the Message() calls of a test go to its bucket, its loop steps and its Test Explorer output', async () => {
+    const messages = [
+      { text: 'in loop', scopeName: 'Compute', statementId: 7, loop: 0, iteration: 1 },
+      { text: 'after', scopeName: 'Compute', statementId: 7 },
+    ];
+    const { buckets, mockController } = await bucketsOf([{ ...doubles, messages }, zero]);
+    assert.deepStrictEqual(buckets[0].messages, messages);
+    assert.deepStrictEqual(buckets[0].loops[0].steps[0].messages, ['in loop']);
+    assert.deepStrictEqual(buckets[1].messages, []);
+    const output = mockController.__lastTestRun.outputCalls.filter((c: any) => c.item?.label === 'ComputeDoubles').map((c: any) => c.output);
+    assert.deepStrictEqual(output, ['Message: in loop\r\n', 'Message: after\r\n']);
+  });
+
   test('a capture file relative to the app folder is stored absolute', async () => {
     const ev: TestEvent = { ...doubles, loops: undefined, capturedValues: [{ scopeName: 'S', alSourceFile: 'src/SomeTest.Codeunit.al', variableName: 'x', value: 'v', statementId: 1 }] };
     const { buckets } = await bucketsOf([ev]);

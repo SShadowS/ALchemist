@@ -64,10 +64,10 @@ export class ServerExecutionEngine implements ExecutionEngine {
       return failureResult('AL Runner answered runTests without a summary line.', startTime, 'test');
     }
 
-    // A v3 capture has no file (AL Runner #9986): the coverage table of the summary has it.
+    // A capture carries its file; a runner from before AL Runner #9986 leaves it to the coverage table.
     const files = statementFiles(Array.isArray(response.coverage) ? response.coverage : undefined);
     for (const e of testEvents) {
-      for (const cv of e.capturedValues ?? []) { cv.alSourceFile ??= files.get(cv.statementId); }
+      for (const cv of e.capturedValues ?? []) { cv.alSourceFile ??= cv.file ?? files.get(cv.statementId); }
     }
     const tests = testEvents.map(e => this.mapTestEvent(e));
     return {
@@ -115,9 +115,10 @@ export class ServerExecutionEngine implements ExecutionEngine {
     if (req.inlineCode !== undefined) { payload.code = req.inlineCode; }
     if (req.sourcePaths !== undefined) { payload.sourcePaths = req.sourcePaths; }
     if (req.iterationTracking) { payload.iterationTracking = true; }
-    // `execute` takes true or false only (AL Runner #9983).
+    // The full table, not "hit": the scratch gutters and the dimming need the statements that did not run.
     payload.coverage = true;
-    return this.executeSingle(payload, startTime, 'scratch');
+    const inlineFile = req.inlineCode !== undefined ? req.filePath : undefined;
+    return this.executeSingle(payload, startTime, 'scratch', inlineFile);
   }
 
   isHealthy(): boolean {
@@ -153,7 +154,7 @@ export class ServerExecutionEngine implements ExecutionEngine {
     return request;
   }
 
-  private async executeSingle(payload: any, startTime: number, mode: 'test' | 'scratch'): Promise<ExecutionResult> {
+  private async executeSingle(payload: any, startTime: number, mode: 'test' | 'scratch', inlineFile?: string): Promise<ExecutionResult> {
     let response: any;
     try {
       response = await this.track(this.process.send(payload));
@@ -163,6 +164,7 @@ export class ServerExecutionEngine implements ExecutionEngine {
     if (response.error) {
       return failureResult(response.error, startTime, mode);
     }
+    if (inlineFile) { retargetInline(response, inlineFile); }
     const rawTests: any[] = response.tests ?? [];
     const tests: TestResult[] = rawTests.map((t: any) => this.mapV1Test(t));
 
@@ -177,11 +179,11 @@ export class ServerExecutionEngine implements ExecutionEngine {
         : undefined
     );
 
-    // As in runTests: the coverage table is the only place a capture's file is.
+    // As in runTests: the capture's own file, else the one of its statement.
     const coverageV2: FileCoverage[] | undefined = Array.isArray(response.coverage) ? response.coverage : undefined;
     const files = statementFiles(coverageV2);
     for (const t of rawTests) {
-      for (const cv of t.capturedValues ?? []) { cv.alSourceFile ??= files.get(cv.statementId); }
+      for (const cv of t.capturedValues ?? []) { cv.alSourceFile ??= cv.file ?? files.get(cv.statementId); }
     }
 
     const norm = normalizeExecuteResponse(response);
@@ -218,7 +220,7 @@ export class ServerExecutionEngine implements ExecutionEngine {
       alSourceFile: event.alSourceFile ?? undefined,
       errorKind: event.errorKind ?? undefined,
       stackFrames: event.stackFrames ?? undefined,
-      messages: event.messages ?? undefined,
+      messages: event.messages?.map((m: any) => (typeof m === 'string' ? m : m?.text ?? '')),
       capturedValues: event.capturedValues ?? undefined,
     };
   }
@@ -234,6 +236,16 @@ export class ServerExecutionEngine implements ExecutionEngine {
       alSourceColumn: t.alSourceColumn ?? undefined,
     };
   }
+}
+
+/** The file the runner writes inline `code` to. Line numbers in it are those of the code. */
+const INLINE_FILE = /[\\/]al-runner-execute-[^\\/]+[\\/]Inline\.al$/;
+
+/** Points every `file` of an inline run at the scratch file the code came from. */
+function retargetInline(node: any, scratchFile: string): void {
+  if (node === null || typeof node !== 'object') { return; }
+  if (typeof node.file === 'string' && INLINE_FILE.test(node.file)) { node.file = scratchFile; }
+  for (const child of Object.values(node)) { retargetInline(child, scratchFile); }
 }
 
 function failureResult(message: string, startTime: number, mode: 'test' | 'scratch'): ExecutionResult {

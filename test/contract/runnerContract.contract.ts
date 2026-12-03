@@ -285,13 +285,21 @@ suite('AL Runner v3 contract — serve execute / sourcePaths', function () {
     assert.strictEqual(loopTest.loops.length, 4, 'one outer loop instance plus three inner ones');
     assert.strictEqual(loopTest.loops[1].parentLoop, loopTest.loops[0].id);
 
-    // A capture has no position of its own: every statementId must be in the coverage table.
+    // A capture has its own file and line (#9986), and its statementId is in the coverage table.
     const covered = new Set(summary.coverage.flatMap((f: any) => f.statements.map((s: any) => s.id)));
     for (const t of tests) {
       for (const cv of t.capturedValues) {
         assert.ok(covered.has(cv.statementId), `statement ${cv.statementId} of ${t.name} missing from coverage`);
+        assert.match(cv.file, /v3-probe\/src\/(Lib|Tests)\.al$/);
+        assert.ok(cv.line > 0);
       }
     }
+
+    // Message() calls are on the test line, tagged like a capture (#9984), also the one nobody handled.
+    const messages = tests.find(t => t.method === 'Messages').messages;
+    assert.deepStrictEqual(messages.map((m: any) => [m.text, m.line, m.iteration]), [['M1', 30, 1], ['M2', 30, 2]]);
+    assert.match(messages[0].file, /v3-probe\/src\/Tests\.al$/);
+    assert.deepStrictEqual(tests.find(t => t.method === 'UnhandledMessage').messages.map((m: any) => m.text), ['nobody listens']);
 
     const failed = tests.find(t => t.method === 'Fails');
     assert.strictEqual(failed.status, 'fail');
@@ -307,10 +315,10 @@ suite('AL Runner v3 contract — serve execute / sourcePaths', function () {
     assert.deepStrictEqual(lines.filter(l => l.type === 'test').map(l => l.method), ['Messages']);
   });
 
-  // Pins aldevtools/BusinessCentral.AL.Runner#9983: drop the full-table request for scratch runs when this fails.
-  test('execute refuses "coverage": "hit"', async () => {
+  test('execute takes "coverage": "hit" (#9983)', async () => {
     const res = await client.send({ command: 'execute', code: SCRATCH_CODEUNIT, coverage: 'hit' });
-    assert.match(res.error, /`coverage` is true or false/);
+    assert.strictEqual(res.exitCode, 0, JSON.stringify(res));
+    assert.ok(res.coverage[0].statements.every((s: any) => s.hits > 0));
   });
 
   test('`code` alone (inline source, no sourcePaths) → exitCode 0', async () => {
@@ -340,14 +348,22 @@ suite('AL Runner v3 contract — serve execute / sourcePaths', function () {
     assert.match(res.error, /no such file or folder/);
   });
 
-  test("`code` and `sourcePaths` together are rejected as mutually exclusive", async () => {
+  // How ALchemist runs a scratch file against an app (#9987). A bare statement list here runs nothing yet (#10210).
+  test('`code` with `sourcePaths`: the inline codeunit calls into the app, and its positions are in Inline.al', async () => {
     const res = await client.send({
       command: 'execute',
-      code: SCRATCH_CODEUNIT,
-      sourcePaths: [bundleDir],
+      code: 'codeunit 50001 CtxScratch\n{\n    trigger OnRun()\n    var\n        cu: Codeunit ParityCU;\n        n: Integer;\n    begin\n' +
+        "        n := cu.DoLoop();\n        Message('n=%1', n);\n    end;\n}\n",
+      sourcePaths: [PARITY_APP_DIR],
       captureValues: true,
+      iterationTracking: true,
+      coverage: true,
     });
-    assert.strictEqual(typeof res.error, 'string', `expected an error response, got: ${JSON.stringify(res)}`);
-    assert.match(res.error, /mutually exclusive/);
+    assert.strictEqual(res.exitCode, 0, JSON.stringify(res));
+    assert.deepStrictEqual(res.messages.map((m: any) => [m.text, m.line]), [['n=15', 9]]);
+    assert.match(res.messages[0].file, /al-runner-execute-[^/]+\/Inline\.al$/);
+    const n = res.tests[0].capturedValues.find((cv: any) => cv.variableName === 'n');
+    assert.strictEqual(n.line, 8);
+    assert.match(n.file, /al-runner-execute-[^/]+\/Inline\.al$/);
   });
 });

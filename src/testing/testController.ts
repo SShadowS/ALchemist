@@ -377,6 +377,7 @@ export class AlchemistTestController {
     // Before dispatching, so cancel cleanup does not also mark it skipped.
     reported.add(item.id);
     this.listener.onProgress?.(reported.size);
+    for (const m of event.messages ?? []) { run.appendOutput(`Message: ${m.text}\r\n`, undefined, item); }
     const outcome = classifyTest(event);
     switch (outcome.state) {
       case 'passed':
@@ -447,8 +448,9 @@ export class AlchemistTestController {
       }
     }
 
-    // Buckets go out here, not per test line: a v3 capture has no file until the
-    // summary's coverage table arrives (AL Runner #9986).
+    // Buckets go out here, not per test line: values and messages are placed through
+    // the statement table of the summary.
+    // ponytail: a capture carries file and line now (AL Runner #9986), so a bucket could paint as its test ends. Do that if long runs need it.
     if (!this.decorationManager) { return; }
     const model = CoverageModel.fromFileCoverage(result.coverageV2 ?? [], appPath);
     const absolute = (file: string) => path.resolve(appPath, file);
@@ -473,7 +475,8 @@ export class AlchemistTestController {
           const v1 = v2ToV1Captured(cv, event.alSourceFile);
           return { ...v1, sourceFile: v1.sourceFile && absolute(v1.sourceFile) };
         }),
-        loops: (event.loops ?? []).map(l => adaptUpstreamLoop(l, captured, [])),
+        messages: event.messages ?? [],
+        loops: (event.loops ?? []).map(l => adaptUpstreamLoop(l, captured, event.messages ?? [])),
         appPath,
         model,
       });

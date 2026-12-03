@@ -8,7 +8,7 @@ import {
   scratchAppFor,
   ScratchManager,
   getScratchBundleDir,
-  prepareScratchApp,
+  scratchRequest,
 } from '../../src/scratch/scratchManager';
 import { AlApp } from '../../src/workspace/types';
 
@@ -274,10 +274,9 @@ suite('ScratchManager: move and delete', () => {
   const stubs = stubber();
   const TEXT = 'codeunit 50000 Scratch\n{\n    trigger OnRun()\n    begin\n    end;\n}';
 
-  /** Makes scratch1 the active editor, with a generated app.json and a stored app id. */
+  /** Makes scratch1 the active editor, with a stored app id. */
   async function activeScratch(text = TEXT): Promise<void> {
     await manager.newScratchFile(tmpRoot);
-    prepareScratchApp(filePath);
     await manager.setAppId(filePath, 'app-1');
     calls.length = 0;
     stubs.set(vscode.window, 'activeTextEditor', activeEditorFor(filePath, text));
@@ -288,7 +287,6 @@ suite('ScratchManager: move and delete', () => {
     stubs.set(vscode.window, 'showWarningMessage', async (message: string) => { warnings.push(message); return value; });
   const untouched = () => {
     assert.ok(fs.existsSync(filePath), 'the scratch file stays');
-    assert.ok(fs.existsSync(path.join(bundleDir, 'app.json')), 'its app.json stays');
     assert.strictEqual(manager.getAppId(filePath), 'app-1', 'the stored app id stays');
     assert.deepStrictEqual(calls, [], 'no editor is closed or opened');
   };
@@ -324,7 +322,7 @@ suite('ScratchManager: move and delete', () => {
     await manager.saveScratchAs();
     assert.strictEqual(fs.readFileSync(target, 'utf-8'), TEXT);
     assert.deepStrictEqual(calls, ['workbench.action.revertAndCloseActiveEditor', `open:${target}:scratch gone`]);
-    assert.ok(!fs.existsSync(bundleDir), 'file, app.json and the bundle dir are gone');
+    assert.ok(!fs.existsSync(bundleDir), 'the file and the bundle dir are gone');
     assert.strictEqual(manager.getAppId(filePath), undefined);
     assert.deepStrictEqual(state.keys(), []);
     assert.deepStrictEqual(errors, []);
@@ -424,7 +422,7 @@ suite('ScratchManager: move and delete', () => {
     untouched();
   });
 
-  test('delete with confirmation removes file, app.json, dir and stored id', async () => {
+  test('delete with confirmation removes file, dir and stored id', async () => {
     await activeScratch();
     answer('Delete');
     await manager.deleteScratchFile();
@@ -612,62 +610,32 @@ suite('ScratchManager — bundle directories', () => {
   });
 });
 
-suite('prepareScratchApp (AL Runner v3 runs app folders only)', () => {
+suite('scratchRequest (a scratch file runs as inline code)', () => {
+  const CODE = 'codeunit 50000 Scratch { trigger OnRun() begin end; }';
   let dir: string;
   let file: string;
   setup(() => {
-    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'alch-scratchapp-'));
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'alch-scratchreq-'));
     file = path.join(dir, 'scratch1.al');
-    fs.writeFileSync(file, 'codeunit 50000 Scratch { trigger OnRun() begin end; }');
+    fs.writeFileSync(file, CODE);
   });
   teardown(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const appJson = () => JSON.parse(fs.readFileSync(path.join(dir, 'app.json'), 'utf8'));
 
-  test('standalone: writes an app.json and returns the bundle directory', () => {
-    assert.deepStrictEqual(prepareScratchApp(file), [dir]);
-    const app = appJson();
-    assert.match(app.id, /^[0-9a-f-]{36}$/);
-    assert.deepStrictEqual(app.dependencies, []);
-    assert.ok(app.idRanges[0].from <= 50000 && app.idRanges[0].to >= 50000, 'the template codeunit id is in range');
-    for (const key of ['name', 'publisher', 'version', 'runtime']) { assert.ok(app[key], key); }
+  test('standalone: the text on disk as inline code, no sourcePaths', () => {
+    assert.deepStrictEqual(scratchRequest(file), { inlineCode: CODE, filePath: file, captureValues: true, iterationTracking: true });
   });
 
-  test('project-aware: declares the app as a dependency and puts it first', () => {
-    const app = makeApp({ path: '/ws/MyApp', id: 'aaaaaaaa-0000-0000-0000-000000000001', name: 'My App', publisher: 'Me', version: '2.3.0.0' });
-    assert.deepStrictEqual(prepareScratchApp(file, app), ['/ws/MyApp', dir]);
-    assert.deepStrictEqual(appJson().dependencies, [
-      { id: 'aaaaaaaa-0000-0000-0000-000000000001', name: 'My App', publisher: 'Me', version: '2.3.0.0' },
-    ]);
+  test('project-aware: the app folders go along as sourcePaths', () => {
+    assert.deepStrictEqual(scratchRequest(file, ['/ws/Lib', '/ws/MyApp']).sourcePaths, ['/ws/Lib', '/ws/MyApp']);
   });
 
-  test('a later standalone run drops the dependency again', () => {
-    prepareScratchApp(file, makeApp());
-    prepareScratchApp(file);
-    assert.deepStrictEqual(appJson().dependencies, []);
+  test('a byte order mark is not sent', () => {
+    fs.writeFileSync(file, String.fromCharCode(0xFEFF) + CODE);
+    assert.strictEqual(scratchRequest(file).inlineCode, CODE);
   });
 
-  test('the scratch app id is not the id of the app it depends on', () => {
-    prepareScratchApp(file, makeApp({ id: 'aaaaaaaa-0000-0000-0000-000000000001' }));
-    assert.notStrictEqual(appJson().id, 'aaaaaaaa-0000-0000-0000-000000000001');
-  });
-});
-
-suite('ScratchManager: generated app.json', () => {
-  test('deleteScratchFile removes the generated app.json with the file', async () => {
-    const storage = fs.mkdtempSync(path.join(os.tmpdir(), 'alch-scratchdel-'));
-    const stubs = stubber();
-    try {
-      const manager = new ScratchManager(storage);
-      await manager.newScratchFile(storage);
-      const filePath = path.join(manager.getScratchDir(), 'scratch1', 'scratch1.al');
-      prepareScratchApp(filePath);
-      stubs.set(vscode.window, 'activeTextEditor', activeEditorFor(filePath));
-      stubs.set(vscode.window, 'showWarningMessage', async () => 'Delete');
-      await manager.deleteScratchFile();
-      assert.ok(!fs.existsSync(path.dirname(filePath)), 'bundle directory is gone');
-    } finally {
-      stubs.restore();
-      fs.rmSync(storage, { recursive: true, force: true });
-    }
+  test('nothing is written next to the scratch file', () => {
+    scratchRequest(file, ['/ws/MyApp']);
+    assert.deepStrictEqual(fs.readdirSync(dir), ['scratch1.al']);
   });
 });

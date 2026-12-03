@@ -12,7 +12,7 @@ import { StatusBarManager, RunMode, menuItems } from './output/statusBar';
 import { LatestRun } from './testing/latestRun';
 import { ExecutionResult } from './runner/outputParser';
 import { AlApp } from './workspace/types';
-import { ScratchManager, isScratchFile, scratchAppFor, prepareScratchApp } from './scratch/scratchManager';
+import { ScratchManager, isScratchFile, scratchAppFor, scratchRequest } from './scratch/scratchManager';
 import { ScratchAppLens } from './scratch/scratchAppLens';
 import { AlchemistTestController } from './testing/testController';
 import { testAtCursor, pickFocusedTest, focusChoices, DeclaredTest } from './editor/focus';
@@ -410,9 +410,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
       { gate: testController.gate, engine: () => readyEngine(quiet), status: statusBar },
       app ? 'scratch-project' : 'scratch-standalone',
       async eng => {
-        const sourcePaths = prepareScratchApp(filePath, app);
+        // The app and the apps it depends on, as a test run of it passes them.
+        const deps = app ? workspaceModel.getDependencies(app.id).map(a => a.path) : [];
         const startedAt = decorationManager.stamp();
-        handleScratchResult(await eng.executeScratch({ sourcePaths, captureValues: true, iterationTracking: true }), filePath, startedAt);
+        handleScratchResult(await eng.executeScratch(scratchRequest(filePath, app && deps.length === 0 ? [app.path] : deps)), filePath, startedAt);
       },
     );
   }

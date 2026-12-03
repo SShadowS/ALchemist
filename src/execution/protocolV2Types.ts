@@ -46,6 +46,9 @@ export interface CapturedValue {
   variableName: string;
   value: unknown;       // schema permits any JSON
   statementId: number;
+  /** The file of its statement, absolute (AL Runner #9986). */
+  file?: string;
+  line?: number;
   /** #2056 upstream: the loop instance id and 1-based iteration this record
    * belongs to, absent when produced outside any loop. */
   loop?: number;
@@ -84,6 +87,10 @@ export interface UpstreamMessage {
   statementId?: number;
   loop?: number;
   iteration?: number;
+  /** Where its statement is (1-based). A statement with no place in a source has none. */
+  file?: string;
+  line?: number;
+  column?: number;
 }
 
 export interface TestEvent {
@@ -108,7 +115,8 @@ export interface TestEvent {
   /** v3 sends text frames until AL Runner #9985 adds positions. */
   stackFrames?: Array<AlStackFrame | string>;
   stackTrace?: string;
-  messages?: string[];
+  /** The Message() calls of the test, tagged with statement, loop and iteration. */
+  messages?: UpstreamMessage[];
   capturedValues?: CapturedValue[];
   loops?: UpstreamLoop[];
 }

@@ -18,7 +18,7 @@ export interface TestResult {
 
   stackFrames?: import('../execution/protocolV2Types').AlStackFrame[];
 
-  /** Message() output of the test. v3 does not send it on test runs yet (AL Runner #9984). */
+  /** Message() output of the test, as texts. */
   messages?: string[];
 
   capturedValues?: import('../execution/protocolV2Types').CapturedValue[];

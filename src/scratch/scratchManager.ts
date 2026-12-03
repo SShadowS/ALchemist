@@ -41,25 +41,21 @@ export function getScratchBundleDir(scratchFilePath: string): string {
   return path.dirname(scratchFilePath);
 }
 
-const SCRATCH_APP_ID = 'a1c4e315-5c7a-4c8b-9e0f-000000000001';
+/** A file read as UTF-8 keeps its byte order mark; the runner gets the text without it. */
+const stripBom = (text: string) => (text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text);
 
 /**
- * Makes the scratch file's folder an app and returns the `sourcePaths` to run it with.
- * AL Runner v3 runs app folders only, and lets the scratch code call `app` only when the
- * scratch app declares it as a dependency (AL Runner #9987 would remove the need).
+ * The `execute` request of a scratch file: its text as it is on disk, sent as inline code.
+ * With `appPaths` (the picked app and the apps it depends on) the code can use their objects.
  */
-export function prepareScratchApp(scratchFilePath: string, app?: AlApp): string[] {
-  const bundleDir = getScratchBundleDir(scratchFilePath);
-  fs.writeFileSync(path.join(bundleDir, 'app.json'), JSON.stringify({
-    id: SCRATCH_APP_ID,
-    name: 'ALchemist Scratch',
-    publisher: 'ALchemist',
-    version: '1.0.0.0',
-    idRanges: [{ from: 50000, to: 99999 }],
-    runtime: '12.0',
-    dependencies: app ? [{ id: app.id, name: app.name, publisher: app.publisher, version: app.version }] : [],
-  }, null, 2));
-  return app ? [app.path, bundleDir] : [bundleDir];
+export function scratchRequest(scratchFilePath: string, appPaths: string[] = []) {
+  return {
+    inlineCode: stripBom(fs.readFileSync(scratchFilePath, 'utf8')),
+    filePath: scratchFilePath,
+    ...(appPaths.length > 0 && { sourcePaths: appPaths }),
+    captureValues: true,
+    iterationTracking: true,
+  };
 }
 
 export class ScratchManager {
@@ -201,11 +197,10 @@ export class ScratchManager {
     await this.discard(filePath);
   }
 
-  /** Closes the active scratch editor without a save prompt, then removes the file, its app.json, the empty bundle dir and the stored app id. */
+  /** Closes the active scratch editor without a save prompt, then removes the file, the empty bundle dir and the stored app id. */
   private async discard(filePath: string): Promise<void> {
     await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');
     fs.rmSync(filePath, { force: true });
-    fs.rmSync(path.join(getScratchBundleDir(filePath), 'app.json'), { force: true });
     this.removeEmptyBundleDir(filePath);
     await this.setAppId(filePath, undefined);
   }

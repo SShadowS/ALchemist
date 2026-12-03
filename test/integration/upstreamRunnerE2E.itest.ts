@@ -6,7 +6,7 @@ import { DecorationManager } from '../../src/editor/decorations';
 import { IterationStore } from '../../src/iteration/iterationStore';
 import { ServerProcess } from '../../src/execution/serverProcess';
 import { ServerExecutionEngine } from '../../src/execution/serverExecutionEngine';
-import { prepareScratchApp } from '../../src/scratch/scratchManager';
+import { scratchRequest } from '../../src/scratch/scratchManager';
 import { resolveReleasedRunner } from '../helpers/releasedRunner';
 
 /**
@@ -85,12 +85,8 @@ suite('Integration — the released AL.Runner renders inline in VS Code', functi
     const vscode = require('vscode');
     engine = new ServerExecutionEngine(new ServerProcess({ runnerPath }));
 
-    const result = await engine.executeScratch({
-      // As the extension runs a scratch file: v3 takes app folders, so the folder gets an app.json.
-      sourcePaths: prepareScratchApp(alFile),
-      captureValues: true,
-      iterationTracking: true,
-    });
+    // As the extension runs a scratch file: its text as inline code.
+    const result = await engine.executeScratch(scratchRequest(alFile));
 
     // --- Wire: the live runner produced the tagged upstream shape. ---
     assert.strictEqual(result.mode, 'scratch');
