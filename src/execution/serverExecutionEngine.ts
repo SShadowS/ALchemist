@@ -5,6 +5,7 @@ import { v2ToV1Captured } from './captureValueAdapter';
 import { normalizeExecuteResponse } from './upstreamExecuteNormalizer';
 import { statementFiles, lineCoverage } from './coverageModel';
 import { classifyTest } from '../runner/testOutcome';
+import { parseCompileErrors } from '../output/compileProblems';
 
 const STATUS_MAP: Record<string, 'passed' | 'failed' | 'errored'> = {
   pass: 'passed',
@@ -70,13 +71,16 @@ export class ServerExecutionEngine implements ExecutionEngine {
       for (const cv of e.capturedValues ?? []) { cv.alSourceFile ??= cv.file ?? files.get(cv.statementId); }
     }
     const tests = testEvents.map(e => this.mapTestEvent(e));
+    const compileErrors = parseCompileErrors(response.compilationErrors);
     return {
       mode: 'test',
       tests,
       testEvents,
       // Flattened across tests for the consumers that paint one result.
       messages: tests.flatMap(t => t.messages ?? []),
-      stderrOutput: [],
+      // The log and the status bar read the errors here, as the runner wrote them.
+      stderrOutput: compileErrors.length > 0 ? response.compilationErrors.flatMap((e: any) => e?.errors ?? []) : [],
+      ...(compileErrors.length > 0 && { compileErrors }),
       summary: {
         passed: response.passed ?? 0,
         failed: response.failed ?? 0,
@@ -191,7 +195,8 @@ export class ServerExecutionEngine implements ExecutionEngine {
       mode,
       tests,
       messages: norm.messages.length > 0 ? norm.messages : (response.messages ?? []),
-      stderrOutput: [],
+      // ponytail: `execute` sends no compilationErrors, so no position. Read them here once the runner sends them (AL Runner #10250).
+      stderrOutput: response.exitCode === 3 ? ['The code does not compile.'] : [],
       summary,
       coverage: lineCoverage(coverageV2),
       coverageV2,

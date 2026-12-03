@@ -476,6 +476,16 @@ suite('refocus', () => {
       assert.deepStrictEqual(colors(), [undefined, undefined]);
     });
 
+    test('a result that did not compile does not, and its errors go to the Problems view', () => {
+      editedFile();
+      const shown: string[] = [];
+      const problems = { set: (uri: any, diagnostics: any) => { shown.push(`${uri.fsPath}: ${diagnostics.map((d: any) => d.message).join()}`); } };
+      const compileErrors = [{ file: FILE, line: 2, column: 1, message: 'no' }];
+      handleTestResult({ ...deps, problems }, testResult({ compileErrors, exitCode: 3 }), mainApp, dm.stamp());
+      assert.deepStrictEqual(shown, [`${FILE}: no`]);
+      assert.strictEqual(isStale(), true);
+    });
+
     test('a cancelled result does not', () => {
       editedFile();
       handleTestResult(deps, testResult({ cancelled: true }), mainApp, dm.stamp());

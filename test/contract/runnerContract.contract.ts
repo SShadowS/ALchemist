@@ -348,6 +348,28 @@ suite('AL Runner v3 contract — serve execute / sourcePaths', function () {
     assert.match(res.error, /no such file or folder/);
   });
 
+  // What ALchemist turns into Problems.
+  test('an app that does not compile: exit 3 and `compilationErrors` with `<file>(line,column): error: text`', async () => {
+    const dir = fs.mkdtempSync(path.join(tmpRoot, 'broken-'));
+    writeScratchApp(dir, '82220000-0000-0000-0000-00000000000b');
+    fs.writeFileSync(path.join(dir, 'Scratch.al'), 'codeunit 50000 Scratch\n{\n    trigger OnRun()\n    begin\n        Message(;\n    end;\n}\n');
+    // Without a test codeunit the answer is exit 6, "no test codeunit", and the errors are not reported (#10252).
+    fs.writeFileSync(path.join(dir, 'Tests.al'), 'codeunit 50001 T\n{\n    Subtype = Test;\n\n    [Test]\n    procedure A()\n    begin\n    end;\n}\n');
+    const res = await client.send({ command: 'runtests', sourcePaths: [dir] });
+    assert.strictEqual(res.exitCode, 3, JSON.stringify(res));
+    const [entry] = res.compilationErrors;
+    // Relative to the folder the runner runs in (tmpRoot here), absolute when the app is on another drive.
+    assert.strictEqual(path.resolve(tmpRoot, entry.file), path.join(dir, 'Scratch.al'));
+    assert.match(entry.errors[0], /Scratch\.al\(5,\d+\): error( \w+)?: \S/);
+  });
+
+  // ALchemist says "does not compile" with no position until `execute` sends them too (#10250).
+  test('`execute` with code that does not compile: exit 3 and no `compilationErrors`', async () => {
+    const res = await client.send({ command: 'execute', code: 'codeunit 50000 Scratch\n{\n    trigger OnRun()\n    begin\n        Message(;\n    end;\n}\n' });
+    assert.strictEqual(res.exitCode, 3, JSON.stringify(res));
+    assert.strictEqual(res.compilationErrors, undefined);
+  });
+
   // How ALchemist runs a scratch file against an app (#9987). A bare statement list here runs nothing yet (#10210).
   test('`code` with `sourcePaths`: the inline codeunit calls into the app, and its positions are in Inline.al', async () => {
     const res = await client.send({

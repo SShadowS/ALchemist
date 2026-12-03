@@ -308,6 +308,15 @@ module.exports = {
   },
   languages: {
     registerCodeLensProvider: () => ({ dispose: () => {} }),
+    createDiagnosticCollection: () => ({ set: () => {}, clear: () => {}, dispose: () => {} }),
+  },
+  DiagnosticSeverity: { Error: 0, Warning: 1, Information: 2, Hint: 3 },
+  Diagnostic: class Diagnostic {
+    constructor(range, message, severity) {
+      this.range = range;
+      this.message = message;
+      this.severity = severity;
+    }
   },
   Uri: {
     file: (path) => ({

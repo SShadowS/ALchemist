@@ -45,12 +45,12 @@ export function getScratchBundleDir(scratchFilePath: string): string {
 const stripBom = (text: string) => (text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text);
 
 /**
- * The `execute` request of a scratch file: its text as it is on disk, sent as inline code.
+ * The `execute` request of a scratch file: `text` (the unsaved buffer), else its text on disk, sent as inline code.
  * With `appPaths` (the picked app and the apps it depends on) the code can use their objects.
  */
-export function scratchRequest(scratchFilePath: string, appPaths: string[] = []) {
+export function scratchRequest(scratchFilePath: string, appPaths: string[] = [], text?: string) {
   return {
-    inlineCode: stripBom(fs.readFileSync(scratchFilePath, 'utf8')),
+    inlineCode: stripBom(text ?? fs.readFileSync(scratchFilePath, 'utf8')),
     filePath: scratchFilePath,
     ...(appPaths.length > 0 && { sourcePaths: appPaths }),
     captureValues: true,
@@ -201,6 +201,8 @@ export class ScratchManager {
   private async discard(filePath: string): Promise<void> {
     await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');
     fs.rmSync(filePath, { force: true });
+    // Versions that ran a scratch file as an app left an app.json beside it.
+    fs.rmSync(path.join(getScratchBundleDir(filePath), 'app.json'), { force: true });
     this.removeEmptyBundleDir(filePath);
     await this.setAppId(filePath, undefined);
   }

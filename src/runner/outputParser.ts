@@ -78,6 +78,9 @@ export interface ExecutionResult {
   /** True when a cancel stopped the run. */
   cancelled?: boolean;
 
+  /** Set when the apps did not compile: no test ran. */
+  compileErrors?: import('../output/compileProblems').CompileError[];
+
   /** Per statement, as the runner sent it: the Test Explorer's coverage and every position lookup read this. */
   coverageV2?: import('../execution/protocolV2Types').FileCoverage[];
 }

@@ -19,6 +19,7 @@ suite('package.json', () => {
     assert.deepStrictEqual(Object.keys(contributes.configuration.properties).sort(), [
       'alchemist.alRunnerPath',
       'alchemist.runOnSave',
+      'alchemist.scratchRunOnType',
       'alchemist.showHitCounts',
       'alchemist.showInlineValues',
       'alchemist.showScratchCoverage',
@@ -32,8 +33,8 @@ suite('package.json', () => {
     assert.strictEqual(runOnSave.type, 'string');
   });
 
-  test('the three switches are booleans that are on by default', () => {
-    for (const key of ['showInlineValues', 'showHitCounts', 'showScratchCoverage']) {
+  test('the four switches are booleans that are on by default', () => {
+    for (const key of ['showInlineValues', 'showHitCounts', 'showScratchCoverage', 'scratchRunOnType']) {
       const setting = contributes.configuration.properties[`alchemist.${key}`];
       assert.strictEqual(setting.type, 'boolean', key);
       assert.strictEqual(setting.default, true, key);

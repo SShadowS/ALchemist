@@ -10,7 +10,7 @@ Planned as 1.0.0. ALchemist now runs on AL Runner 3 (the Rust rewrite) and nothi
 - `alchemist.dotnetPath` is gone. AL Runner 3 needs no .NET SDK.
 - A dependency you only have as a compiled `.app` without source cannot be run against. AL Runner 3 compiles dependencies from source.
 - The precision/fallback tier in the status bar is gone, with the tree-sitter index behind it. AL Runner now decides which tests a change affects.
-- Settings, five instead of thirteen:
+- Settings, six instead of thirteen:
   - `alchemist.runOnSave` is now `affected`, `all` or `off` (default `affected`) and replaces the old on/off `runOnSave` and `testRunOnSave`. An old `false` still reads as `off`; an old `testRunOnSave` value is not read, so set `runOnSave` again if you used `all`.
   - `alchemist.showInlineValues` replaces `showCapturedValues` and `showInlineMessages`. It covers values, `Message()` output and the marks of failed tests.
   - `alchemist.showScratchCoverage` replaces `showGutterCoverage` and `dimUncoveredLines`. It covers the gutter marks and the dimmed lines of scratch files.
@@ -27,6 +27,8 @@ Planned as 1.0.0. ALchemist now runs on AL Runner 3 (the Rust rewrite) and nothi
 - `alchemist.showIterationStepper`, `alchemist.iterationFlashDuration` and `alchemist.iterationHoverDetail` are gone. The lens is always there, and a changed value is highlighted for 600 ms.
 
 ### Added
+- A scratch file runs while you type, 0.4 seconds after the last keystroke, without a save. A newer run stops the one that is running. Code that does not compile leaves the last values in place, dimmed. `alchemist.scratchRunOnType` turns it off.
+- Compile errors of a test run show in the Problems view, on their file and line, with the source `AL Runner`. The next test run empties the list. The status bar shows the first error and the log has them all. A scratch file that does not compile only says so in the log: the runner sends no positions for `execute` yet.
 - Running a test, a codeunit or a selection from the Test Explorer runs only those tests, not the whole app.
 - Saving a file runs the tests the change can affect (`runOnSave: affected`). When nothing is affected, the last results stay on screen and the log says how many tests were left alone.
 - After the first save that runs tests in a workspace, ALchemist asks once: "ALchemist runs the affected tests when you save. Keep it on in this workspace?" `Turn off here` writes `alchemist.runOnSave: off` to the workspace settings. Scratch saves do not ask.
@@ -77,6 +79,8 @@ Planned as 1.0.0. ALchemist now runs on AL Runner 3 (the Rust rewrite) and nothi
 - Error messages say "AL Runner", not "AL.Runner".
 
 ### Fixed
+- A test is found however many comments, attributes and blank lines stand between `[Test]` and its `procedure`. It used to be lost when the procedure was more than 3 lines below.
+- `Delete Scratch File` and `Move Scratch File to Workspace...` also remove the `app.json` an older version wrote next to the scratch file, so the folder goes too.
 - Every failed test gets its red mark and message, not only the last one. A failure the runner gives no position for is marked on the test's `procedure` line.
 - Results no longer depend on which editor has the focus when a run ends. A result that arrived while another file or panel was active used to be painted into the wrong file, or not at all.
 - An editor you open or reveal after a run is painted too.

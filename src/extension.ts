@@ -11,6 +11,7 @@ import { AlchemistOutputChannel } from './output/outputChannel';
 import { StatusBarManager, RunMode, menuItems } from './output/statusBar';
 import { LatestRun } from './testing/latestRun';
 import { ExecutionResult } from './runner/outputParser';
+import { showCompileErrors, ProblemSink } from './output/compileProblems';
 import { AlApp } from './workspace/types';
 import { ScratchManager, isScratchFile, scratchAppFor, scratchRequest } from './scratch/scratchManager';
 import { ScratchAppLens } from './scratch/scratchAppLens';
@@ -60,13 +61,15 @@ export function runScratchGated(
     status: { setRunning(mode: RunMode): void; clearRunning(): void };
   },
   mode: RunMode,
-  run: (engine: ExecutionEngine) => Promise<void>,
+  run: (engine: ExecutionEngine, token: vscode.CancellationToken) => Promise<void>,
 ): Promise<void> {
-  return deps.gate.request(async () => {
+  return deps.gate.request(async token => {
     const engine = await deps.engine();
-    if (!engine) { return; }
+    if (!engine || token.isCancellationRequested) { return; }
     deps.status.setRunning(mode);
-    try { await run(engine); } finally { deps.status.clearRunning(); }
+    // A newer scratch run or Stop: the runner ends a running `execute` at once.
+    const sub = token.onCancellationRequested(() => { void engine.cancel().catch(() => {}); });
+    try { await run(engine, token); } finally { sub.dispose(); deps.status.clearRunning(); }
   }, true);
 }
 
@@ -130,6 +133,8 @@ export interface RefocusDeps {
 export interface ResultDeps extends RefocusDeps {
   log: Pick<AlchemistOutputChannel, 'appendLine' | 'displayResult'>;
   model: Pick<WorkspaceModel, 'getDependencies'>;
+  /** The Problems view. A run empties it when it starts. */
+  problems?: ProblemSink;
 }
 
 type PaintDeps = Pick<RefocusDeps, 'manager' | 'window' | 'iterationStore'>;
@@ -244,7 +249,9 @@ export function handleTestResult(deps: ResultDeps, result: ExecutionResult, app:
   // The run compiled the app and the apps it depends on, so an edit in any of them from before the run is in it.
   const folders = app ? [app.path, ...deps.model.getDependencies(app.id).map(a => a.path)] : [];
   // A run that failed before any test ran left the old values in place: they stay stale.
-  const fresh = !result.cancelled && result.summary !== undefined && deps.manager.clearStale(startedAt, folders);
+  if (result.compileErrors && deps.problems) { showCompileErrors(deps.problems, result.compileErrors); }
+  // So did a run that did not compile.
+  const fresh = !result.cancelled && !result.compileErrors && result.summary !== undefined && deps.manager.clearStale(startedAt, folders);
   const note = nothingAffectedNote(result);
   if (note) {
     // The last results stay on screen: this run has no values and no coverage to show.
@@ -267,6 +274,7 @@ let executionEngineReady: Promise<void> = Promise.resolve();
 let decorationManager: DecorationManager;
 let outputChannel: AlchemistOutputChannel;
 let statusBar: StatusBarManager;
+let problems: vscode.DiagnosticCollection;
 let scratchManager: ScratchManager;
 let testController: AlchemistTestController;
 let iterationStore: IterationStore;
@@ -274,6 +282,11 @@ let iterationTablePanel: IterationTablePanel;
 let workspaceModel: WorkspaceModel;
 let modelBinding: { dispose(): void } | undefined;
 let treeRefreshTimer: NodeJS.Timeout | undefined;
+let typedRunTimer: NodeJS.Timeout | undefined;
+/** The pause in typing after which a scratch file runs. */
+const TYPED_RUN_DELAY_MS = 400;
+/** The runner's exit code when the code does not compile. */
+const COMPILE_ERROR_EXIT = 3;
 let modelChangeUnsub: (() => void) | undefined;
 
 /** Why there is no engine, as the runner lookup put it. */
@@ -318,6 +331,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
     outputChannel = new AlchemistOutputChannel(extVersion);
     console.log(`ALchemist v${extVersion} activating from ${context.extensionPath}`);
     statusBar = new StatusBarManager();
+    problems = vscode.languages.createDiagnosticCollection('alchemist');
+    context.subscriptions.push(problems);
     scratchManager = new ScratchManager(context.globalStorageUri.fsPath, context.globalState);
     iterationStore = new IterationStore();
     iterationTablePanel = new IterationTablePanel(iterationStore, context.extensionUri);
@@ -333,6 +348,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
       onRunStart: () => {
         void vscode.commands.executeCommand('setContext', 'alchemist.running', true);
         runStartedAt = decorationManager.stamp();
+        problems.clear();
         statusBar.setRunning('test');
       },
       onProgress: done => statusBar.setProgress(done),
@@ -403,17 +419,19 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
     return false;
   }
 
-  /** Runs a scratch file as it is on disk, alone or against the app picked in its lens. */
-  async function runScratch(filePath: string, quiet = false): Promise<void> {
+  /** Runs a scratch file, alone or against the app picked in its lens: `text` (the unsaved buffer), else as it is on disk. */
+  async function runScratch(filePath: string, quiet = false, text?: string): Promise<void> {
     const app = scratchAppFor(workspaceModel.getApps(), scratchManager.getAppId(filePath));
     await runScratchGated(
       { gate: testController.gate, engine: () => readyEngine(quiet), status: statusBar },
       app ? 'scratch-project' : 'scratch-standalone',
-      async eng => {
+      async (eng, token) => {
         // The app and the apps it depends on, as a test run of it passes them.
         const deps = app ? workspaceModel.getDependencies(app.id).map(a => a.path) : [];
         const startedAt = decorationManager.stamp();
-        handleScratchResult(await eng.executeScratch(scratchRequest(filePath, app && deps.length === 0 ? [app.path] : deps)), filePath, startedAt);
+        const result = await eng.executeScratch(scratchRequest(filePath, app && deps.length === 0 ? [app.path] : deps, text));
+        // A newer run replaced this one: its result is the one to show.
+        if (!token.isCancellationRequested) { handleScratchResult(result, filePath, startedAt); }
       },
     );
   }
@@ -432,12 +450,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
     window: vscode.window,
     iterationStore,
     setContext,
+    problems,
   };
 
   /** A scratch result belongs to the scratch file that ran, whatever editor is active now. */
   function handleScratchResult(result: ExecutionResult, filePath: string, startedAt: number): void {
     statusBar.setResult(result);
     outputChannel.displayResult(result, path.basename(filePath));
+    // Code that does not compile ran nothing: the last values stay, dimmed.
+    if (result.exitCode === COMPILE_ERROR_EXIT) { return; }
     const wsPath = path.dirname(filePath);
     decorationManager.setScratchResult(result, filePath, wsPath);
     // Its own run ends the dimming of a scratch file.
@@ -459,7 +480,17 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
   context.subscriptions.push(
     // The first edit since the last run dims the inline text of that file. An event with no change is a save.
     vscode.workspace.onDidChangeTextDocument((e) => {
-      if (e.document.languageId === 'al' && e.contentChanges.length > 0) { documentEdited(refocusDeps, e.document.uri.fsPath); }
+      if (e.document.languageId !== 'al' || e.contentChanges.length === 0) { return; }
+      const filePath = e.document.uri.fsPath;
+      documentEdited(refocusDeps, filePath);
+      // A scratch file runs as you type: the buffer, once the typing pauses.
+      if (!isScratchFile(filePath, scratchManager.getScratchDir())) { return; }
+      clearTimeout(typedRunTimer);
+      if (!vscode.workspace.getConfiguration('alchemist').get<boolean>('scratchRunOnType', true)) { return; }
+      typedRunTimer = setTimeout(() => {
+        // Closed in the meantime: deleted or moved.
+        if (!e.document.isClosed) { void runScratch(filePath, true, e.document.getText()); }
+      }, TYPED_RUN_DELAY_MS);
     }),
     // A cursor move repaints only when it changes the focused test.
     vscode.window.onDidChangeTextEditorSelection((e) => {
@@ -487,6 +518,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
 
       const filePath = doc.uri.fsPath;
       const scratch = isScratchFile(filePath, scratchManager.getScratchDir());
+      // The save runs the same text now.
+      if (scratch) { clearTimeout(typedRunTimer); }
       // 'affected': the runner works out which tests the change affects. 'all': every test, every time.
       const scope = readScope();
       if (scope === 'off') return;

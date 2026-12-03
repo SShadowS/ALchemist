@@ -110,6 +110,29 @@ suite('runScratchGated', () => {
     await second;
   });
 
+  test('a newer scratch run cancels the running one in the runner, and tells it so', async () => {
+    const { calls, ends, deps } = harness();
+    let cancels = 0;
+    deps.engine = async () => ({ cancel: async () => { cancels++; } }) as unknown as ExecutionEngine;
+    const cancelled: boolean[] = [];
+    const scratch = (name: string) => runScratchGated(deps, 'scratch-standalone', (_eng, token) => {
+      calls.push(`run ${name}`);
+      return new Promise<void>(resolve => { ends.push(() => { cancelled.push(token.isCancellationRequested); resolve(); }); });
+    });
+    const first = scratch('a');
+    await tick();
+    const second = scratch('b');
+    assert.strictEqual(cancels, 1);
+    ends[0]();
+    await first;
+    await tick();
+    ends[1]();
+    await second;
+    assert.deepStrictEqual(cancelled, [true, false]);
+    assert.strictEqual(cancels, 1, 'a run that ended is not cancelled');
+    assert.deepStrictEqual(calls.filter(c => c.startsWith('run ')), ['run a', 'run b']);
+  });
+
   test('no runner: nothing runs and the status bar is not touched', async () => {
     const { calls, scratch } = harness(false);
     await scratch('a');

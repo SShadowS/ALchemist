@@ -19,6 +19,7 @@ Live execution and inline feedback for AL (Business Central), like [Quokka.js](h
 |---------|-------------|
 | **Scratch pad** | Create standalone AL scratch files for quick experiments (`ALchemist: New Scratch File`), and find them again with `ALchemist: Open Scratch File...` (`Ctrl+Shift+A O`) |
 | **Scratch against an app** | The lens on the first line of a scratch file picks an app of the workspace. The scratch code can then call its tables, codeunits and enums |
+| **Compile errors as Problems** | When the apps do not compile, the errors of the test run show in the Problems view, on their file and line |
 | **Run on save** | Saving a file runs the tests the change can affect. AL Runner works out which ones. One run at a time: a newer save stops the running save and runs when it has ended, and a save never stops a run you started in the Test Explorer. After the first save that runs tests in a workspace, ALchemist asks once whether to keep this on there. `alchemist.runOnSave` changes it later |
 | **Inline values** | Captured variable values appear as ghost text at the statement that assigned them. After a test run they are the values of one test: the one your cursor is in, or else the first failing test that reached the open file. Hover a line to see that test's values for it. `ALchemist: Focus Test...` (`Ctrl+Shift+A F`) picks another test that reached the file. After you edit a file its inline text is dimmed until the next run of its app ends |
 | **Status bar** | One item. While a run is on it shows `Running`, then how many tests are done, or that the runner is compiling. After a run it shows passed/total for the whole run and the name of the focused test. It turns red only when a test failed or the run itself failed. A click opens a menu: Stop, Run Now, Run All Tests, Focus Test, Clear Results, Open Scratch File, Show Log. With no runner the menu has Open Install Guide and Find AL Runner Again |
@@ -72,7 +73,8 @@ codeunit 50000 Scratch
 - Scratch files are kept in ALchemist's own storage, outside your workspace. `ALchemist: Open Scratch File...` (`Ctrl+Shift+A O`, or the status bar menu) lists them, newest first.
 - `ALchemist: Move Scratch File to Workspace...` writes the file where you pick, removes the scratch copy and opens the new file.
 - `ALchemist: Delete Scratch File` asks first.
-- A scratch file is sent to AL Runner as inline code, as it is on disk. Nothing is written next to it.
+- A scratch file is sent to AL Runner as inline code. Nothing is written next to it.
+- It runs while you type, 0.4 seconds after the last keystroke, and on save. Code that does not compile leaves the last values in place, dimmed.
 
 ## Debugging
 
@@ -110,6 +112,7 @@ ALchemist starts `al-runner debug --stdio`. Breakpoints, pause, `Step Over`, `St
 |---------|---------|-------------|
 | `alchemist.alRunnerPath` | `""` | Path to the AL Runner 3 binary. Empty: the first AL Runner 3 on PATH. |
 | `alchemist.runOnSave` | `"affected"` | What saving an AL file runs. `affected`: the tests the change can affect, in the file's app and the apps that depend on it. `all`: every test of every app. `off`: nothing. A scratch file runs on every save unless this is `off`. An old `false` reads as `off`. |
+| `alchemist.scratchRunOnType` | `true` | Run a scratch file while you type, 0.4 seconds after the last keystroke. A newer run stops the one that is running. |
 | `alchemist.showInlineValues` | `true` | Show values, `Message()` output and the marks of failed tests inline. |
 | `alchemist.showHitCounts` | `true` | Show `×N` after lines that ran more than once. |
 | `alchemist.showScratchCoverage` | `true` | In scratch files, show a gutter mark on each line that ran and dim the lines that did not. |
@@ -160,6 +163,7 @@ On Linux `Ctrl+Shift+A` is also "Toggle Block Comment". In AL editors the chord 
 These wait on AL Runner, and each has an issue there:
 
 - **`Message()` output on test runs and scratch files that run against an app need a runner newer than the published 3.0.0-alpha.16**: a build of AL Runner `main` from 3 December 2026 or later, or the next alpha.
+- **A scratch file that does not compile gets no entry in the Problems view**, only "The code does not compile." in the log. ([#10250](https://github.com/aldevtools/BusinessCentral.AL.Runner/issues/10250))
 - **A failed test is not marked at its source line**, and stack frames in Test Results are text, not links. ([#9985](https://github.com/aldevtools/BusinessCentral.AL.Runner/issues/9985))
 - **Dependencies need source.** An app you only have as a compiled `.app` without source cannot be run against.
 - **The first run after a runner update is slow** when your app depends on Microsoft's apps: AL Runner compiles them once (about a minute) and caches the result.

@@ -367,6 +367,11 @@
           "default": "affected",
           "description": "What saving an AL file runs. A scratch file runs on every save unless this is off."
         },
+        "alchemist.scratchRunOnType": {
+          "type": "boolean",
+          "default": true,
+          "description": "Run a scratch file while you type, 0.4 seconds after the last keystroke. A newer run stops the one that is running."
+        },
         "alchemist.showInlineValues": {
           "type": "boolean",
           "default": true,

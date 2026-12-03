@@ -431,6 +431,22 @@ suite('ScratchManager: move and delete', () => {
     assert.deepStrictEqual(state.keys(), []);
   });
 
+  test('delete also removes the app.json an older version left in the folder', async () => {
+    await activeScratch();
+    fs.writeFileSync(path.join(bundleDir, 'app.json'), '{}');
+    answer('Delete');
+    await manager.deleteScratchFile();
+    assert.ok(!fs.existsSync(bundleDir));
+  });
+
+  test('delete keeps a folder that holds other files', async () => {
+    await activeScratch();
+    fs.writeFileSync(path.join(bundleDir, 'notes.txt'), 'mine');
+    answer('Delete');
+    await manager.deleteScratchFile();
+    assert.deepStrictEqual(fs.readdirSync(bundleDir), ['notes.txt']);
+  });
+
   test('delete on a non-scratch file warns and does nothing', async () => {
     const project = path.join(workspace, 'Project.al');
     fs.writeFileSync(project, TEXT);
@@ -627,6 +643,11 @@ suite('scratchRequest (a scratch file runs as inline code)', () => {
 
   test('project-aware: the app folders go along as sourcePaths', () => {
     assert.deepStrictEqual(scratchRequest(file, ['/ws/Lib', '/ws/MyApp']).sourcePaths, ['/ws/Lib', '/ws/MyApp']);
+  });
+
+  test('given a text, that is sent and the disk is not read', () => {
+    assert.strictEqual(scratchRequest(file, [], 'typed').inlineCode, 'typed');
+    assert.strictEqual(scratchRequest(path.join(dir, 'gone.al'), [], '').inlineCode, '');
   });
 
   test('a byte order mark is not sent', () => {

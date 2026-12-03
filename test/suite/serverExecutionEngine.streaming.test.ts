@@ -45,6 +45,31 @@ suite('ServerExecutionEngine: recorded v3 runTests', () => {
     assert.ok(i.sourceFile.endsWith('src/Lib.al'));
   });
 
+  test('apps that do not compile: the errors with their positions, and their texts for the log', async () => {
+    const texts = ['bad/src/Broken.al(6,13): error: expected an expression, found `;`', 'bad/src/Broken.al(6,13): error: expected RParen, found `;`'];
+    const stub = new StubProcess({ type: 'summary', protocolVersion: 2, exitCode: 3, total: 0,
+      compilationErrors: [{ file: 'bad/src/Broken.al', errors: texts }] });
+    const result = await new ServerExecutionEngine(stub).runTests({ sourcePaths: ['bad'] });
+    assert.strictEqual(result.exitCode, 3);
+    assert.deepStrictEqual(result.stderrOutput, texts);
+    assert.deepStrictEqual(result.compileErrors, [
+      { file: path.resolve('bad/src/Broken.al'), line: 6, column: 13, message: 'expected an expression, found `;`' },
+      { file: path.resolve('bad/src/Broken.al'), line: 6, column: 13, message: 'expected RParen, found `;`' },
+    ]);
+  });
+
+  test('a run that compiles has no compileErrors', async () => {
+    const result = await run();
+    assert.strictEqual(result.compileErrors, undefined);
+    assert.deepStrictEqual(result.stderrOutput, []);
+  });
+
+  test('scratch code that does not compile says so', async () => {
+    const stub = new StubProcess({ exitCode: 3, tests: [], warnings: ['no codeunit with an OnRun trigger in the app'] });
+    const result = await new ServerExecutionEngine(stub).executeScratch({ inlineCode: 'x', filePath: 's.al' });
+    assert.deepStrictEqual(result.stderrOutput, ['The code does not compile.']);
+  });
+
   test('a capture takes its own file (AL Runner #9986), with no coverage table at all', async () => {
     const ev: any = { type: 'test', name: 'x', method: 'X', status: 'pass',
       capturedValues: [{ scopeName: 'X', variableName: 'v', value: 1, statementId: 999, file: 'C:/app/src/X.al', line: 3 }] };
