@@ -130,7 +130,18 @@ Each stage leaves a working extension. Each starts with failing tests against re
    Not done: the `RunResult` type and the `runnerClient` rename from the design above. `ExecutionResult`
    and `execution/` stay as they are; the rename changes no behavior.
 
+## After the runner fixes (2026-12-03)
+
+Runner `main` at `10dd50ecb` closes #9983, #9984, #9986 and #9987. #9985 is open. Built on them: `Message()` on
+test runs, captures that take their own file, scratch files as inline `code` with `sourcePaths`. Scratch still
+asks for `"coverage": true`: the gutters and the dimming need the statements that did not run.
+Found on the way: a bare statement list with `sourcePaths` runs nothing (#10210).
+
 ## Risks
+
+- The version gate cannot tell the published alpha.16 from `main` with the fixes: both say `3.0.0-alpha.16`. On the
+  published build a scratch file that runs against an app is refused (`code` with `sourcePaths`), and test runs
+  have no messages. Raise the gate to the next alpha when it ships.
 
 - Users with compiled-only dependency apps have no path on v3. The changelog says so.
 - The protocol is alpha and refuses unknown request fields: one stale field breaks every run.

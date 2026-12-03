@@ -67,7 +67,7 @@ focus repaints nothing.
 
 | Surface | Shows | When |
 |---|---|---|
-| Inline text | Values of the focused test or the scratch run, `×N` hit counts, scratch `Message()` text, `✗ message` on a failed test | After a run, in every visible AL editor. Dimmed after an edit to that file. |
+| Inline text | Values of the focused test or the scratch run, `×N` hit counts, `Message()` text, `✗ message` on a failed test | After a run, in every visible AL editor. Dimmed after an edit to that file. |
 | CodeLens on a loop | `◀  3 of 10  ▶  Table` (or `◀  All (10)  ▶  Table`). The counter toggles between the stepped view and All. | The loop ran 2 or more times in the focused test or scratch run. Same lens in scratch files. |
 | CodeLens on line 1 of a scratch file | `Runs against: Sales App` or `Runs standalone`. Click picks the app. | Scratch files only. |
 | Status bar, one item | See the table below. Click opens the action menu. | Always. |
@@ -234,10 +234,10 @@ Key check:
 
 | Need | Issue | Until then |
 |---|---|---|
-| `Message()` output on test runs | #9984 | No inline messages on tests. No workaround. |
+| `Message()` output on test runs | #9984 | Landed on runner `main` 2026-12-03. Built: inline for the focused test, in its loop steps, in Test Results. |
 | Stack frames with file and line | #9985 | Failure mark on the test's `procedure` line. No stack-text parsing. |
-| Positions on captures in the test line | #9986 | Values paint when the app's summary arrives, not per test. |
-| `execute` with `code` and `sourcePaths` | #9987 | App scratch runs on save through a generated `app.json`. |
+| Positions on captures in the test line | #9986 | Landed. A capture takes its own file. Values still paint when the app's summary arrives, not per test: placement reads the statement table. |
+| `execute` with `code` and `sourcePaths` | #9987 | Landed. Scratch files run as inline code; no generated `app.json`. A bare statement list with `sourcePaths` runs nothing (#10210); ALchemist sends whole objects. |
 | Progress events during a cold compile | not filed | Time-based status text after 3 s without a test line. |
 | Cancel inside a test | none | Cancel ends after the current test; kill after 5 s, and the message says what it costs. |
 

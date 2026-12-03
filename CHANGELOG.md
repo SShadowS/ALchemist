@@ -46,7 +46,8 @@ Planned as 1.0.0. ALchemist now runs on AL Runner 3 (the Rust rewrite) and nothi
 - After you edit a file, its inline values, messages, hit counts and failure marks are dimmed. The dimming ends when a run of that file's app, or of an app that depends on it, ends without being stopped. A scratch file's dimming ends with its own run.
 
 ### Changed
-- A scratch file runs as a small generated app, which depends on the app you picked for it, if any. ALchemist writes the `app.json` next to the scratch file and removes it with the file.
+- A scratch file is sent to AL Runner as inline code, together with the app you picked for it and the apps that one depends on, if any. Nothing is written next to the scratch file.
+- `Message()` output of the focused test is shown inline, in its loop steps and in the test's output in Test Results.
 - `Save Scratch As...` is now `Move Scratch File to Workspace...`: it writes the file to the place you pick, closes the scratch editor, deletes the scratch copy and opens the new file. It used to leave the scratch copy behind. When the file cannot be written, nothing is closed or deleted.
 - `Delete Scratch File` asks first, and unsaved changes in the scratch file no longer raise a save prompt on the way.
 - `Message()` output in scratch files is placed by statement, not by matching `Message(` in the source text.
@@ -87,7 +88,7 @@ Planned as 1.0.0. ALchemist now runs on AL Runner 3 (the Rust rewrite) and nothi
 - A file is a scratch file only when it lies in ALchemist's scratch folder. A workspace path that merely contained `alchemist-scratch` used to be run as a scratch file.
 
 ### Known limits
-- No inline `Message()` output on test runs yet (aldevtools/BusinessCentral.AL.Runner#9984).
+- `Message()` output on test runs and scratch files that run against an app need a runner newer than the published 3.0.0-alpha.16 (aldevtools/BusinessCentral.AL.Runner#9984 and #9987, both on `main`).
 - A failed test is not marked at its source line, and stack frames are text (aldevtools/BusinessCentral.AL.Runner#9985).
 - AL Runner 3 is in alpha. Its protocol refuses fields it does not know, so a runner newer than the one tested here can break a run until ALchemist catches up.
 

@@ -23,7 +23,7 @@ Live execution and inline feedback for AL (Business Central), like [Quokka.js](h
 | **Inline values** | Captured variable values appear as ghost text at the statement that assigned them. After a test run they are the values of one test: the one your cursor is in, or else the first failing test that reached the open file. Hover a line to see that test's values for it. `ALchemist: Focus Test...` (`Ctrl+Shift+A F`) picks another test that reached the file. After you edit a file its inline text is dimmed until the next run of its app ends |
 | **Status bar** | One item. While a run is on it shows `Running`, then how many tests are done, or that the runner is compiling. After a run it shows passed/total for the whole run and the name of the focused test. It turns red only when a test failed or the run itself failed. A click opens a menu: Stop, Run Now, Run All Tests, Focus Test, Clear Results, Open Scratch File, Show Log. With no runner the menu has Open Install Guide and Find AL Runner Again |
 | **Failure marks** | Every failed test gets a red mark and its message where it failed, or on its `procedure` line when the runner gives no position |
-| **Inline Message output** | `Message()` results appear next to the calling line (scratch runs, see Known limits) |
+| **Inline Message output** | `Message()` results appear next to the calling line, for the focused test and for scratch runs |
 | **Iteration stepper** | A loop that ran twice or more gets a lens above it: `◀  3 of 10  ▶  Table`. Step with the arrows or `Alt+.` and `Alt+,`. Click the counter to go back to all iterations. While you step, the lines of that loop show the values of one iteration; the rest of the file keeps its values. Hover a line of the loop to see that iteration's values and what they were one iteration before |
 | **Iteration table panel** | A panel listing every iteration with every variable the loop captured |
 | **Inline hit counts** | A line that ran more than once shows `×N` |
@@ -72,7 +72,7 @@ codeunit 50000 Scratch
 - Scratch files are kept in ALchemist's own storage, outside your workspace. `ALchemist: Open Scratch File...` (`Ctrl+Shift+A O`, or the status bar menu) lists them, newest first.
 - `ALchemist: Move Scratch File to Workspace...` writes the file where you pick, removes the scratch copy and opens the new file.
 - `ALchemist: Delete Scratch File` asks first.
-- ALchemist writes a small `app.json` next to each scratch file, because AL Runner runs app folders. It is removed with the scratch file.
+- A scratch file is sent to AL Runner as inline code, as it is on disk. Nothing is written next to it.
 
 ## Debugging
 
@@ -159,7 +159,7 @@ On Linux `Ctrl+Shift+A` is also "Toggle Block Comment". In AL editors the chord 
 
 These wait on AL Runner, and each has an issue there:
 
-- **No inline `Message()` output on test runs.** Scratch runs have it. ([#9984](https://github.com/aldevtools/BusinessCentral.AL.Runner/issues/9984))
+- **`Message()` output on test runs and scratch files that run against an app need a runner newer than the published 3.0.0-alpha.16**: a build of AL Runner `main` from 3 December 2026 or later, or the next alpha.
 - **A failed test is not marked at its source line**, and stack frames in Test Results are text, not links. ([#9985](https://github.com/aldevtools/BusinessCentral.AL.Runner/issues/9985))
 - **Dependencies need source.** An app you only have as a compiled `.app` without source cannot be run against.
 - **The first run after a runner update is slow** when your app depends on Microsoft's apps: AL Runner compiles them once (about a minute) and caches the result.
