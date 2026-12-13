@@ -1,0 +1,11 @@
+{
+  "name": "al-language-stub",
+  "displayName": "AL language id for the wiring tests",
+  "description": "Stands in for the Microsoft AL extension: gives .al files the language id `al`.",
+  "publisher": "alchemist-tests",
+  "version": "0.0.1",
+  "engines": { "vscode": "^1.88.0" },
+  "contributes": {
+    "languages": [{ "id": "al", "extensions": [".al"] }]
+  }
+}

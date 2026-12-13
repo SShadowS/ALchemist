@@ -1,0 +1,205 @@
+import * as assert from 'assert';
+import * as fs from 'fs';
+import * as path from 'path';
+import type { TestHooks } from '../../src/extension';
+import { resolveReleasedRunner, pinRunnerViaEnv } from '../helpers/releasedRunner';
+
+/**
+ * The wiring of `activate()` in a real VS Code with a real runner: what the unit suites cannot reach.
+ * runSmokeTests.ts opens the generated folder `ALCHEMIST_WIRING_WS` as the workspace.
+ */
+const WS = process.env.ALCHEMIST_WIRING_WS ?? '';
+
+const BROKEN = 'codeunit 50000 Broken\n{\n    procedure Run()\n    begin\n        Message(;\n    end;\n}\n';
+const FIXED = BROKEN.replace('Message(;', "Message('ok');");
+const TESTS = 'codeunit 50001 T\n{\n    Subtype = Test;\n\n    [Test]\n    procedure A()\n    begin\n    end;\n}\n';
+
+const SCRATCH_OK = `codeunit 50000 Scratch
+{
+    trigger OnRun()
+    var
+        total: Integer;
+    begin
+        total := 40 + 2;
+    end;
+}
+`;
+const SCRATCH_BROKEN = SCRATCH_OK.replace('total := 40 + 2;', 'total := 40 + ;');
+
+// TDD mode: the test calls a procedure Calc does not declare.
+const TDD_CALC = 'codeunit 50100 Calc\n{\n}\n';
+const TDD_TESTS = `codeunit 50101 TddTests
+{
+    Subtype = Test;
+
+    [Test]
+    procedure Multiplies()
+    var
+        Calc: Codeunit Calc;
+    begin
+        if Calc.Multiply(2, 3) <> 6 then Error('bad');
+    end;
+}
+`;
+
+// Per-test coverage: each test runs one procedure; the exit lines are 4 and 9 (0-based).
+const COV_MATH = `codeunit 50200 Math
+{
+    procedure Add(a: Integer; b: Integer): Integer
+    begin
+        exit(a + b);
+    end;
+
+    procedure Sub(a: Integer; b: Integer): Integer
+    begin
+        exit(a - b);
+    end;
+}
+`;
+const COV_TESTS = `codeunit 50201 MathTests
+{
+    Subtype = Test;
+
+    [Test]
+    procedure TestAdd()
+    var
+        M: Codeunit Math;
+    begin
+        if M.Add(2, 3) <> 5 then Error('add');
+    end;
+
+    [Test]
+    procedure TestSub()
+    var
+        M: Codeunit Math;
+    begin
+        if M.Sub(5, 3) <> 2 then Error('sub');
+    end;
+}
+`;
+
+/** One app in its own folder of the workspace: the model stops at the first app.json, so none sits at the root. */
+function writeApp(folder: string, id: string, files: Record<string, string>): string {
+  const dir = path.join(WS, folder);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'app.json'), JSON.stringify({
+    id, name: folder, publisher: 'Probe', version: '1.0.0.0', dependencies: [],
+  }));
+  for (const [name, text] of Object.entries(files)) { fs.writeFileSync(path.join(dir, name), text); }
+  return dir;
+}
+
+/** Waits until `probe` returns a value. A first run compiles, so the wait is long. */
+async function until<T>(what: string, probe: () => T | undefined | false, ms = 45_000): Promise<T> {
+  const end = Date.now() + ms;
+  for (;;) {
+    const value = probe();
+    if (value) { return value; }
+    if (Date.now() > end) { throw new Error(`timed out waiting for ${what}`); }
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+}
+
+suite('Wiring: activate() in a real VS Code', function () {
+  this.timeout(120_000);
+
+  const vscode = require('vscode');
+  let hooks: TestHooks;
+  const statusText = (): string => hooks.getStatusBar().text;
+  let brokenDir: string, tddDir: string, covDir: string;
+  const runnerProblems = () => vscode.languages.getDiagnostics()
+    .flatMap(([uri, ds]: [any, any[]]) => ds.filter(d => d.source === 'AL Runner').map(d => `${uri.fsPath}: ${d.message}`));
+
+  suiteSetup(async () => {
+    assert.ok(WS, 'ALCHEMIST_WIRING_WS must name the workspace folder (runSmokeTests.ts)');
+    brokenDir = writeApp('broken', '82220000-0000-0000-0000-0000000000e1', { 'Broken.al': BROKEN, 'Tests.al': TESTS });
+    tddDir = writeApp('tdd', '82220000-0000-0000-0000-0000000000e2', { 'Calc.al': TDD_CALC, 'Tests.al': TDD_TESTS });
+    covDir = writeApp('cov', '82220000-0000-0000-0000-0000000000e3', { 'Math.al': COV_MATH, 'Tests.al': COV_TESTS });
+
+    pinRunnerViaEnv(resolveReleasedRunner(), vscode.workspace.getConfiguration('alchemist').get('alRunnerPath') as string | undefined);
+    const ext = vscode.extensions.getExtension('SShadowSdk.al-chemist');
+    assert.ok(ext, 'ALchemist must be registered');
+    hooks = (await ext.activate()) as TestHooks;
+    assert.ok(hooks, 'activate() must return TestHooks');
+    await hooks.awaitEngineReady();
+  });
+
+  test('a test run of an app that does not compile puts the error in Problems, and the next run removes it', async () => {
+    const broken = vscode.Uri.file(path.join(brokenDir, 'Broken.al'));
+    const app = hooks.getWorkspaceModel().getAppContaining(broken.fsPath);
+    assert.ok(app, 'the generated app must be in the workspace model: is this window open on ALCHEMIST_WIRING_WS?');
+    const ours = () => vscode.languages.getDiagnostics(broken).filter((d: any) => d.source === 'AL Runner');
+
+    await hooks.runApp(app.id);
+    const [problem] = ours();
+    assert.ok(problem, `Broken.al must have a problem; status: ${statusText()}; all diagnostics: ${JSON.stringify(vscode.languages.getDiagnostics())}`);
+    assert.strictEqual(problem.severity, vscode.DiagnosticSeverity.Error);
+    assert.deepStrictEqual([problem.range.start.line, problem.range.start.character], [4, 16], 'at `;` of `Message(;`');
+
+    fs.writeFileSync(broken.fsPath, FIXED);
+    await hooks.runApp(app.id);
+    assert.deepStrictEqual(ours(), [], 'the run that compiles clears the problem');
+    assert.strictEqual(statusText(), '$(check) 1/1');
+  });
+
+  test('a scratch file runs as it is typed, unsaved, and code that does not compile keeps the values', async () => {
+    await vscode.commands.executeCommand('alchemist.newScratchFile');
+    const editor = vscode.window.activeTextEditor;
+    assert.strictEqual(editor.document.languageId, 'al', 'the al-language stub must be loaded');
+    const file = editor.document.uri.fsPath;
+    const whole = () => new vscode.Range(0, 0, editor.document.lineCount, 0);
+    const totals = () => (hooks.getDecorationManager().getValueSource(file)?.captures ?? [])
+      .filter(c => c.variableName.toLowerCase() === 'total').map(c => c.value);
+
+    await editor.edit((b: any) => b.replace(whole(), SCRATCH_OK));
+    await until('the value of the typed run', () => totals().includes('42'));
+    assert.strictEqual(editor.document.isDirty, true, 'the run took the buffer: nothing was saved');
+    assert.ok(statusText().startsWith('$(check) Scratch '), statusText());
+
+    await editor.edit((b: any) => b.replace(whole(), SCRATCH_BROKEN));
+    await until('the status of the typed run that does not compile', () => statusText() === '$(edit) Scratch does not compile yet');
+    assert.ok(totals().includes('42'), 'the last values stay');
+
+    await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');
+  });
+
+  test('TDD mode: a test that calls a procedure that does not exist runs against a stub', async () => {
+    const app = hooks.getWorkspaceModel().getAppContaining(vscode.Uri.file(path.join(tddDir, 'Tests.al')).fsPath);
+    assert.ok(app, 'the TDD app must be in the workspace model');
+    const config = () => vscode.workspace.getConfiguration('alchemist');
+
+    await hooks.runApp(app.id);
+    assert.strictEqual(statusText(), '$(error) Run failed', 'without TDD mode the call does not compile');
+    assert.ok(runnerProblems().some((p: string) => /Multiply/.test(p)), JSON.stringify(runnerProblems()));
+
+    try {
+      await config().update('tddMode', true, vscode.ConfigurationTarget.Workspace);
+      assert.strictEqual(config().get('tddMode'), true);
+      await hooks.runApp(app.id);
+      assert.deepStrictEqual(runnerProblems(), [], 'the run with the stub compiles');
+      assert.match(statusText(), /^\$\(error\) 0\/1\b/, 'one test ran, against the stub, and failed');
+    } finally {
+      await config().update('tddMode', undefined, vscode.ConfigurationTarget.Workspace);
+    }
+  });
+
+  test('per-test coverage: each file names the tests that ran it, and a test\'s details are only its statements', async () => {
+    const app = hooks.getWorkspaceModel().getAppContaining(vscode.Uri.file(path.join(covDir, 'Tests.al')).fsPath);
+    assert.ok(app, 'the coverage app must be in the workspace model');
+    await hooks.runApp(app.id);
+    assert.strictEqual(statusText(), '$(check) 2/2');
+
+    const controller = hooks.getTestController();
+    const same = (a: string, b: string) => path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
+    const math = controller.lastCoverage.find(fc => same(fc.uri.fsPath, path.join(covDir, 'Math.al')));
+    assert.ok(math, `Math.al must have coverage: ${controller.lastCoverage.map(fc => fc.uri.fsPath).join(', ')}`);
+    assert.deepStrictEqual((math.includesTests ?? []).map(i => i.label).sort(), ['TestAdd', 'TestSub']);
+
+    const item = (label: string) => [...controller.getTestItemsById().values()].find(i => i.label === label)!;
+    const linesOf = async (label: string) =>
+      ((await controller.runProfile.loadDetailedCoverageForTest!(undefined as any, math, item(label), undefined as any)) as any[])
+        .map(d => d.location.start.line);
+    assert.deepStrictEqual(await linesOf('TestAdd'), [4], 'TestAdd ran only the exit of Add');
+    assert.deepStrictEqual(await linesOf('TestSub'), [9], 'TestSub ran only the exit of Sub');
+  });
+});
