@@ -118,6 +118,45 @@ const LISTED_TESTS = `codeunit 50401 ListedTests
 }
 `;
 
+// Profile Tests: one test, so no two tests share a key (ALchemist sends no `testIsolation`).
+const PROFILE_TABLE = `table 50500 "Prof Row"
+{
+    fields
+    {
+        field(1; Id; Integer) { }
+    }
+    keys { key(PK; Id) { Clustered = true; } }
+}
+`;
+// The first statement of InsertThree, the `for`, is on line 8 (1-based).
+const PROFILE_LIB = `codeunit 50501 ProfLib
+{
+    procedure InsertThree()
+    var
+        r: Record "Prof Row";
+        i: Integer;
+    begin
+        for i := 1 to 3 do begin
+            r.Id := i;
+            r.Insert();
+        end;
+    end;
+}
+`;
+const PROFILE_TESTS = `codeunit 50502 ProfTests
+{
+    Subtype = Test;
+
+    [Test]
+    procedure InsertsThree()
+    var
+        L: Codeunit ProfLib;
+    begin
+        L.InsertThree();
+    end;
+}
+`;
+
 /** One app in its own folder of the workspace: the model stops at the first app.json, so none sits at the root. */
 function writeApp(folder: string, id: string, files: Record<string, string>): string {
   const dir = path.join(WS, folder);
@@ -146,7 +185,7 @@ suite('Wiring: activate() in a real VS Code', function () {
   const vscode = require('vscode');
   let hooks: TestHooks;
   const statusText = (): string => hooks.getStatusBar().text;
-  let brokenDir: string, tddDir: string, covDir: string, noTestDir: string, framesDir: string, listedDir: string;
+  let brokenDir: string, tddDir: string, covDir: string, noTestDir: string, framesDir: string, listedDir: string, profileDir: string;
   const runnerProblems = () => vscode.languages.getDiagnostics()
     .flatMap(([uri, ds]: [any, any[]]) => ds.filter(d => d.source === 'AL Runner').map(d => `${uri.fsPath}: ${d.message}`));
 
@@ -158,6 +197,7 @@ suite('Wiring: activate() in a real VS Code', function () {
     noTestDir = writeApp('notest', '82220000-0000-0000-0000-0000000000e4', { 'Broken.al': BROKEN });
     framesDir = writeApp('frames', '82220000-0000-0000-0000-0000000000e5', { 'Lib.al': FRAMES_LIB, 'Tests.al': FRAMES_TESTS });
     listedDir = writeApp('listed', '82220000-0000-0000-0000-0000000000e6', { 'Tests.al': LISTED_TESTS });
+    profileDir = writeApp('profile', '82220000-0000-0000-0000-0000000000e7', { 'Row.al': PROFILE_TABLE, 'Lib.al': PROFILE_LIB, 'Tests.al': PROFILE_TESTS });
 
     pinRunnerViaEnv(resolveReleasedRunner(), vscode.workspace.getConfiguration('alchemist').get('alRunnerPath') as string | undefined);
     const ext = vscode.extensions.getExtension('SShadowSdk.al-chemist');
@@ -310,5 +350,50 @@ suite('Wiring: activate() in a real VS Code', function () {
         .map(d => d.location.start.line);
     assert.deepStrictEqual(await linesOf('TestAdd'), [4], 'TestAdd ran only the exit of Add');
     assert.deepStrictEqual(await linesOf('TestSub'), [9], 'TestSub ran only the exit of Sub');
+  });
+
+  test('a profile run writes one .alcpuprofile and opens it', async () => {
+    const app = hooks.getWorkspaceModel().getAppContaining(vscode.Uri.file(path.join(profileDir, 'Tests.al')).fsPath);
+    assert.ok(app, 'the profile app must be in the workspace model');
+    await hooks.profileApp(app.id);
+    assert.strictEqual(statusText(), '$(check) 1/1');
+    const profileTabs = () => vscode.window.tabGroups.all.flatMap((g: any) => g.tabs)
+      .filter((t: any) => typeof t.input?.uri?.path === 'string' && t.input.uri.path.endsWith('.alcpuprofile'));
+    await until('the profile tab', () => profileTabs().length > 0, 10_000);
+    const tabs = profileTabs();
+    assert.strictEqual(tabs.length, 1, JSON.stringify(tabs.map((t: any) => t.input.uri.fsPath)));
+    assert.ok(fs.existsSync(tabs[0].input.uri.fsPath), tabs[0].input.uri.fsPath);
+    assert.ok(!hooks.getDecorationManager().getBuckets().some(b => b.appPath === app.path), 'a profile run paints nothing');
+  });
+
+  test('after a profile run the library routine says how many record operations it made', async () => {
+    const lib = vscode.Uri.file(path.join(profileDir, 'Lib.al'));
+    const app = hooks.getWorkspaceModel().getAppContaining(lib.fsPath);
+    assert.ok(app, 'the profile app must be in the workspace model');
+    await hooks.profileApp(app.id);
+    /** 0-based line of the `for`, the first statement of InsertThree. */
+    const line = 7;
+
+    // The runner's url, normalised, must match VS Code's own path of the file.
+    const routines = hooks.getProfileStore().forFile(lib.fsPath);
+    assert.strictEqual(routines.length, 1, JSON.stringify(hooks.getProfileStore().routines()));
+    assert.deepStrictEqual(routines[0].ops, [{ name: 'Insert "Prof Row"', count: 3 }]);
+    assert.strictEqual(routines[0].line, line);
+
+    // The lens and hover commands need the document open.
+    const editor = await vscode.window.showTextDocument(lib);
+    const lenses: any[] = await vscode.commands.executeCommand('vscode.executeCodeLensProvider', lib);
+    const ours = lenses.filter(l => l.command?.title?.includes('3 record operations'));
+    assert.strictEqual(ours.length, 1, JSON.stringify(lenses.map(l => l.command?.title)));
+    assert.strictEqual(ours[0].range.start.line, line);
+
+    const hovers: any[] = await vscode.commands.executeCommand('vscode.executeHoverProvider', lib, new vscode.Position(line, 8));
+    const text = hovers.flatMap(h => h.contents).map((c: any) => (typeof c === 'string' ? c : c.value)).join('\n');
+    assert.ok(text.includes('Insert "Prof Row"'), text);
+
+    // An edit makes the lines of that file uncertain: its routines go.
+    await editor.edit((b: any) => b.insert(new vscode.Position(0, 0), '\n'));
+    await until('the edited file\'s routines to go', () => hooks.getProfileStore().forFile(lib.fsPath).length === 0, 5_000);
+    await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');
   });
 });
