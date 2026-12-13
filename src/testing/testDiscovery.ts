@@ -84,6 +84,33 @@ export function discoverTestsFromContent(content: string, fileName: string): Dis
   return codeunits;
 }
 
+/** A test as AL Runner's `listTests` gives it (#10245). `line` is the 1-based procedure line; `column` counts bytes. */
+export interface ListedTest {
+  codeunit: number;
+  codeunitName: string;
+  column: number;
+  file: string;
+  line: number;
+  method: string;
+  name: string;
+}
+
+/** One app's listed tests as tree codeunits: grouped by file and codeunit, in the order given. */
+export function codeunitsFromList(appPath: string, tests: ListedTest[]): DiscoveredTestCodeunit[] {
+  const codeunits = new Map<string, DiscoveredTestCodeunit>();
+  for (const t of tests) {
+    const fileName = path.relative(appPath, path.resolve(t.file));
+    const key = `${fileName}|${t.codeunit}`;
+    let cu = codeunits.get(key);
+    if (!cu) {
+      cu = { codeunitName: t.codeunitName, codeunitId: t.codeunit, fileName, tests: [] };
+      codeunits.set(key, cu);
+    }
+    cu.tests.push({ name: t.method, line: t.line - 1, procedureLine: t.line - 1 });
+  }
+  return [...codeunits.values()];
+}
+
 export function discoverTestsInWorkspaceSync(workspacePath: string): DiscoveredTestCodeunit[] {
   const allCodeunits: DiscoveredTestCodeunit[] = [];
   const alFiles = findAlFilesSync(workspacePath);

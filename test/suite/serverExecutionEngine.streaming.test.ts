@@ -249,7 +249,7 @@ suite('ServerExecutionEngine v2 passthrough', () => {
   test('onTest callback fires per streaming test event', async () => {
     const ev1: any = { type: 'test', name: 'A', status: 'pass', durationMs: 1 };
     const ev2: any = { type: 'test', name: 'B', status: 'fail', durationMs: 2,
-                       message: 'oops', errorKind: 'runtime' };
+                       message: 'oops' };
     const stub = new StubProcess({
       type: 'summary', exitCode: 1, passed: 1, failed: 1, errors: 0, total: 2, protocolVersion: 2,
     }, [ev1, ev2]);
@@ -259,7 +259,7 @@ suite('ServerExecutionEngine v2 passthrough', () => {
     assert.strictEqual(seen.length, 2);
     assert.strictEqual(seen[0].name, 'A');
     assert.strictEqual(result.tests.length, 2);
-    assert.strictEqual(result.tests[1].errorKind, 'runtime');
+    assert.strictEqual(result.tests[1].message, 'oops');
   });
 
   test('preserves pass→passed status mapping (Plan B+D regression)', async () => {
@@ -318,9 +318,10 @@ suite('ServerExecutionEngine v2 passthrough', () => {
   test('v2 test event populates v2 fields on TestResult', async () => {
     const ev: any = {
       type: 'test', name: 'F', status: 'fail', durationMs: 10,
-      message: 'boom', errorKind: 'assertion',
-      alSourceFile: 'src/X.al', alSourceLine: 42, alSourceColumn: 5,
-      stackFrames: [{ name: 'Foo.Bar', line: 42, presentationHint: 'normal' }],
+      message: 'boom',
+      // No build sends these: they are ignored.
+      alSourceFile: 'src/X.al', alSourceLine: 42, alSourceColumn: 5, errorKind: 'assertion',
+      stackFrames: ['"Foo"(CodeUnit 1).Bar line 2'],
       messages: ['inside'], capturedValues: [{ scopeName: 's', variableName: 'v', value: '1', statementId: 0 }],
     };
     const stub = new StubProcess({
@@ -329,9 +330,10 @@ suite('ServerExecutionEngine v2 passthrough', () => {
     const engine = new ServerExecutionEngine(stub);
     const result = await engine.runTests({ sourcePaths: ['./src'] }, () => {});
     const t = result.tests[0];
-    assert.strictEqual(t.alSourceFile, 'src/X.al');
-    assert.strictEqual(t.errorKind, 'assertion');
-    assert.strictEqual(t.stackFrames!.length, 1);
+    assert.strictEqual(t.alSourceLine, undefined);
+    assert.strictEqual(t.alSourceColumn, undefined);
+    assert.ok(!('alSourceFile' in t) && !('errorKind' in t));
+    assert.deepStrictEqual(t.stackFrames, ['"Foo"(CodeUnit 1).Bar line 2']);
     assert.deepStrictEqual(t.messages, ['inside']);
     assert.strictEqual(t.capturedValues!.length, 1);
   });
@@ -424,9 +426,8 @@ suite('ServerExecutionEngine v2 passthrough', () => {
   test('v2 flattens per-test capturedValues into top-level result.capturedValues (v1 shape)', async () => {
     const ev: any = {
       type: 'test', name: 'A', status: 'pass', durationMs: 1,
-      alSourceFile: 'src/Calc.Codeunit.al',
       capturedValues: [
-        { scopeName: 's1', objectName: 'CodeunitFoo', variableName: 'x', value: '1', statementId: 0 },
+        { scopeName: 's1', objectName: 'CodeunitFoo', alSourceFile: 'src/Calc.Codeunit.al', variableName: 'x', value: '1', statementId: 0 },
         { scopeName: 's2', objectName: 'CodeunitFoo', variableName: 'y', value: 42, statementId: 1 },
       ],
     };
@@ -442,6 +443,17 @@ suite('ServerExecutionEngine v2 passthrough', () => {
     assert.strictEqual(result.capturedValues[0].value, '1');
     // Numeric value JSON-stringified per v2ToV1Captured.
     assert.strictEqual(result.capturedValues[1].value, '42');
+  });
+
+  test('the failure file never becomes the file of a capture', async () => {
+    const ev: any = {
+      type: 'test', name: 'A', status: 'fail', alSourceFile: 'src/Fail.al',
+      frames: [{ name: 'T.A', file: 'C:/a/src/Fail.al', line: 3, column: 9 }],
+      capturedValues: [{ scopeName: 's', objectName: 'CodeunitFoo', variableName: 'x', value: '1', statementId: 0 }],
+    };
+    const stub = new StubProcess({ type: 'summary', exitCode: 1, passed: 0, failed: 1, errors: 0, total: 1, protocolVersion: 2 }, [ev]);
+    const result = await new ServerExecutionEngine(stub).runTests({ sourcePaths: ['./src'] });
+    assert.strictEqual(result.capturedValues[0].sourceFile, 'CodeunitFoo');
   });
 
   test('v2 with no per-test data → empty top-level arrays', async () => {
@@ -466,31 +478,7 @@ suite('v2ToV1Captured translator', () => {
 
   test('v2ToV1Captured with alSourceFile prefers it over objectName', () => {
     const { v2ToV1Captured } = require('../../src/execution/captureValueAdapter');
-    const v2: any = { scopeName: 's', objectName: 'Codeunit Foo', variableName: 'x', value: '1', statementId: 0 };
-    const v1 = v2ToV1Captured(v2, 'src/Foo.al');
-    assert.strictEqual(v1.sourceFile, 'src/Foo.al');
-  });
-
-  test('v2ToV1Captured prefers capture own alSourceFile over fallback', () => {
-    const { v2ToV1Captured } = require('../../src/execution/captureValueAdapter');
-    const v2: any = {
-      scopeName: 's',
-      objectName: 'CU1',
-      alSourceFile: 'CU1.al',  // per-capture (most specific)
-      variableName: 'myint',
-      value: '1',
-      statementId: 0,
-    };
-    // Fallback would be the test event's alSourceFile (the test codeunit's file).
-    // Capture's own alSourceFile must win.
-    const v1 = v2ToV1Captured(v2, 'TestCU1.al');
-    assert.strictEqual(v1.sourceFile, 'CU1.al');
-  });
-
-  test('v2ToV1Captured without per-capture alSourceFile falls back to event arg', () => {
-    const { v2ToV1Captured } = require('../../src/execution/captureValueAdapter');
-    const v2: any = { scopeName: 's', objectName: 'CU1', variableName: 'x', value: '1', statementId: 0 };
-    const v1 = v2ToV1Captured(v2, 'TestCU1.al');
-    assert.strictEqual(v1.sourceFile, 'TestCU1.al');
+    const v2: any = { scopeName: 's', objectName: 'CU1', alSourceFile: 'CU1.al', variableName: 'x', value: '1', statementId: 0 };
+    assert.strictEqual(v2ToV1Captured(v2).sourceFile, 'CU1.al');
   });
 });

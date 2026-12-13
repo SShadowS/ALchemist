@@ -11,7 +11,7 @@ import { AlchemistOutputChannel } from './output/outputChannel';
 import { StatusBarManager, RunMode, menuItems, COMPILE_ERROR_EXIT } from './output/statusBar';
 import { LatestRun } from './testing/latestRun';
 import { ExecutionResult } from './runner/outputParser';
-import { showCompileErrors, ProblemSink } from './output/compileProblems';
+import { showCompileErrors, showScratchCompileErrors, ProblemSink } from './output/compileProblems';
 import { AlApp } from './workspace/types';
 import { ScratchManager, isScratchFile, scratchAppFor, scratchRequest } from './scratch/scratchManager';
 import { ScratchAppLens } from './scratch/scratchAppLens';
@@ -134,7 +134,7 @@ export interface ResultDeps extends RefocusDeps {
   log: Pick<AlchemistOutputChannel, 'appendLine' | 'displayResult'>;
   model: Pick<WorkspaceModel, 'getDependencies'>;
   /** The Problems view. A run empties it when it starts. */
-  problems?: ProblemSink;
+  problems?: Pick<ProblemSink, 'set'>;
 }
 
 type PaintDeps = Pick<RefocusDeps, 'manager' | 'window' | 'iterationStore'>;
@@ -316,6 +316,8 @@ export interface TestHooks {
   /** Runs every test of one app through the test controller, as Run All does. */
   runApp(appId: string): Promise<void>;
   getTestController(): AlchemistTestController;
+  /** What the runner says it knows; empty with no runner. */
+  capabilities(): Promise<ReadonlySet<string>>;
 }
 
 export async function activate(context: vscode.ExtensionContext): Promise<TestHooks | undefined> {
@@ -352,12 +354,17 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
         statusBar.setRunning('test');
       },
       onProgress: done => statusBar.setProgress(done),
+      onPhase: phase => statusBar.setPhase(phase),
       onResult: (result, app) => handleTestResult(refocusDeps, result, app, runStartedAt),
       onRunEnd: () => {
         void vscode.commands.executeCommand('setContext', 'alchemist.running', false);
         statusBar.clearRunning();
       },
-    }, { tdd: () => vscode.workspace.getConfiguration('alchemist').get<boolean>('tddMode', false) });
+    }, {
+      tdd: () => vscode.workspace.getConfiguration('alchemist').get<boolean>('tddMode', false),
+      // No wait for the runner lookup: with no engine yet the scan is the tree.
+      listTests: appPath => executionEngine?.listTests([appPath]) ?? Promise.resolve(undefined),
+    });
     testController.setDecorationManager(decorationManager);
   } catch (err: any) {
     console.error('ALchemist: failed to initialize components:', err);
@@ -385,6 +392,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
       const note = reason === undefined ? untestedNote(runnerManager.getVersion()) : undefined;
       statusBar.setRunnerNote(note);
       if (note) { outputChannel.appendLine(note); }
+      // The runner's list replaces the scan once there is an engine to ask.
+      if (reason === undefined) { void testController.refreshTestsFromModel(workspaceModel); }
     });
     return executionEngineReady;
   }
@@ -464,6 +473,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
   function handleScratchResult(result: ExecutionResult, filePath: string, startedAt: number, typed: boolean): void {
     statusBar.setResult(result, typed);
     outputChannel.displayResult(result, path.basename(filePath));
+    showScratchCompileErrors(problems, filePath, result);
     // Code that does not compile ran nothing: the last values stay, dimmed.
     if (result.exitCode === COMPILE_ERROR_EXIT) { return; }
     const wsPath = path.dirname(filePath);
@@ -495,8 +505,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
       clearTimeout(typedRunTimer);
       if (!vscode.workspace.getConfiguration('alchemist').get<boolean>('scratchRunOnType', true)) { return; }
       typedRunTimer = setTimeout(() => {
-        // Closed in the meantime: deleted or moved.
-        if (!e.document.isClosed) { void runScratch(filePath, true, e.document.getText()); }
+        // Only a file an editor shows: a revert on close is an edit too, and VS Code keeps the closed document a while.
+        if (vscode.window.visibleTextEditors.some(ed => ed.document === e.document)) { void runScratch(filePath, true, e.document.getText()); }
       }, TYPED_RUN_DELAY_MS);
     }),
     // A cursor move repaints only when it changes the focused test.
@@ -703,6 +713,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
       awaitEngineReady: () => executionEngineReady,
       runApp: async (appId) => { await runViaController([appId]); },
       getTestController: () => testController,
+      capabilities: () => serverProcess?.capabilities() ?? Promise.resolve(new Set<string>()),
     };
   }
   return undefined;

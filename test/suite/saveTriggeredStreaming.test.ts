@@ -40,6 +40,7 @@ class StreamingFakeEngine implements ExecutionEngine {
   async executeScratch(_req: ExecuteScratchRequest): Promise<ExecutionResult> {
     throw new Error('not used');
   }
+  async listTests(): Promise<undefined> { return undefined; }
   isHealthy(): boolean { return true; }
   async cancel(): Promise<void> { /* noop */ }
   async stop(): Promise<boolean> { return true; }

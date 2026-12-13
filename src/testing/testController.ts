@@ -1,10 +1,10 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
-import { discoverTestsInWorkspaceSync, DiscoveredTestCodeunit } from './testDiscovery';
-import { classifyTest } from '../runner/testOutcome';
+import { discoverTestsInWorkspaceSync, DiscoveredTestCodeunit, ListedTest, codeunitsFromList } from './testDiscovery';
+import { classifyTest, failureFrame } from '../runner/testOutcome';
 import { ExecutionEngine, RunTestsRequest } from '../execution/executionEngine';
 import { ExecutionResult } from '../runner/outputParser';
-import { TestEvent } from '../execution/protocolV2Types';
+import { TestEvent, TestFrame } from '../execution/protocolV2Types';
 import { WorkspaceModel } from '../workspace/workspaceModel';
 import { AlApp } from '../workspace/types';
 import { toVsCodeCoverage, getDetails, getDetailsForTest, TestItemCoverage } from '../execution/coverageAdapter';
@@ -54,6 +54,28 @@ export function buildTestTree(model: WorkspaceModel): TestTreeAppNode[] {
   }));
 }
 
+/** A tree as text, without `line`: the scan has the [Test] line there, the runner only the procedure line. */
+function treeKey(tree: TestTreeAppNode[]): string {
+  return JSON.stringify(tree, (k, v) => k === 'line' ? undefined : v);
+}
+
+/**
+ * `scan` plus the tests only the last runner list has: the next list waits behind the save's run,
+ * and their result lines need items.
+ * ponytail: a listed-only test that was just deleted stays until the next list answers.
+ */
+function withListedOnly(scan: TestTreeAppNode[], listed: TestTreeAppNode[]): TestTreeAppNode[] {
+  return scan.map(node => {
+    const codeunits = node.codeunits.map(cu => ({ ...cu, tests: [...cu.tests] }));
+    for (const old of listed.find(l => l.app.id === node.app.id)?.codeunits ?? []) {
+      const mine = codeunits.find(cu => cu.codeunitId === old.codeunitId && cu.fileName === old.fileName);
+      // A codeunit the scan no longer finds is gone: its file was deleted or renamed.
+      mine?.tests.push(...old.tests.filter(t => !mine.tests.some(m => m.name === t.name)));
+    }
+    return { app: node.app, codeunits };
+  });
+}
+
 /**
  * Groups TestItems by their owning app id, extracted from the compound id
  * format used by refreshTestsFromModel:
@@ -88,6 +110,8 @@ export interface RunListener {
   onRunStart(): void;
   /** A test reported: `done` tests of this run have so far. */
   onProgress(done: number): void;
+  /** A runner phase started, on a runner that announces them. */
+  onPhase(phase: string): void;
   /** One result per app; `app` is undefined without a workspace model. */
   onResult(result: ExecutionResult, app: AlApp | undefined): void;
   onRunEnd(cancelled: boolean): void;
@@ -105,6 +129,12 @@ export class AlchemistTestController {
   readonly runProfile: vscode.TestRunProfile;
   /** The FileCoverage handed to VS Code by the last run: VS Code cannot read it back. */
   lastCoverage: vscode.FileCoverage[] = [];
+  /** The tree shown and the last scan, as `treeKey`s, and a count of refreshes so a late listing is dropped. */
+  private shownKey: string | undefined;
+  private scanKey: string | undefined;
+  private refreshes = 0;
+  /** The last tree the runner listed. */
+  private listed: TestTreeAppNode[] | undefined;
 
   /** The item of a v3 test line: codeunit id and method, in the app that ran it. */
   private resolveTestItem(event: TestEvent, appId: string | undefined): vscode.TestItem | undefined {
@@ -122,8 +152,8 @@ export class AlchemistTestController {
     private readonly getEngine: () => ExecutionEngine | undefined | Promise<ExecutionEngine | undefined>,
     private readonly model?: WorkspaceModel,
     private readonly listener: Partial<RunListener> = {},
-    /** `tdd`: whether TDD mode is on, read at each run. */
-    private readonly options: { tdd?: () => boolean } = {},
+    /** `tdd`: whether TDD mode is on, read at each run. `listTests`: the runner's list of an app's tests, undefined when it has none. */
+    private readonly options: { tdd?: () => boolean; listTests?: (appPath: string) => Promise<ListedTest[] | undefined> } = {},
   ) {
     this.controller = vscode.tests.createTestController('alchemist', 'ALchemist');
 
@@ -232,17 +262,22 @@ export class AlchemistTestController {
   }
 
   /**
-   * The selection of a request within one app, as the runner takes it: the tests to leave out.
+   * The selection of a request within one app: the selected tests and the ones left out; the engine sends what the runner takes.
    * `{}` when every test of the app is selected, undefined when none is (the app is not run).
    */
-  private selectionFor(app: AlApp, request: vscode.TestRunRequest): Pick<RunTestsRequest, 'excludeTestsExact' | 'runSelectedOnly'> | undefined {
+  private selectionFor(app: AlApp, request: vscode.TestRunRequest): Pick<RunTestsRequest, 'testsExact' | 'excludeTestsExact' | 'runSelectedOnly'> | undefined {
     const all = [...this.testItemsById.values()].filter(i => i.id.startsWith(`test-${app.id}-`));
     const included = request.include?.length ? testIdsUnder(request.include) : undefined;
     const excluded = testIdsUnder(request.exclude ?? []);
-    const left = all.filter(i => (included && !included.has(i.id)) || excluded.has(i.id));
+    const isLeft = (i: vscode.TestItem) => (included && !included.has(i.id)) || excluded.has(i.id);
+    const left = all.filter(isLeft);
     if (left.length === 0) { return {}; }
     if (left.length === all.length) { return undefined; }
-    return { excludeTestsExact: left.map(i => exactTestName(i)!), runSelectedOnly: true };
+    return {
+      testsExact: all.filter(i => !isLeft(i)).map(i => exactTestName(i)!),
+      excludeTestsExact: left.map(i => exactTestName(i)!),
+      runSelectedOnly: true,
+    };
   }
 
   /** One run. `tokens` are the caller's; the TestRun's own token (the Test Results stop button) is added. */
@@ -284,6 +319,7 @@ export class AlchemistTestController {
         const result = await engine.runTests(
           { sourcePaths: [wsf.uri.fsPath], captureValues: true, iterationTracking: true, coverage: true, perTestCoverage: true, ...(this.options.tdd?.() && { tdd: true }) },
           (event) => this.report(run, event, undefined, reported),
+          phase => this.listener.onPhase?.(phase),
         );
         this.applyFinalResult(run, result, undefined, wsf.uri.fsPath);
         this.listener.onResult?.(result, undefined);
@@ -310,6 +346,7 @@ export class AlchemistTestController {
           { sourcePaths, captureValues: true, iterationTracking: true, coverage: true, perTestCoverage: true, ...selection, ...(this.options.tdd?.() && { tdd: true }) },
           // A test line resolves within the app that ran it: two apps may share a codeunit id and method.
           (event) => this.report(run, event, app.id, reported),
+          phase => this.listener.onPhase?.(phase),
         );
         // The user stopped the run and its request died with the runner: that is not a failed run.
         if (cancelled() && !result.summary) { break; }
@@ -400,40 +437,23 @@ export class AlchemistTestController {
   }
 
   /**
-   * Builds a TestMessage from a v2 TestEvent, including:
-   * - clickable structured stack frames (VS Code 1.93+, feature-detected)
-   * - failure location pinned to the deepest user frame
-   * Both are optional; absence is fine.
+   * A TestMessage for a failed test line. With `frames` (AL Runner #9985) each frame that can be
+   * opened is a link and the message sits at the innermost one; without, the text frames are labels.
    */
   private buildTestMessage(event: TestEvent): vscode.TestMessage {
     const message = new vscode.TestMessage(event.message ?? 'Test failed');
+    const at = (f: TestFrame) => new vscode.Position(f.line! - 1, Math.max(0, (f.column ?? 1) - 1));
 
-    // VS Code 1.93+ supports TestMessageStackFrame for clickable failure
-    // frames. We feature-detect via the namespace export; @types/vscode
-    // 1.88 doesn't declare it, hence the casts.
+    // VS Code 1.93+; @types/vscode 1.88 does not declare it, hence the casts.
     const StackFrameCtor = (vscode as unknown as { TestMessageStackFrame?: new (label: string, uri?: vscode.Uri, position?: vscode.Position) => unknown }).TestMessageStackFrame;
-    if (StackFrameCtor && event.stackFrames && event.stackFrames.length > 0) {
-      // I4: TODO — VS Code 1.93's TestMessageStackFrame constructor
-      // doesn't expose a presentationHint slot. AlStackFrame's hint
-      // ('normal' | 'subtle' | 'deemphasize' | 'label') is dropped here.
-      // When the VS Code API gains a hint parameter, thread
-      // f.presentationHint through to the constructor.
-      (message as unknown as { stackTrace?: unknown[] }).stackTrace = event.stackFrames.map(f => typeof f === 'string' ? new StackFrameCtor(f) : new StackFrameCtor(
-        f.name ?? '',
-        f.source?.path ? vscode.Uri.file(f.source.path) : undefined,
-        f.line !== undefined
-          ? new vscode.Position(f.line - 1, Math.max(0, (f.column ?? 1) - 1))
-          : undefined,
-      ));
+    if (StackFrameCtor) {
+      const frames = event.frames?.map(f => failureFrame([f]) ? new StackFrameCtor(f.name, vscode.Uri.file(f.file!), at(f)) : new StackFrameCtor(f.name))
+        ?? event.stackFrames?.map(f => new StackFrameCtor(f));
+      if (frames?.length) { (message as unknown as { stackTrace?: unknown[] }).stackTrace = frames; }
     }
 
-    if (event.alSourceFile && event.alSourceLine !== undefined) {
-      message.location = new vscode.Location(
-        vscode.Uri.file(event.alSourceFile),
-        new vscode.Position(event.alSourceLine - 1, Math.max(0, (event.alSourceColumn ?? 1) - 1)),
-      );
-    }
-
+    const failure = failureFrame(event.frames);
+    if (failure) { message.location = new vscode.Location(vscode.Uri.file(failure.file!), at(failure)); }
     return message;
   }
 
@@ -464,20 +484,19 @@ export class AlchemistTestController {
       if (!item?.uri) { continue; }
       const captured = event.capturedValues ?? [];
       const state = classifyTest(event).state;
+      const failure = failureFrame(event.frames);
       this.decorationManager.setTestValues({
         id: item.id,
         label: item.label,
         failed: state === 'failed' || state === 'errored',
         message: event.message,
-        failure: event.alSourceFile && event.alSourceLine !== undefined
-          ? { file: absolute(event.alSourceFile), line: event.alSourceLine, column: event.alSourceColumn }
-          : undefined,
+        failure: failure && { file: absolute(failure.file!), line: failure.line!, column: failure.column },
         declaration: {
           file: item.uri.fsPath,
           procedureLine: this.procedureLines.get(item.id) ?? item.range?.start.line ?? 0,
         },
         captures: captured.map(cv => {
-          const v1 = v2ToV1Captured(cv, event.alSourceFile);
+          const v1 = v2ToV1Captured(cv);
           return { ...v1, sourceFile: v1.sourceFile && absolute(v1.sourceFile) };
         }),
         messages: event.messages ?? [],
@@ -498,7 +517,27 @@ export class AlchemistTestController {
    * because `apps.find(a => a.id === appId)` returns undefined.
    */
   async refreshTestsFromModel(model: WorkspaceModel): Promise<void> {
-    const tree = buildTestTree(model);
+    const refresh = ++this.refreshes;
+    // The scan shows first: a listing waits behind a running request, and a new test needs its item before its result line.
+    const scan = buildTestTree(model);
+    const scanKey = treeKey(scan);
+    if (scanKey !== this.scanKey) {
+      this.scanKey = scanKey;
+      this.showTree(this.listed ? withListedOnly(scan, this.listed) : scan);
+    }
+    const listTests = this.options.listTests;
+    if (!listTests) { return; }
+    const lists = await Promise.all(scan.map(node => listTests(node.app.path)));
+    if (refresh !== this.refreshes || lists.some(l => !l)) { return; }
+    this.listed = scan.map((node, i) => ({ app: node.app, codeunits: codeunitsFromList(node.app.path, lists[i]!) }));
+    this.showTree(this.listed);
+  }
+
+  /** Builds the items of `tree`; nothing when it equals the tree shown. */
+  private showTree(tree: TestTreeAppNode[]): void {
+    const key = treeKey(tree);
+    if (key === this.shownKey) { return; }
+    this.shownKey = key;
     this.controller.items.replace([]);
     this.testItemsById.clear();
     this.procedureLines.clear();

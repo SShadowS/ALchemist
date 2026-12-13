@@ -1,5 +1,6 @@
 import * as assert from 'assert';
-import { discoverTestsFromContent } from '../../src/testing/testDiscovery';
+import * as path from 'path';
+import { discoverTestsFromContent, codeunitsFromList, ListedTest } from '../../src/testing/testDiscovery';
 
 suite('TestDiscovery', () => {
   test('discovers test procedures in a test codeunit', () => {
@@ -350,5 +351,40 @@ codeunit 50300 _LegacyName
     assert.strictEqual(result[0].codeunitName, '_LegacyName');
     assert.strictEqual(result[0].tests.length, 1);
     assert.strictEqual(result[0].tests[0].name, 'RunsCleanly');
+  });
+});
+
+suite('TestDiscovery: the runner list (AL Runner #10245)', () => {
+  const app = path.resolve('pr', 'a');
+  const fwd = (...parts: string[]) => path.join(app, ...parts).replace(/\\/g, '/');
+  const t = (codeunit: number, codeunitName: string, file: string, line: number, method: string): ListedTest =>
+    ({ codeunit, codeunitName, column: 15, file, line, method, name: `Codeunit${codeunit}.${method}` });
+  const list = [
+    t(50001, 'A Tests', fwd('src', 'Tests.al'), 6, 'Passes'),
+    t(50001, 'A Tests', fwd('src', 'Tests.al'), 11, 'Quoted Name'),
+    t(50002, 'B Tests', fwd('src', 'Tests.al'), 20, 'Second'),
+    t(50003, 'C Tests', fwd('Other.al'), 4, 'Third'),
+    t(50001, 'A Tests', fwd('src', 'Tests.al'), 30, 'Later'),
+  ];
+
+  test('groups by file and codeunit in the order given', () => {
+    const cus = codeunitsFromList(app, list);
+    assert.deepStrictEqual(cus.map(c => [c.codeunitId, c.codeunitName]), [[50001, 'A Tests'], [50002, 'B Tests'], [50003, 'C Tests']]);
+    assert.deepStrictEqual(cus[0].tests.map(x => x.name), ['Passes', 'Quoted Name', 'Later']);
+  });
+
+  test('fileName is relative to the app folder, with native separators', () => {
+    const cus = codeunitsFromList(app, list);
+    assert.deepStrictEqual(cus.map(c => c.fileName), [path.join('src', 'Tests.al'), path.join('src', 'Tests.al'), 'Other.al']);
+  });
+
+  test('line 6 becomes line and procedureLine 5, and a quoted name stays as the runner gives it', () => {
+    const [a] = codeunitsFromList(app, list);
+    assert.deepStrictEqual(a.tests[0], { name: 'Passes', line: 5, procedureLine: 5 });
+    assert.deepStrictEqual(a.tests[1], { name: 'Quoted Name', line: 10, procedureLine: 10 });
+  });
+
+  test('an empty list is no codeunit', () => {
+    assert.deepStrictEqual(codeunitsFromList(app, []), []);
   });
 });

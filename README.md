@@ -19,28 +19,28 @@ Live execution and inline feedback for AL (Business Central), like [Quokka.js](h
 |---------|-------------|
 | **Scratch pad** | Create standalone AL scratch files for quick experiments (`ALchemist: New Scratch File`), and find them again with `ALchemist: Open Scratch File...` (`Ctrl+Shift+A O`) |
 | **Scratch against an app** | The lens on the first line of a scratch file picks an app of the workspace. The scratch code can then call its tables, codeunits and enums |
-| **Compile errors as Problems** | When the apps do not compile, the errors of the test run show in the Problems view, on their file and line |
+| **Compile errors as Problems** | When the apps do not compile, the errors of the test run show in the Problems view, on their file and line. With a runner newer than 3.0.0-alpha.17 so do the errors of a scratch file |
 | **Run on save** | Saving a file runs the tests the change can affect. AL Runner works out which ones. One run at a time: a newer save stops the running save and runs when it has ended, and a save never stops a run you started in the Test Explorer. After the first save that runs tests in a workspace, ALchemist asks once whether to keep this on there. `alchemist.runOnSave` changes it later |
 | **Inline values** | Captured variable values appear as ghost text at the statement that assigned them. After a test run they are the values of one test: the one your cursor is in, or else the first failing test that reached the open file. Hover a line to see that test's values for it. `ALchemist: Focus Test...` (`Ctrl+Shift+A F`) picks another test that reached the file. After you edit a file its inline text is dimmed until the next run of its app ends |
-| **Status bar** | One item. While a run is on it shows `Running`, then how many tests are done, or that the runner is compiling. After a run it shows passed/total for the whole run and the name of the focused test. It turns red only when a test failed or the run itself failed. A click opens a menu: Stop, Run Now, Run All Tests, Focus Test, Clear Results, Open Scratch File, Show Log. With no runner the menu has Open Install Guide and Find AL Runner Again |
-| **Failure marks** | Every failed test gets a red mark and its message where it failed, or on its `procedure` line when the runner gives no position |
+| **Status bar** | One item. While a run is on it shows `Running`, then how many tests are done, or that the runner is compiling. With a runner newer than 3.0.0-alpha.17 it says Compiling exactly while the runner compiles, else after 3 seconds without a test. After a run it shows passed/total for the whole run and the name of the focused test. It turns red only when a test failed or the run itself failed. A click opens a menu: Stop, Run Now, Run All Tests, Focus Test, Clear Results, Open Scratch File, Show Log. With no runner the menu has Open Install Guide and Find AL Runner Again |
+| **Failure marks** | Every failed test gets a red mark and its message where it failed, or on its `procedure` line when the runner gives no position (3.0.0-alpha.17 gives none). With a position, Test Results opens the failing line and each stack frame is a link |
 | **Inline Message output** | `Message()` results appear next to the calling line, for the focused test and for scratch runs |
 | **Iteration stepper** | A loop that ran twice or more gets a lens above it: `◀  3 of 10  ▶  Table`. Step with the arrows or `Alt+.` and `Alt+,`. Click the counter to go back to all iterations. While you step, the lines of that loop show the values of one iteration; the rest of the file keeps its values. Hover a line of the loop to see that iteration's values and what they were one iteration before |
 | **Iteration table panel** | A panel listing every iteration with every variable the loop captured |
 | **Inline hit counts** | A line that ran more than once shows `×N` |
 | **Coverage** | Test runs feed VS Code's own coverage view. In VS Code 1.96 or newer it can filter a file to one test, so you see which tests ran a line. Scratch runs get gutter dots and dimmed lines for code that did not run |
 | **TDD mode** | With `alchemist.tddMode` on, a test runs against stubs for the procedures it calls and the app does not have yet. Test Results lists each stub as the declaration to write |
-| **Test Explorer** | Tests grouped by app and codeunit, with passed, failed, not run, skipped and timed out as separate states |
+| **Test Explorer** | Tests grouped by app and codeunit, with passed, failed, not run, skipped and timed out as separate states. A runner newer than 3.0.0-alpha.17 lists the tests itself, so every `[Test]` procedure is found. With 3.0.0-alpha.17 ALchemist scans the files itself |
 | **Run one test** | Running a test, a codeunit or a selection runs only those tests |
 | **Live test results** | Marks update as each test finishes |
 | **Multi-app workspace** | Finds every AL app in every workspace folder and passes dependencies along from `app.json` |
-| **Stop** | `ALchemist: Stop Run` (`Ctrl+Shift+A S`) and the stop button of Test Results stop any run, a save run too, after the current test, and keep the runner warm. When a test does not end within 5 seconds, `Stop Run` restarts the runner and says so: the next run compiles again (about a minute) |
+| **Stop** | `ALchemist: Stop Run` (`Ctrl+Shift+A S`) and the stop button of Test Results stop any run, a save run too, and keep the runner warm. With a runner newer than 3.0.0-alpha.17 the running test ends at once and shows as not run; with 3.0.0-alpha.17 the run stops after the current test. When a test does not end within 5 seconds, `Stop Run` restarts the runner and says so: the next run compiles again (about a minute) |
 | **Breakpoint debugging** | Breakpoints, stepping, call stack and locals, see [Debugging](#debugging) |
 
 ## Prerequisites
 
 - VS Code 1.88.0 or later.
-- AL Runner **3.0.0-alpha.16 or newer** on your PATH, or its path in `alchemist.alRunnerPath`. Get it from <https://aldev.tools/al-runner/>. ALchemist checks `al-runner --version` and tells you which copy it found if it is too old. A runner newer than the newest one ALchemist was tested with (3.0.0-alpha.16) runs, with a note in the log and the status bar tooltip. The check goes by the version number, so a build of `main` that still calls itself 3.0.0-alpha.16 gets no note. An AL Runner 2 `dotnet tool` earlier on the PATH is skipped.
+- AL Runner **3.0.0-alpha.17 or newer** on your PATH, or its path in `alchemist.alRunnerPath`. Get it from <https://aldev.tools/al-runner/>. ALchemist checks `al-runner --version` and tells you which copy it found if it is too old. A runner newer than the newest one ALchemist was tested with (3.0.0-alpha.17) runs, with a note in the log and the status bar tooltip. The check goes by the version number, so a build of `main` that still calls itself 3.0.0-alpha.17 gets no note. An AL Runner 2 `dotnet tool` earlier on the PATH is skipped.
 
 ## Installation
 
@@ -75,7 +75,7 @@ codeunit 50000 Scratch
 - `ALchemist: Move Scratch File to Workspace...` writes the file where you pick, removes the scratch copy and opens the new file.
 - `ALchemist: Delete Scratch File` asks first.
 - A scratch file is sent to AL Runner as inline code. Nothing is written next to it.
-- It runs while you type, 0.4 seconds after the last keystroke, and on save. Code that does not compile leaves the last values in place, dimmed, and the status bar says `Scratch does not compile yet`.
+- It runs while you type, 0.4 seconds after the last keystroke, and on save. Code that does not compile leaves the last values in place, dimmed, and the status bar says `Scratch does not compile yet`. With a runner newer than 3.0.0-alpha.17 the errors are in the Problems view, on the scratch file.
 
 ## Debugging
 
@@ -85,6 +85,8 @@ Set breakpoints in your AL code, then start a debug session either:
 - Via the **`ALchemist: Debug AL Tests`** launch configuration in `launch.json`.
 
 ALchemist starts `al-runner debug --stdio`. Breakpoints, pause, `Step Over`, `Step Into`, `Step Out`, the call stack and local variables work. Debugging one test from the Test Explorer runs only that test. In `launch.json`, `testFilter` takes a method name or `Codeunit<ID>.<Method>`.
+
+Breakpoint conditions, hit counts and log points are not supported by AL Runner yet. A runner newer than 3.0.0-alpha.17 shows such a breakpoint as unverified, with the reason, and does not stop there; 3.0.0-alpha.17 stops at every hit ([#10246](https://github.com/aldevtools/BusinessCentral.AL.Runner/issues/10246)).
 
 ## How it works
 
@@ -126,7 +128,7 @@ All commands are in the Command Palette under `ALchemist:`. Most show up only wh
 |---------|----------------|-------------|
 | Run Now | In an AL file | Save the file if it has changes, then run what a save runs, also when run on save is off |
 | Run All Tests | In an AL file | Run every test of this app and the apps that depend on it, affected or not |
-| Stop Run | While a test run is on | Stop after the current test |
+| Stop Run | While a test run is on | Stop the run: at once with a runner newer than 3.0.0-alpha.17, after the current test with 3.0.0-alpha.17 |
 | Focus Test... | When there are results | Pick the test whose values are shown, from the tests that reached the open file |
 | Clear Results | When there are results | Remove every inline value, mark and loop. They stay gone until the next run |
 | Show Log | Always | Open the ALchemist log. It never opens on its own |
@@ -162,11 +164,14 @@ On Linux `Ctrl+Shift+A` is also "Toggle Block Comment". In AL editors the chord 
 
 ## Known limits
 
+Some features need an AL Runner newer than the published 3.0.0-alpha.17. ALchemist asks the runner what it can do and uses each feature when it is there; an older runner keeps working as before.
+
 These wait on AL Runner, and each has an issue there:
 
-- **`Message()` output on test runs and scratch files that run against an app need a runner newer than the published 3.0.0-alpha.16**: a build of AL Runner `main` from 3 December 2026 or later, or the next alpha.
-- **A scratch file that does not compile gets no entry in the Problems view**, only "The code does not compile." in the log. ([#10250](https://github.com/aldevtools/BusinessCentral.AL.Runner/issues/10250))
-- **A failed test is not marked at its source line**, and stack frames in Test Results are text, not links. ([#9985](https://github.com/aldevtools/BusinessCentral.AL.Runner/issues/9985))
+- **A scratch file that does not compile** shows its errors in the Problems view with a runner newer than 3.0.0-alpha.17. With 3.0.0-alpha.17 the log only says "The code does not compile.". ([#10250](https://github.com/aldevtools/BusinessCentral.AL.Runner/issues/10250))
+- **An app with no test codeunit that does not compile** reports no errors on a test run with 3.0.0-alpha.17. A newer runner puts them in the Problems view. ([#10252](https://github.com/aldevtools/BusinessCentral.AL.Runner/issues/10252))
+- **A failed test** is marked at the line that failed, and its frames in Test Results are links, with a runner newer than 3.0.0-alpha.17. With 3.0.0-alpha.17 the mark is on the test's `procedure` line and the frames are text. ([#9985](https://github.com/aldevtools/BusinessCentral.AL.Runner/issues/9985))
+- **A test is missing from the Test Explorer** with 3.0.0-alpha.17 when its `[Test]` shares its line with something else, such as `[Test] // note`, or its name is quoted. Its result is not shown either. A newer runner lists every test. ([#10245](https://github.com/aldevtools/BusinessCentral.AL.Runner/issues/10245))
 - **Dependencies need source.** An app you only have as a compiled `.app` without source cannot be run against.
 - **The first run after a runner update is slow** when your app depends on Microsoft's apps: AL Runner compiles them once (about a minute) and caches the result.
 - **After a save that runs only some tests**, the Test Explorer coverage shows that run only.
@@ -183,7 +188,7 @@ These wait on AL Runner, and each has an issue there:
 | `src/editor/decorations.ts` | Inline text, gutter icons, dimming, captured values |
 | `src/scratch/scratchManager.ts` | Scratch file lifecycle and the generated scratch app |
 | `src/scratch/scratchAppLens.ts` | The first-line lens of a scratch file and its app pick |
-| `src/testing/testDiscovery.ts` | Scans `.al` files for `[Test]` procedures |
+| `src/testing/testDiscovery.ts` | Scans `.al` files for `[Test]` procedures, and maps the runner's list of tests to the tree |
 | `src/testing/testController.ts` | VS Code Test Explorer integration |
 | `src/debug/debugAdapterFactory.ts` | Starts `al-runner debug --stdio` |
 

@@ -1,4 +1,5 @@
 import * as assert from 'assert';
+import * as path from 'path';
 import * as sinon from 'sinon';
 import { ServerExecutionEngine } from '../../src/execution/serverExecutionEngine';
 
@@ -128,6 +129,33 @@ suite('ServerExecutionEngine: selection, affected runs, stop', () => {
     assert.ok(!('affectedOnly' in payload));
   });
 
+  test('with testsExact (AL Runner #10248) the selection is sent as testsExact, not the complement', async () => {
+    const send = sinon.stub().resolves(summary());
+    const eng = new ServerExecutionEngine({ send, dispose: sinon.stub().resolves(), capabilities: async () => new Set(['testsExact']) });
+    await eng.runTests({ sourcePaths: ['/a'], testsExact: ['Codeunit1.A'], excludeTestsExact: ['Codeunit1.B'], runSelectedOnly: true });
+    const payload = send.firstCall.args[0];
+    assert.deepStrictEqual(payload.testsExact, ['Codeunit1.A']);
+    assert.strictEqual(payload.runSelectedOnly, true);
+    assert.ok(!('excludeTestsExact' in payload));
+  });
+
+  test('without testsExact the complement goes out as today', async () => {
+    const send = sinon.stub().resolves(summary());
+    await engineWith(send).eng.runTests({ sourcePaths: ['/a'], testsExact: ['Codeunit1.A'], excludeTestsExact: ['Codeunit1.B'], runSelectedOnly: true });
+    const payload = send.firstCall.args[0];
+    assert.deepStrictEqual(payload.excludeTestsExact, ['Codeunit1.B']);
+    assert.strictEqual(payload.runSelectedOnly, true);
+    assert.ok(!('testsExact' in payload));
+  });
+
+  test('affectedOnly sends no selection, with or without testsExact', async () => {
+    const send = sinon.stub().resolves(summary());
+    const eng = new ServerExecutionEngine({ send, dispose: sinon.stub().resolves(), capabilities: async () => new Set(['testsExact']) });
+    await eng.runTests({ sourcePaths: ['/a'], affectedOnly: true, testsExact: ['Codeunit1.A'], excludeTestsExact: ['Codeunit1.B'], runSelectedOnly: true });
+    const payload = send.firstCall.args[0];
+    for (const k of ['testsExact', 'excludeTestsExact', 'runSelectedOnly']) { assert.ok(!(k in payload), k); }
+  });
+
   test('no selection sends none of the selection fields: v3 refuses unknown and conflicting ones', async () => {
     const send = sinon.stub().resolves(summary());
     await engineWith(send).eng.runTests({ sourcePaths: ['/a'] });
@@ -179,5 +207,143 @@ suite('ServerExecutionEngine: selection, affected runs, stop', () => {
     const { eng } = engineWith(send);
     void eng.executeScratch({ sourcePaths: ['/a'] });
     assert.strictEqual(await eng.stop(20), false);
+  });
+});
+
+suite('ServerExecutionEngine: scratch compile errors (AL Runner #10250)', () => {
+  const inline = 'C:/Temp/al-runner-execute-1/Inline.al';
+  const scratch = path.resolve('scratch', 'scratch1.al');
+  const answer = (compilationErrors?: object[]) => ({ exitCode: 3, tests: [], ...(compilationErrors && { compilationErrors }) });
+  const execute = (response: object) => new ServerExecutionEngine({ send: sinon.stub().resolves(response), dispose: sinon.stub().resolves() })
+    .executeScratch({ inlineCode: 'x', filePath: scratch });
+
+  test('an error in the inline code lands on the scratch file, and the log names that file', async () => {
+    const result = await execute(answer([{ file: inline, errors: [`${inline}(7,23): error: expected an expression, found \`;\``] }]));
+    assert.deepStrictEqual(result.compileErrors, [{ file: scratch, line: 7, column: 23, message: 'expected an expression, found `;`' }]);
+    assert.deepStrictEqual(result.stderrOutput, ['scratch1.al(7,23): expected an expression, found `;`']);
+  });
+
+  test('a compiler error keeps its code', async () => {
+    const result = await execute(answer([{ file: inline, errors: [`${inline}(5,9): error AL0118: The name 'Foo' does not exist in the current context.`] }]));
+    assert.strictEqual(result.compileErrors![0].code, 'AL0118');
+  });
+
+  test('exit 3 without compilationErrors only says the code does not compile', async () => {
+    const result = await execute(answer());
+    assert.deepStrictEqual(result.stderrOutput, ['The code does not compile.']);
+    assert.strictEqual(result.compileErrors, undefined);
+  });
+
+  test('an error in an app file keeps that file', async () => {
+    const app = path.resolve('app', 'Broken.al');
+    const result = await execute(answer([{ file: app, errors: [`${app}(5,17): error: expected RParen, found \`;\``] }]));
+    assert.strictEqual(result.compileErrors![0].file, app);
+    assert.deepStrictEqual(result.stderrOutput, ['Broken.al(5,17): expected RParen, found `;`']);
+  });
+});
+
+suite('ServerExecutionEngine: scratch failure position (AL Runner #9985)', () => {
+  const inline = 'C:/Temp/al-runner-execute-1/Inline.al';
+  const scratch = path.resolve('scratch', 'scratch1.al');
+  const failed = (frames?: object[]) => ({ exitCode: 1, tests: [{ name: 'Scratch.OnRun', status: 'fail', message: 'boom', ...(frames && { frames }) }] });
+  const execute = (response: object) => new ServerExecutionEngine({ send: sinon.stub().resolves(response), dispose: sinon.stub().resolves() })
+    .executeScratch({ inlineCode: 'x', filePath: scratch });
+
+  test('a failure in the scratch code is at its frame', async () => {
+    const result = await execute(failed([{ name: 'Scratch.OnRun', file: inline, line: 5, column: 9 }]));
+    assert.strictEqual(result.tests[0].alSourceLine, 5);
+    assert.strictEqual(result.tests[0].alSourceColumn, 9);
+  });
+
+  test('a failure inside an app file is at the call in the scratch file', async () => {
+    const result = await execute(failed([
+      { name: 'Lib.Boom', file: 'C:/app/Lib.al', line: 19, column: 9 },
+      { name: 'Scratch.OnRun', file: inline, line: 6, column: 9 },
+    ]));
+    assert.strictEqual(result.tests[0].alSourceLine, 6);
+    assert.strictEqual(result.tests[0].alSourceColumn, 9);
+  });
+
+  test('frames only in app files, or none, give no position', async () => {
+    for (const frames of [[{ name: 'Lib.Boom', file: 'C:/app/Lib.al', line: 19, column: 9 }], undefined]) {
+      const result = await execute(failed(frames));
+      assert.strictEqual(result.tests[0].alSourceLine, undefined, JSON.stringify(frames));
+      assert.strictEqual(result.tests[0].alSourceColumn, undefined);
+    }
+  });
+});
+
+suite('ServerExecutionEngine: listTests (AL Runner #10245)', () => {
+  const listed = [{ codeunit: 50001, codeunitName: 'A Tests', column: 15, file: 'C:/pr/a/Tests.al', line: 6, method: 'Passes', name: 'Codeunit50001.Passes' }];
+  const engineWith = (send: sinon.SinonStub, caps: string[] = ['listTests']) =>
+    new ServerExecutionEngine({ send, cancel: sinon.stub().resolves(), dispose: sinon.stub().resolves(), capabilities: async () => new Set(caps) });
+
+  test('with the capability it sends listTests with the source paths and gives the tests array', async () => {
+    const send = sinon.stub().resolves({ tests: listed, type: 'tests' });
+    const result = await engineWith(send).listTests(['C:/pr/a']);
+    assert.deepStrictEqual(send.firstCall.args[0], { command: 'listTests', sourcePaths: ['C:/pr/a'] });
+    assert.deepStrictEqual(result, listed);
+  });
+
+  test('without the capability nothing is sent and the result is undefined', async () => {
+    const send = sinon.stub().resolves({ tests: listed, type: 'tests' });
+    assert.strictEqual(await engineWith(send, []).listTests(['C:/pr/a']), undefined);
+    assert.strictEqual(await new ServerExecutionEngine({ send, dispose: sinon.stub().resolves() }).listTests(['C:/pr/a']), undefined);
+    sinon.assert.notCalled(send);
+  });
+
+  test('an error answer, or one without a tests array, gives undefined', async () => {
+    for (const answer of [{ error: 'unknown field `bogus` for listTests' }, { type: 'tests' }, { tests: listed }]) {
+      assert.strictEqual(await engineWith(sinon.stub().resolves(answer)).listTests(['C:/pr/a']), undefined, JSON.stringify(answer));
+    }
+  });
+
+  test('a send that throws gives undefined', async () => {
+    assert.strictEqual(await engineWith(sinon.stub().rejects(new Error('crashed'))).listTests(['C:/pr/a']), undefined);
+  });
+
+  test('a pending listing does not make stop() wait', async () => {
+    const eng = engineWith(sinon.stub().returns(new Promise(() => { /* never */ })));
+    void eng.listTests(['C:/pr/a']);
+    await new Promise(r => setImmediate(r));
+    assert.strictEqual(await eng.stop(20), true);
+  });
+});
+
+suite('ServerExecutionEngine: phase lines (announcePhases)', () => {
+  const summary = { type: 'summary', passed: 1, failed: 0, errors: 0, total: 1, exitCode: 0, protocolVersion: 2 };
+  const testLine = { type: 'test', codeunit: 1, method: 'A', name: 'Codeunit1.A', status: 'pass' };
+  const lines = [{ type: 'phase', phase: 'setup' }, { type: 'phase', phase: 'compile' }, { type: 'phase', phase: 'tests' }, testLine];
+  const processWith = (caps: string[] | undefined) => {
+    const send = sinon.stub().callsFake(async (_p: object, onEvent?: (e: object) => void) => {
+      for (const l of lines) { onEvent?.(l); }
+      return summary;
+    });
+    return { send, process: { send, dispose: sinon.stub().resolves(), ...(caps && { capabilities: async () => new Set(caps) }) } };
+  };
+
+  test('with the capability and a callback: announcePhases is sent and each phase reaches the callback in order', async () => {
+    const { send, process } = processWith(['announcePhases']);
+    const phases: string[] = [];
+    const tests: object[] = [];
+    const result = await new ServerExecutionEngine(process).runTests({ sourcePaths: ['/a'] }, e => tests.push(e), p => phases.push(p));
+    assert.strictEqual(send.firstCall.args[0].announcePhases, true);
+    assert.deepStrictEqual(phases, ['setup', 'compile', 'tests']);
+    assert.strictEqual(tests.length, 1, 'a phase line is not a test');
+    assert.strictEqual(result.testEvents!.length, 1);
+  });
+
+  test('without the capability the field is not sent', async () => {
+    for (const caps of [[], undefined]) {
+      const { send, process } = processWith(caps);
+      await new ServerExecutionEngine(process).runTests({ sourcePaths: ['/a'] }, undefined, () => {});
+      assert.ok(!('announcePhases' in send.firstCall.args[0]), String(caps));
+    }
+  });
+
+  test('without a callback the field is not sent', async () => {
+    const { send, process } = processWith(['announcePhases']);
+    await new ServerExecutionEngine(process).runTests({ sourcePaths: ['/a'] });
+    assert.ok(!('announcePhases' in send.firstCall.args[0]));
   });
 });

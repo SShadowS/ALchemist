@@ -1,5 +1,6 @@
 import { ExecutionResult } from '../runner/outputParser';
 import { TestEvent } from './protocolV2Types';
+import { ListedTest } from '../testing/testDiscovery';
 
 export interface RunTestsRequest {
   sourcePaths: string[];
@@ -8,6 +9,8 @@ export interface RunTestsRequest {
   coverage?: boolean;
   /** Also what each test ran, for "which tests cover this". */
   perTestCoverage?: boolean;
+  /** The selected tests, as `Codeunit<id>.<method>`: sent on a runner with `testsExact`. */
+  testsExact?: string[];
   /** Tests to leave out, as `Codeunit<id>.<method>`. */
   excludeTestsExact?: string[];
   /** Run only the selected tests, not the rest of their codeunits. */
@@ -27,9 +30,11 @@ export interface ExecuteScratchRequest {
 }
 
 export interface ExecutionEngine {
-  /** v2 callers may pass onTest to receive per-test events as they arrive. */
-  runTests(req: RunTestsRequest, onTest?: (event: TestEvent) => void): Promise<ExecutionResult>;
+  /** `onTest` gets each test line as it arrives; `onPhase` each phase, on a runner that announces them. */
+  runTests(req: RunTestsRequest, onTest?: (event: TestEvent) => void, onPhase?: (phase: string) => void): Promise<ExecutionResult>;
   executeScratch(req: ExecuteScratchRequest): Promise<ExecutionResult>;
+  /** The tests of the apps as the runner lists them; undefined when it cannot. */
+  listTests(sourcePaths: string[]): Promise<ListedTest[] | undefined>;
   isHealthy(): boolean;
   /** Fire-and-forget cancellation of the in-flight runtests. No-op if none. */
   cancel(): Promise<void>;

@@ -11,12 +11,7 @@ export interface TestResult {
   alSourceLine: number | undefined;    // 1-based line in AL source
   alSourceColumn: number | undefined;  // 1-based column in AL source
 
-  /** AL source file of the deepest user frame. v3 does not send it yet (AL Runner #9985). */
-  alSourceFile?: string;
-
-  errorKind?: import('../execution/protocolV2Types').AlErrorKind;
-
-  stackFrames?: import('../execution/protocolV2Types').AlStackFrame[];
+  stackFrames?: string[];
 
   /** Message() output of the test, as texts. */
   messages?: string[];

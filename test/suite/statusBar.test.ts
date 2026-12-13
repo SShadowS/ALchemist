@@ -57,8 +57,8 @@ suite('statusText: every row of the spec table', () => {
     assert.strictEqual(statusText({ run: run({ compiling: true }) }), COMPILING);
   });
 
-  test('a test line beats the compile text', () => {
-    assert.strictEqual(statusText({ run: run({ compiling: true, done: 1 }) }), '$(sync~spin) 1 done $(debug-stop)');
+  test('compiling beats the count: the next app of a run compiles', () => {
+    assert.strictEqual(statusText({ run: run({ compiling: true, done: 1 }) }), COMPILING);
   });
 
   test('stopping', () => {
@@ -202,6 +202,30 @@ suite('StatusBarManager', () => {
     sb.setStopping();
     clock.tick(COMPILE_TEXT_AFTER_MS * 2);
     assert.strictEqual(text(), '$(sync~spin) Stopping after the current test');
+  });
+
+  test('a compile phase shows the compile text at once, the tests phase Running', () => {
+    sb.setRunning('test');
+    sb.setPhase('compile');
+    assert.strictEqual(text(), COMPILING);
+    sb.setPhase('tests');
+    assert.strictEqual(text(), '$(sync~spin) Running $(debug-stop)');
+    clock.tick(COMPILE_TEXT_AFTER_MS * 2);
+    assert.strictEqual(text(), '$(sync~spin) Running $(debug-stop)', 'with phases the 3 s guess never fires');
+  });
+
+  test('a second app that compiles says Compiling, its first test line the count', () => {
+    sb.setRunning('test');
+    sb.setProgress(3);
+    sb.setPhase('compile');
+    assert.strictEqual(text(), COMPILING);
+    sb.setProgress(4);
+    assert.strictEqual(text(), '$(sync~spin) 4 done $(debug-stop)');
+  });
+
+  test('a phase with no run does nothing', () => {
+    sb.setPhase('compile');
+    assert.strictEqual(text(), '$(beaker) ALchemist');
   });
 
   test('a scratch run shows Running and the compile text too', () => {

@@ -1,11 +1,13 @@
+import * as path from 'path';
 import { ExecutionEngine, RunTestsRequest, ExecuteScratchRequest } from './executionEngine';
 import { ExecutionResult, TestResult } from '../runner/outputParser';
-import { TestEvent, FileCoverage, ProtocolLine } from './protocolV2Types';
+import { TestEvent, TestFrame, FileCoverage, ProtocolLine } from './protocolV2Types';
 import { v2ToV1Captured } from './captureValueAdapter';
 import { normalizeExecuteResponse } from './upstreamExecuteNormalizer';
 import { statementFiles, lineCoverage } from './coverageModel';
-import { classifyTest } from '../runner/testOutcome';
+import { classifyTest, failureFrame } from '../runner/testOutcome';
 import { parseCompileErrors } from '../output/compileProblems';
+import { ListedTest } from '../testing/testDiscovery';
 
 const STATUS_MAP: Record<string, 'passed' | 'failed' | 'errored'> = {
   pass: 'passed',
@@ -18,6 +20,7 @@ interface ServerProcessLike {
   cancel?(): Promise<void>;
   dispose(): Promise<void>;
   isHealthy?(): boolean;
+  capabilities?(): Promise<ReadonlySet<string>>;
 }
 
 export class ServerExecutionEngine implements ExecutionEngine {
@@ -26,7 +29,7 @@ export class ServerExecutionEngine implements ExecutionEngine {
 
   constructor(private readonly process: ServerProcessLike) {}
 
-  async runTests(req: RunTestsRequest, onTest?: (event: TestEvent) => void): Promise<ExecutionResult> {
+  async runTests(req: RunTestsRequest, onTest?: (event: TestEvent) => void, onPhase?: (phase: string) => void): Promise<ExecutionResult> {
     const startTime = Date.now();
     const payload: any = {
       command: 'runtests',
@@ -38,24 +41,40 @@ export class ServerExecutionEngine implements ExecutionEngine {
     if (req.coverage) { payload.coverage = true; }
     if (req.perTestCoverage) { payload.perTestCoverage = true; }
     if (req.tdd) { payload.tdd = true; }
-    if (req.affectedOnly) {
-      payload.affectedOnly = true;
-    } else if (req.excludeTestsExact?.length) {
-      payload.excludeTestsExact = req.excludeTestsExact;
+    /** The selection: the tests themselves on a runner with `testsExact`, else the rest left out. */
+    const select = (caps: ReadonlySet<string>) => {
+      if (req.affectedOnly) {
+        payload.affectedOnly = true;
+        return;
+      }
+      if (req.testsExact?.length && caps.has('testsExact')) {
+        payload.testsExact = req.testsExact;
+      } else if (req.excludeTestsExact?.length) {
+        payload.excludeTestsExact = req.excludeTestsExact;
+      } else {
+        return;
+      }
       if (req.runSelectedOnly) { payload.runSelectedOnly = true; }
-    }
+    };
 
     const testEvents: TestEvent[] = [];
     const onEvent = (event: ProtocolLine) => {
       if (event.type === 'test') {
         testEvents.push(event);
         if (onTest) { onTest(event); }
+      } else if (event.type === 'phase') {
+        onPhase?.(event.phase);
       }
     };
 
     let response: any;
     try {
-      response = await this.track(this.process.send(payload, onEvent));
+      // Tracked from the start, so a stop while the capabilities are read still waits for the run.
+      response = await this.track(this.capabilities().then(caps => {
+        if (onPhase && caps.has('announcePhases')) { payload.announcePhases = true; }
+        select(caps);
+        return this.process.send(payload, onEvent);
+      }));
     } catch (err: any) {
       return failureResult(err.message ?? String(err), startTime, 'test');
     }
@@ -105,7 +124,7 @@ export class ServerExecutionEngine implements ExecutionEngine {
       exitCode: response.exitCode ?? 0,
       durationMs: Date.now() - startTime,
       capturedValues: tests.flatMap(t =>
-        (t.capturedValues ?? []).map(cv => v2ToV1Captured(cv, t.alSourceFile))),
+        (t.capturedValues ?? []).map(cv => v2ToV1Captured(cv))),
       cached: response.cached ?? false,
       cancelled: response.cancelled === true,
       // The loops stay on each test line: a value bucket holds one test's.
@@ -126,6 +145,17 @@ export class ServerExecutionEngine implements ExecutionEngine {
     payload.coverage = true;
     const inlineFile = req.inlineCode !== undefined ? req.filePath : undefined;
     return this.executeSingle(payload, startTime, 'scratch', inlineFile);
+  }
+
+  /** Not tracked: a stop does not wait for a listing. */
+  async listTests(sourcePaths: string[]): Promise<ListedTest[] | undefined> {
+    try {
+      if (!(await this.capabilities()).has('listTests')) { return undefined; }
+      const res = await this.process.send({ command: 'listTests', sourcePaths });
+      return res?.type === 'tests' && Array.isArray(res.tests) ? res.tests : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   isHealthy(): boolean {
@@ -154,6 +184,11 @@ export class ServerExecutionEngine implements ExecutionEngine {
     await this.process.dispose();
   }
 
+  /** What the runner says it knows; none when the process cannot ask. */
+  private capabilities(): Promise<ReadonlySet<string>> {
+    return this.process.capabilities?.() ?? Promise.resolve(new Set());
+  }
+
   private track<T>(request: Promise<T>): Promise<T> {
     this.running.add(request);
     const done = () => { this.running.delete(request); };
@@ -173,7 +208,7 @@ export class ServerExecutionEngine implements ExecutionEngine {
     }
     if (inlineFile) { retargetInline(response, inlineFile); }
     const rawTests: any[] = response.tests ?? [];
-    const tests: TestResult[] = rawTests.map((t: any) => this.mapV1Test(t));
+    const tests: TestResult[] = rawTests.map((t: any) => this.mapV1Test(t, inlineFile));
 
     const summary = response.summary ?? (
       (response.passed !== undefined || response.total !== undefined)
@@ -194,12 +229,16 @@ export class ServerExecutionEngine implements ExecutionEngine {
     }
 
     const norm = normalizeExecuteResponse(response);
+    // A runner with executeCompilationErrors sends them; the raw text names the temp Inline.al, so the log gets the parsed error.
+    const compileErrors = parseCompileErrors(response.compilationErrors);
     return {
       mode,
       tests,
       messages: norm.messages.length > 0 ? norm.messages : (response.messages ?? []),
-      // ponytail: `execute` sends no compilationErrors, so no position. Read them here once the runner sends them (AL Runner #10250).
-      stderrOutput: response.exitCode === 3 ? ['The code does not compile.'] : [],
+      stderrOutput: compileErrors.length > 0
+        ? compileErrors.map(e => `${path.basename(e.file)}(${e.line},${e.column}): ${e.message}`)
+        : response.exitCode === 3 ? ['The code does not compile.'] : [],
+      ...(compileErrors.length > 0 && { compileErrors }),
       summary,
       coverage: lineCoverage(coverageV2),
       coverageV2,
@@ -223,25 +262,26 @@ export class ServerExecutionEngine implements ExecutionEngine {
       durationMs: event.durationMs ?? undefined,
       message: event.message ?? undefined,
       stackTrace: event.stackTrace ?? undefined,
-      alSourceLine: event.alSourceLine ?? undefined,
-      alSourceColumn: event.alSourceColumn ?? undefined,
-      alSourceFile: event.alSourceFile ?? undefined,
-      errorKind: event.errorKind ?? undefined,
+      alSourceLine: undefined,
+      alSourceColumn: undefined,
       stackFrames: event.stackFrames ?? undefined,
       messages: event.messages?.map((m: any) => (typeof m === 'string' ? m : m?.text ?? '')),
       capturedValues: event.capturedValues ?? undefined,
     };
   }
 
-  private mapV1Test(t: any): TestResult {
+  /** The position is the first frame in the scratch file: the failure there, or the call that led out of it. */
+  private mapV1Test(t: any, scratchFile: string | undefined): TestResult {
+    const frames: TestFrame[] = t.frames ?? [];
+    const frame = scratchFile ? failureFrame(frames.filter(f => f.file === scratchFile)) : undefined;
     return {
       name: t.name,
       status: STATUS_MAP[t.status] ?? 'errored',
       durationMs: t.durationMs ?? undefined,
       message: t.message ?? undefined,
       stackTrace: t.stackTrace ?? undefined,
-      alSourceLine: t.alSourceLine ?? undefined,
-      alSourceColumn: t.alSourceColumn ?? undefined,
+      alSourceLine: frame?.line,
+      alSourceColumn: frame?.column,
     };
   }
 }

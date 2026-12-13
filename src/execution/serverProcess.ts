@@ -49,6 +49,7 @@ export class ServerProcess {
   private readyResolve: (() => void) | undefined;
   /** True while dispatchWhenReady is awaiting readyPromise (prevents duplicate dispatchers). */
   private dispatching = false;
+  private caps: Promise<ReadonlySet<string>> | undefined;
 
   constructor(private readonly opts: ServerProcessOptions) {}
 
@@ -58,7 +59,7 @@ export class ServerProcess {
    * Behavior depends on the server's protocol version (detected per-line via
    * isProtocolV2Line):
    * - v2: zero-or-more `{type:"test"|"progress"}` lines fire `onEvent` (if
-   *   provided), then a terminal `{type:"summary"|"ack"}` resolves the promise.
+   *   provided), then a terminal `{type:"summary"|"ack"|"capabilities"|"tests"}` resolves the promise.
    * - v1 (no `type` field): the first complete JSON line resolves the promise;
    *   `onEvent` is never fired.
    *
@@ -93,6 +94,15 @@ export class ServerProcess {
     } catch {
       // ignore — best-effort fire-and-forget
     }
+  }
+
+  /** The feature names the runner announces, asked once; empty when it has no `capabilities` command. */
+  capabilities(): Promise<ReadonlySet<string>> {
+    this.caps ??= this.send({ command: 'capabilities' }).then(
+      (res) => new Set<string>(res?.type === 'capabilities' && Array.isArray(res.capabilities) ? res.capabilities : []),
+      () => { this.caps = undefined; return new Set<string>(); },
+    );
+    return this.caps;
   }
 
   isHealthy(): boolean {
@@ -205,7 +215,7 @@ export class ServerProcess {
         // `cancel` is answered at once; the run it stops still ends with its own summary.
         if ((req.payload as { command?: string }).command !== 'cancel') { return; }
       }
-      if (obj.type === 'summary' || obj.type === 'ack') {
+      if (obj.type === 'summary' || obj.type === 'ack' || obj.type === 'capabilities' || obj.type === 'tests') {
         this.inFlight = undefined;
         req.resolve(obj);
         this.pump();

@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import * as assert from 'assert';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { AlchemistTestController, RunListener, testItemId } from '../../src/testing/testController';
 import { TestBucket } from '../../src/editor/decorations';
@@ -8,6 +9,7 @@ import { ExecutionEngine, RunTestsRequest, ExecuteScratchRequest } from '../../s
 import { ExecutionResult } from '../../src/runner/outputParser';
 import { TestEvent, FileCoverage as ProtoFileCoverage } from '../../src/execution/protocolV2Types';
 import { WorkspaceModel } from '../../src/workspace/workspaceModel';
+import { ListedTest } from '../../src/testing/testDiscovery';
 
 const FIX = path.resolve(__dirname, '../../../test/fixtures');
 
@@ -28,10 +30,14 @@ class StubEngine implements ExecutionEngine {
     this.summaries = summaries;
   }
 
-  async runTests(req: RunTestsRequest, onTest?: (event: TestEvent) => void): Promise<ExecutionResult> {
+  /** Phase lines sent before the test lines of every call. */
+  public phases: string[] = [];
+
+  async runTests(req: RunTestsRequest, onTest?: (event: TestEvent) => void, onPhase?: (phase: string) => void): Promise<ExecutionResult> {
     const idx = this.callCount++;
     this.lastReq = req;
     this.lastOnTest = onTest;
+    for (const p of this.phases) { onPhase?.(p); }
     const events = this.eventBatches[Math.min(idx, this.eventBatches.length - 1)] ?? [];
     if (onTest) {
       for (const ev of events) { onTest(ev); }
@@ -43,6 +49,7 @@ class StubEngine implements ExecutionEngine {
   async executeScratch(_req: ExecuteScratchRequest): Promise<ExecutionResult> {
     throw new Error('not used in tests');
   }
+  async listTests(): Promise<undefined> { return undefined; }
   isHealthy(): boolean { return true; }
   async cancel(): Promise<void> { this.canceled = true; }
   async stop(): Promise<boolean> { return true; }
@@ -183,63 +190,43 @@ suite('TestController streaming (v2)', () => {
     assert.strictEqual(engine.callCount, 1, 'only one app should be invoked');
   });
 
-  test('failing event with stackFrames builds TestMessage.stackTrace with TestMessageStackFrame entries', async () => {
-    const events: TestEvent[] = [
-      {
-        type: 'test',
-        codeunit: 50100, method: 'ComputeZero', name: 'Codeunit50100.ComputeZero',
-        status: 'fail',
-        durationMs: 3,
-        message: 'AssertionFailed',
-        stackFrames: [
-          { name: 'MyTest.ComputeZero', source: { path: '/abs/Test.al' }, line: 42, column: 5 },
-          { name: 'Helpers.Compute', source: { path: '/abs/Helpers.al' }, line: 100, column: 1 },
-        ],
-      },
-    ];
-    // Events on the test-owning app's iteration (second slot — see ordering note above).
-    const engine = new StubEngine([[], events], [makeEmpty(), makeEmpty()]);
-    const { mockController } = await makeController(engine);
-
-    const tokenSrc = new vscode.CancellationTokenSource();
-    await triggerRun(mockController, new vscode.TestRunRequest(), tokenSrc.token);
-    const run = mockController.__lastTestRun;
-
-    assert.strictEqual(run.failedCalls.length, 1);
+  test('a failed line with frames (AL Runner #9985): location at the innermost frame, each frame a link', async () => {
+    const run = await runOne({
+      type: 'test', codeunit: 50100, method: 'ComputeZero', name: 'Codeunit50100.ComputeZero',
+      status: 'fail', message: 'boom 5',
+      frames: [
+        { name: 'Lib.Boom', objectType: 'CodeUnit', objectId: 50000, routine: 'Boom', file: '/abs/Lib.al', line: 5, column: 9 },
+        { name: 'A Tests.Fails', objectType: 'CodeUnit', objectId: 50001, routine: 'Fails', file: '/abs/Tests.al', line: 25, column: 9 },
+      ],
+      stackFrames: ['"Lib"(CodeUnit 50000).Boom line 2', '"A Tests"(CodeUnit 50001).Fails line 4'],
+    });
     const msg: any = run.failedCalls[0].message;
-    assert.ok(Array.isArray(msg.stackTrace), 'message.stackTrace should be an array');
-    assert.strictEqual(msg.stackTrace.length, 2);
-    assert.strictEqual(msg.stackTrace[0].label, 'MyTest.ComputeZero');
-    assert.strictEqual(msg.stackTrace[0].uri.fsPath, '/abs/Test.al');
-    assert.strictEqual(msg.stackTrace[0].position.line, 41); // 1-based → 0-based
-    assert.strictEqual(msg.stackTrace[0].position.character, 4);
-    assert.strictEqual(msg.stackTrace[1].label, 'Helpers.Compute');
-    assert.strictEqual(msg.stackTrace[1].position.line, 99);
+    assert.strictEqual(msg.location.uri.fsPath, '/abs/Lib.al');
+    assert.strictEqual(msg.location.range.start.line, 4);
+    assert.strictEqual(msg.location.range.start.character, 8);
+    assert.deepStrictEqual(msg.stackTrace.map((f: any) => [f.label, f.uri.fsPath, f.position.line, f.position.character]), [
+      ['Lib.Boom', '/abs/Lib.al', 4, 8],
+      ['A Tests.Fails', '/abs/Tests.al', 24, 8],
+    ]);
   });
 
-  test('alSourceFile + alSourceLine on event sets TestMessage.location', async () => {
-    const events: TestEvent[] = [
-      {
-        type: 'test',
-        codeunit: 50100, method: 'ComputeZero', name: 'Codeunit50100.ComputeZero',
-        status: 'fail',
-        message: 'boom',
-        alSourceFile: '/abs/Test.al',
-        alSourceLine: 17,
-        alSourceColumn: 9,
-      },
-    ];
-    const engine = new StubEngine([[], events], [makeEmpty(), makeEmpty()]);
-    const { mockController } = await makeController(engine);
-    const tokenSrc = new vscode.CancellationTokenSource();
-    await triggerRun(mockController, new vscode.TestRunRequest(), tokenSrc.token);
-    const run = mockController.__lastTestRun;
-
+  test('a frame without a file, or inside a package, is a label only; the location skips it', async () => {
+    const run = await runOne({
+      type: 'test', codeunit: 50100, method: 'ComputeZero', name: 'Codeunit50100.ComputeZero',
+      status: 'fail', message: 'boom',
+      frames: [
+        { name: 'Sys.X', objectType: 'CodeUnit', routine: 'X' },
+        { name: 'Base.Y', file: 'C:/p/Base.app!/src/Y.al', line: 3, column: 1 },
+        { name: 'A Tests.Fails', file: '/abs/Tests.al', line: 25, column: 9 },
+      ],
+    });
     const msg: any = run.failedCalls[0].message;
-    assert.ok(msg.location, 'TestMessage.location should be set');
-    assert.strictEqual(msg.location.uri.fsPath, '/abs/Test.al');
-    assert.strictEqual(msg.location.range.start.line, 16);
-    assert.strictEqual(msg.location.range.start.character, 8);
+    assert.deepStrictEqual(msg.stackTrace.map((f: any) => [f.label, f.uri?.fsPath, f.position?.line]), [
+      ['Sys.X', undefined, undefined],
+      ['Base.Y', undefined, undefined],
+      ['A Tests.Fails', '/abs/Tests.al', 24],
+    ]);
+    assert.strictEqual(msg.location.uri.fsPath, '/abs/Tests.al');
   });
 
   test('coverageV2 in final result triggers run.addCoverage per file', async () => {
@@ -400,6 +387,7 @@ suite('TestController streaming (v2)', () => {
     assert.strictEqual(msg.stackTrace[0].label, frame);
     assert.strictEqual(msg.stackTrace[0].uri, undefined);
     assert.strictEqual(msg.stackTrace[0].position, undefined);
+    assert.strictEqual(msg.location, undefined, 'no frames, no location');
   });
 
   test('there is no replayed TestRun: the controller has no way to take a result from outside', async () => {
@@ -706,12 +694,7 @@ suite('TestController streaming (v2)', () => {
           codeunit: 50100, method: 'ComputeZero', name: 'Codeunit50100.ComputeZero',
           status: 'fail',
           message: 'boom',
-          stackFrames: [
-            { name: 'Helpers.Compute', source: { path: '/abs/Helpers.al' }, line: 100, column: 1 },
-          ],
-          alSourceFile: '/abs/Test.al',
-          alSourceLine: 17,
-          alSourceColumn: 9,
+          frames: [{ name: 'Helpers.Compute', file: '/abs/Test.al', line: 17, column: 9 }],
         },
       ];
       const engine = new StubEngine([[], events], [makeEmpty(), makeEmpty()]);
@@ -724,7 +707,7 @@ suite('TestController streaming (v2)', () => {
       const msg: any = run.failedCalls[0].message;
       assert.strictEqual(msg.stackTrace, undefined,
         'stackTrace must NOT be set when TestMessageStackFrame is unavailable');
-      assert.ok(msg.location, 'location should still be derived from alSourceFile/Line');
+      assert.ok(msg.location, 'location should still be derived from the frames');
       assert.strictEqual(msg.location.uri.fsPath, '/abs/Test.al');
       assert.strictEqual(msg.location.range.start.line, 16);
       assert.strictEqual(msg.location.range.start.character, 8);
@@ -927,15 +910,24 @@ suite('TestController: value buckets', () => {
     assert.strictEqual(buckets[0].failed, true);
   });
 
-  test('the failure position is kept when the runner sent file and line', async () => {
-    const { buckets } = await bucketsOf([{ ...zero, alSourceFile: 'src/SomeTest.Codeunit.al', alSourceLine: 26, alSourceColumn: 9 }]);
+  test('the failure position is the innermost frame with a file and a line', async () => {
+    const { buckets } = await bucketsOf([{ ...zero, frames: [
+      { name: 'Sys.X' },
+      { name: 'Lib.Compute', file: LIB_FILE.replace(/\\/g, '/'), line: 9, column: 13 },
+      { name: 'SomeTest.ComputeZero', file: TEST_FILE.replace(/\\/g, '/'), line: 26, column: 9 },
+    ] }]);
+    assert.deepStrictEqual(buckets[0].failure, { file: path.resolve(LIB_FILE), line: 9, column: 13 });
+  });
+
+  test('a relative frame file is resolved against the app folder', async () => {
+    const { buckets } = await bucketsOf([{ ...zero, frames: [{ name: 'T.Z', file: 'src/SomeTest.Codeunit.al', line: 26, column: 9 }] }]);
     assert.deepStrictEqual(buckets[0].failure, { file: TEST_FILE, line: 26, column: 9 });
   });
 
-  test('a line without a file, or a file without a line, is no failure position', async () => {
+  test('no frames, or none with a file and a line, is no failure position', async () => {
     const { buckets } = await bucketsOf([
-      { ...zero, alSourceLine: 26 },
-      { ...zero, method: 'ComputeDoubles', alSourceFile: 'src/SomeTest.Codeunit.al' },
+      { ...zero, stackFrames: ['"T"(CodeUnit 1).Z line 2'] },
+      { ...zero, method: 'ComputeDoubles', frames: [{ name: 'T.Z', line: 26 }] },
     ]);
     assert.deepStrictEqual(buckets.map(b => b.failure), [undefined, undefined]);
   });
@@ -1081,12 +1073,20 @@ suite('AlchemistTestController — selection and affected runs', () => {
     assert.strictEqual(engine.lastReq!.runSelectedOnly, true);
   });
 
+  test('one selected test is also handed over by exact name (AL Runner #10248)', async () => {
+    const engine = new StubEngine();
+    const { mockController } = await makeController(engine);
+    await triggerRun(mockController, new vscode.TestRunRequest([findTestItem(mockController, 'ComputeDoubles')!]), token());
+    assert.deepStrictEqual(engine.lastReq!.testsExact, ['Codeunit50100.ComputeDoubles']);
+  });
+
   test('every test of the app selected: no filter is sent', async () => {
     const engine = new StubEngine();
     const { mockController } = await makeController(engine);
     const both = ['ComputeDoubles', 'ComputeZero'].map(n => findTestItem(mockController, n)!);
     await triggerRun(mockController, new vscode.TestRunRequest(both), token());
     assert.ok(!('excludeTestsExact' in engine.lastReq!));
+    assert.ok(!('testsExact' in engine.lastReq!));
     assert.ok(!('runSelectedOnly' in engine.lastReq!));
   });
 
@@ -1104,6 +1104,7 @@ suite('AlchemistTestController — selection and affected runs', () => {
       await triggerRun(mockController, new vscode.TestRunRequest([item!]), token());
       assert.strictEqual(engine.callCount, 1, pick);
       assert.ok(!('excludeTestsExact' in engine.lastReq!), pick);
+      assert.ok(!('testsExact' in engine.lastReq!), pick);
     }
   });
 
@@ -1131,6 +1132,7 @@ suite('AlchemistTestController — selection and affected runs', () => {
     await controller.runTestsForRequest(request, { affectedOnly: true });
     assert.strictEqual(engine.lastReq!.affectedOnly, true);
     assert.ok(!('excludeTestsExact' in engine.lastReq!), 'the runner refuses a selection with affectedOnly');
+    assert.ok(!('testsExact' in engine.lastReq!));
     assert.ok(!('runSelectedOnly' in engine.lastReq!));
   });
 
@@ -1409,6 +1411,38 @@ suite('AlchemistTestController: the run token, one run at a time, run lifecycle'
     });
   });
 
+  test('a phase from the engine reaches onPhase, before the test lines', async () => {
+    const log: string[] = [];
+    const engine = new StubEngine([[doubles]]);
+    engine.phases = ['setup', 'compile', 'tests'];
+    const { controller } = await makeController(engine, {
+      onPhase: p => log.push(p),
+      onProgress: n => log.push(`done ${n}`),
+    });
+    await controller.runTestsForRequest(new vscode.TestRunRequest());
+    // Each app is its own request, with its own phases.
+    const phases = log.filter(l => !l.startsWith('done'));
+    assert.ok(phases.length >= 3, log.join());
+    phases.forEach((p, i) => assert.strictEqual(p, ['setup', 'compile', 'tests'][i % 3], log.join()));
+    assert.strictEqual(log[log.indexOf('done 1') - 1], 'tests', log.join());
+  });
+
+  test('the legacy single-folder run hands on phases too', async () => {
+    const log: string[] = [];
+    const { model } = await makeController(new StubEngine());
+    const engine = new StubEngine([[]]);
+    engine.phases = ['compile'];
+    const controller = new AlchemistTestController(() => engine, undefined, { onPhase: p => log.push(p) });
+    await controller.refreshTestsFromModel(model);
+    (vscode as any).workspace.workspaceFolders = [{ uri: { fsPath: path.join(FIX, 'multi-app', 'MainApp') }, name: 'ws', index: 0 }];
+    try {
+      await controller.runTestsForRequest(new vscode.TestRunRequest());
+    } finally {
+      (vscode as any).workspace.workspaceFolders = [];
+    }
+    assert.deepStrictEqual(log, ['compile']);
+  });
+
   test('with no runner neither onRunStart nor onRunEnd fires', async () => {
     const log: string[] = [];
     const controller = new AlchemistTestController(() => undefined, undefined, {
@@ -1499,5 +1533,123 @@ suite('AlchemistTestController: the run token, one run at a time, run lifecycle'
 
     await controller.runApps([]);
     assert.strictEqual(engine.callCount, 3, 'no app, no run');
+  });
+});
+
+suite('AlchemistTestController: the runner list (AL Runner #10245)', () => {
+  const testAppPath = path.join(FIX, 'multi-app', 'MainApp.Test');
+  const file = path.join(testAppPath, 'src', 'SomeTest.Codeunit.al').replace(/\\/g, '/');
+  const entry = (line: number, method: string): ListedTest =>
+    ({ codeunit: 50100, codeunitName: 'SomeTestCodeunit', column: 15, file, line, method, name: `Codeunit50100.${method}` });
+  /** What the runner lists for the fixture: the scan's two tests at their procedure lines. */
+  const agreeing = [entry(10, 'ComputeDoubles'), entry(22, 'ComputeZero')];
+  const withHidden = [...agreeing, entry(30, 'Hidden')];
+  /** A lister giving `tests` for the test app and nothing for the other. */
+  const lister = (tests: ListedTest[] | undefined) => async (appPath: string) => appPath === testAppPath ? tests : [];
+  const hiddenId = testItemId('22222222-2222-2222-2222-222222222222', 50100, 'Hidden');
+  const doublesId = testItemId('22222222-2222-2222-2222-222222222222', 50100, 'ComputeDoubles');
+
+  async function make(listTests?: (appPath: string) => Promise<ListedTest[] | undefined>, engine = new StubEngine()) {
+    const model = new WorkspaceModel([path.join(FIX, 'multi-app')]);
+    await model.scan();
+    const controller = new AlchemistTestController(() => engine, model, {}, { listTests });
+    return { controller, model };
+  }
+
+  test('without a lister the tree is the scan', async () => {
+    const { controller, model } = await make();
+    await controller.refreshTestsFromModel(model);
+    assert.strictEqual(controller.getTestItemsById().size, 2);
+    assert.strictEqual(controller.getTestItemsById().get(doublesId)!.range!.start.line, 8, 'the [Test] line');
+  });
+
+  test('a test only the runner lists is in the tree, on its procedure line', async () => {
+    const { controller, model } = await make(lister(withHidden));
+    await controller.refreshTestsFromModel(model);
+    const hidden = controller.getTestItemsById().get(hiddenId);
+    assert.ok(hidden, 'the listed test has an item');
+    assert.strictEqual(hidden.range!.start.line, 29);
+    assert.strictEqual(hidden.uri!.fsPath, vscode.Uri.file(path.join(testAppPath, 'src', 'SomeTest.Codeunit.al')).fsPath);
+    assert.strictEqual(controller.getTestItemsById().get(doublesId)!.range!.start.line, 9);
+  });
+
+  test('a list that agrees with the scan does not rebuild the items', async () => {
+    let answer!: (t: ListedTest[]) => void;
+    const { controller, model } = await make(async appPath => appPath === testAppPath ? new Promise(r => { answer = r; }) : []);
+    const refreshing = controller.refreshTestsFromModel(model);
+    await new Promise(r => setImmediate(r));
+    const before = controller.getTestItemsById().get(doublesId);
+    assert.ok(before, 'the scan shows before the runner answers');
+    answer(agreeing);
+    await refreshing;
+    assert.strictEqual(controller.getTestItemsById().get(doublesId), before);
+  });
+
+  test('an app the runner gives no list for leaves the scan', async () => {
+    const { controller, model } = await make(lister(undefined));
+    await controller.refreshTestsFromModel(model);
+    assert.strictEqual(controller.getTestItemsById().size, 2);
+    assert.strictEqual(controller.getTestItemsById().get(hiddenId), undefined);
+  });
+
+  test('a second refresh with the same scan and the same list rebuilds nothing', async () => {
+    const { controller, model } = await make(lister(withHidden));
+    await controller.refreshTestsFromModel(model);
+    const before = controller.getTestItemsById().get(hiddenId);
+    await controller.refreshTestsFromModel(model);
+    assert.ok(before);
+    assert.strictEqual(controller.getTestItemsById().get(hiddenId), before, 'the list is not flipped back to the scan');
+  });
+
+  test('a slow first listing does not overwrite a newer refresh', async () => {
+    let answerFirst!: (t: ListedTest[]) => void;
+    let calls = 0;
+    const { controller, model } = await make(async appPath => {
+      if (appPath !== testAppPath) { return []; }
+      return ++calls === 1 ? new Promise<ListedTest[]>(r => { answerFirst = r; }) : [...agreeing, entry(40, 'Fresh')];
+    });
+    const first = controller.refreshTestsFromModel(model);
+    await controller.refreshTestsFromModel(model);
+    answerFirst([...agreeing, entry(30, 'Stale')]);
+    await first;
+    const ids = [...controller.getTestItemsById().keys()];
+    assert.ok(ids.some(id => id.endsWith('-Fresh')), ids.join());
+    assert.ok(!ids.some(id => id.endsWith('-Stale')), ids.join());
+  });
+
+  test('a scan that changed keeps the tests only the runner listed, until the next list answers', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'alch-tree-'));
+    try {
+      fs.cpSync(path.join(FIX, 'multi-app'), root, { recursive: true });
+      const al = path.join(root, 'MainApp.Test', 'src', 'SomeTest.Codeunit.al');
+      const listed = withHidden.map(t => ({ ...t, file: al }));
+      let answers = true;
+      const model = new WorkspaceModel([root]);
+      await model.scan();
+      const controller = new AlchemistTestController(() => new StubEngine(), model, {}, {
+        listTests: async appPath => !answers ? new Promise<undefined>(() => {}) : appPath.endsWith('MainApp.Test') ? listed : [],
+      });
+      await controller.refreshTestsFromModel(model);
+      const labels = () => [...controller.getTestItemsById().values()].map(i => i.label).sort();
+      assert.deepStrictEqual(labels(), ['ComputeDoubles', 'ComputeZero', 'Hidden']);
+
+      // An edit adds a test the scan finds; the listing waits behind the save's run.
+      fs.writeFileSync(al, fs.readFileSync(al, 'utf8').replace(/\}\s*$/, '    [Test]\r\n    procedure Added()\r\n    begin\r\n    end;\r\n}\r\n'));
+      answers = false;
+      void controller.refreshTestsFromModel(model);
+      assert.deepStrictEqual(labels(), ['Added', 'ComputeDoubles', 'ComputeZero', 'Hidden']);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('a test line for a test only the runner lists is reported on the run', async () => {
+    const hidden: TestEvent = { type: 'test', codeunit: 50100, method: 'Hidden', name: 'Codeunit50100.Hidden', status: 'pass' };
+    const engine = new StubEngine([[], [hidden]], [makeEmpty(), makeEmpty()]);
+    const { controller, model } = await make(lister(withHidden), engine);
+    await controller.refreshTestsFromModel(model);
+    const mockController = (controller as any).controller;
+    const run = await triggerRun(mockController, new vscode.TestRunRequest(), new vscode.CancellationTokenSource().token);
+    assert.deepStrictEqual(run.passedCalls.map((c: any) => c.item.label), ['Hidden']);
   });
 });

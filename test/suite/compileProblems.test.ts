@@ -1,7 +1,7 @@
 import * as assert from 'assert';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { parseCompileErrors, showCompileErrors } from '../../src/output/compileProblems';
+import { parseCompileErrors, showCompileErrors, showScratchCompileErrors } from '../../src/output/compileProblems';
 
 const cwd = path.resolve('work');
 /** The runner runs in `cwd`. */
@@ -25,6 +25,18 @@ suite('parseCompileErrors', () => {
   test('keeps an absolute file as it is', () => {
     const file = path.resolve('elsewhere', 'A.al');
     assert.strictEqual(parse([{ file, errors: [`${file}(1,2): error: no`] }])[0].file, file);
+  });
+
+  test('an absolute file with forward slashes is kept whatever cwd is (absoluteCompilationErrorFiles)', () => {
+    const file = path.resolve('x', 'wiring', 'Broken.al');
+    const wire = file.replace(/\\/g, '/');
+    for (const dir of [cwd, path.resolve('other')]) {
+      assert.strictEqual(parseCompileErrors([{ file: wire, errors: [`${wire}(5,17): error: no`] }], dir)[0].file, file);
+    }
+  });
+
+  test('a relative file resolves against the folder the runner runs in', () => {
+    assert.strictEqual(parse([{ file: 'wiring/Broken.al', errors: ['wiring/Broken.al(5,17): error: no'] }])[0].file, path.join(cwd, 'wiring', 'Broken.al'));
   });
 
   test('a text without a position lands on line 1 with the whole text', () => {
@@ -67,5 +79,28 @@ suite('showCompileErrors', () => {
 
   test('no errors sets nothing', () => {
     showCompileErrors({ set: () => assert.fail('set') }, []);
+  });
+});
+
+suite('showScratchCompileErrors', () => {
+  const scratch = path.resolve('scratch', 'scratch1.al');
+  const sink = () => {
+    const log: string[] = [];
+    return { log, collection: {
+      set: (uri: vscode.Uri, diagnostics: vscode.Diagnostic[]) => { log.push(`set ${uri.fsPath} ${diagnostics.length}`); },
+      delete: (uri: vscode.Uri) => { log.push(`delete ${uri.fsPath}`); },
+    } };
+  };
+
+  test('a result without errors removes the scratch file\'s entry', () => {
+    const { log, collection } = sink();
+    showScratchCompileErrors(collection, scratch, {});
+    assert.deepStrictEqual(log, [`delete ${scratch}`]);
+  });
+
+  test('a result with errors sets them after removing the old entry', () => {
+    const { log, collection } = sink();
+    showScratchCompileErrors(collection, scratch, { compileErrors: [{ file: scratch, line: 7, column: 23, message: 'no' }] });
+    assert.deepStrictEqual(log, [`delete ${scratch}`, `set ${scratch} 1`]);
   });
 });

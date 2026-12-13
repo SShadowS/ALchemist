@@ -140,6 +140,67 @@ suite('ServerProcess', () => {
     await sp.dispose();
   });
 
+  test('a `capabilities` answer line resolves the send', async () => {
+    const sp = new ServerProcess({ runnerPath: 'al-runner', spawner });
+    setImmediate(() => proc.pushStdout('{"ready":true}'));
+    setImmediate(() => proc.pushStdout('{"capabilities":["listTests"],"protocolVersion":2,"type":"capabilities"}'));
+    const res: any = await sp.send({ command: 'capabilities' });
+    assert.deepStrictEqual(res.capabilities, ['listTests']);
+    await sp.dispose();
+  });
+
+  test('a `tests` answer line (listTests) resolves the send', async () => {
+    const sp = new ServerProcess({ runnerPath: 'al-runner', spawner });
+    setImmediate(() => proc.pushStdout('{"ready":true}'));
+    setImmediate(() => proc.pushStdout('{"tests":[],"type":"tests"}'));
+    const res: any = await sp.send({ command: 'listTests', sourcePaths: ['/a'] });
+    assert.deepStrictEqual(res, { tests: [], type: 'tests' });
+    await sp.dispose();
+  });
+
+  test('capabilities() gives the names as a set and asks only once', async () => {
+    const sp = new ServerProcess({ runnerPath: 'al-runner', spawner });
+    setImmediate(() => proc.pushStdout('{"ready":true}'));
+    setImmediate(() => proc.pushStdout('{"capabilities":["listTests","testsExact"],"type":"capabilities"}'));
+    const caps = await sp.capabilities();
+    assert.deepStrictEqual([...caps], ['listTests', 'testsExact']);
+    assert.strictEqual(await sp.capabilities(), caps);
+    assert.deepStrictEqual(proc.emitted, ['{"command":"capabilities"}\n']);
+    await sp.dispose();
+  });
+
+  test('capabilities() is empty when the runner does not know the command', async () => {
+    const sp = new ServerProcess({ runnerPath: 'al-runner', spawner });
+    setImmediate(() => proc.pushStdout('{"ready":true}'));
+    setImmediate(() => proc.pushStdout('{"error":"unknown command `capabilities`"}'));
+    assert.strictEqual((await sp.capabilities()).size, 0);
+    await sp.dispose();
+  });
+
+  test('capabilities() is empty when the answer has no array', async () => {
+    const sp = new ServerProcess({ runnerPath: 'al-runner', spawner });
+    setImmediate(() => proc.pushStdout('{"ready":true}'));
+    setImmediate(() => proc.pushStdout('{"type":"capabilities","capabilities":"listTests"}'));
+    assert.strictEqual((await sp.capabilities()).size, 0);
+    await sp.dispose();
+  });
+
+  test('capabilities() is empty when the request fails, and the next call asks again', async () => {
+    const proc3 = new MockChildProcess();
+    const failingSpawner = sinon.stub()
+      .onFirstCall().returns(proc as any)
+      .onSecondCall().throws(new Error('spawn ENOENT'))
+      .onThirdCall().returns(proc3 as any);
+    const sp = new ServerProcess({ runnerPath: 'al-runner', spawner: failingSpawner });
+    setImmediate(() => proc.emit('exit', 1, null));
+    assert.strictEqual((await sp.capabilities()).size, 0);
+    setImmediate(() => proc3.pushStdout('{"ready":true}'));
+    setImmediate(() => proc3.pushStdout('{"capabilities":["listTests"],"type":"capabilities"}'));
+    assert.deepStrictEqual([...await sp.capabilities()], ['listTests']);
+    assert.deepStrictEqual(proc3.emitted, ['{"command":"capabilities"}\n']);
+    await sp.dispose();
+  });
+
   test('graceful shutdown sends shutdown command and waits for exit', async () => {
     const sp = new ServerProcess({ runnerPath: 'al-runner', spawner });
     setImmediate(() => proc.pushStdout('{"ready":true}'));

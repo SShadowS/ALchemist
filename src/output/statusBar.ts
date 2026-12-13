@@ -23,7 +23,7 @@ export interface StatusState {
   runnerMissing?: string;
   /** A note about the runner that was found, for the tooltip. */
   runnerNote?: string;
-  /** The run that is on: test lines so far, 3 s passed with none, Stop pressed. */
+  /** The run that is on: test lines so far, compiling (a compile phase, or 3 s with no test line), Stop pressed. */
   run?: { done: number; compiling: boolean; stopping: boolean };
   result?: StatusResult;
   /** The label of the focused test. */
@@ -36,7 +36,7 @@ export function statusText(state: StatusState): string {
   if (state.runnerMissing !== undefined) { return '$(warning) AL Runner missing'; }
   if (run?.stopping) { return '$(sync~spin) Stopping after the current test'; }
   if (run) {
-    const what = run.done > 0 ? `${run.done} done` : run.compiling ? 'Compiling, a first run can take a minute' : 'Running';
+    const what = run.compiling ? 'Compiling, a first run can take a minute' : run.done > 0 ? `${run.done} done` : 'Running';
     return `$(sync~spin) ${what} $(debug-stop)`;
   }
   if (!result) { return '$(beaker) ALchemist'; }
@@ -135,6 +135,15 @@ export class StatusBarManager {
     if (!this.state.run) { return; }
     clearTimeout(this.compileTimer);
     this.state.run.done = done;
+    this.state.run.compiling = false;
+    this.render();
+  }
+
+  /** A runner phase started: Compiling shows exactly while it compiles, and the 3 s guess is off. */
+  setPhase(phase: string): void {
+    if (!this.state.run) { return; }
+    clearTimeout(this.compileTimer);
+    this.state.run.compiling = phase === 'compile';
     this.render();
   }
 

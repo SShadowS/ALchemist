@@ -110,15 +110,21 @@ class ContractServerClient {
     return JSON.parse(line);
   }
 
-  /** Send `runTests`; returns every line up to and including the summary (or an error line). */
-  async sendStream(payload: object, timeoutMs = 60_000): Promise<any[]> {
-    this.proc.stdin.write(JSON.stringify(payload) + '\n');
+  /** Send `runTests`; returns every line up to and including the summary (or an error line). `onLine` sees each as it comes. */
+  async sendStream(payload: object, timeoutMs = 60_000, onLine?: (line: any) => void): Promise<any[]> {
+    this.write(payload);
     const lines: any[] = [];
     for (;;) {
       const obj = JSON.parse(await this.nextLine(timeoutMs));
       lines.push(obj);
+      onLine?.(obj);
       if (obj.type === 'summary' || obj.error) return lines;
     }
+  }
+
+  /** Writes one request without waiting for its answer. */
+  write(payload: object): void {
+    this.proc.stdin.write(JSON.stringify(payload) + '\n');
   }
 
   async shutdown(): Promise<void> {
@@ -138,6 +144,22 @@ class ContractServerClient {
 }
 
 const RUNNER = process.env.ALCHEMIST_RUNNER_PATH || resolveOnPath();
+
+/** What the runner says it can do; empty for a runner without `capabilities`. */
+let caps = new Set<string>();
+
+/** Skips a test that pins the old answer when the runner has `name`. */
+function lacks(ctx: Mocha.Context, name: string): void {
+  if (caps.has(name)) { ctx.skip(); }
+}
+
+/** Skips a test of a newer feature when the runner does not have `name`. */
+function needs(ctx: Mocha.Context, name: string): void {
+  if (!caps.has(name)) { ctx.skip(); }
+}
+
+/** Scratch code whose line 7, column 23 does not parse. */
+const BROKEN_INLINE = 'codeunit 50000 Scratch\n{\n    trigger OnRun()\n    var\n        total: Integer;\n    begin\n        total := 40 + ;\n    end;\n}\n';
 
 suite('AL Runner v3 contract — serve execute / sourcePaths', function () {
   this.timeout(120_000);
@@ -181,12 +203,26 @@ suite('AL Runner v3 contract — serve execute / sourcePaths', function () {
     // against a known directory.
     client = new ContractServerClient(RUNNER, tmpRoot);
     await client.waitForReady(20_000);
+    caps = new Set<string>((await client.send({ command: 'capabilities' })).capabilities ?? []);
   });
 
   suiteTeardown(async function () {
     this.timeout(10_000);
     if (client) { await client.shutdown(); }
     if (tmpRoot) { fs.rmSync(tmpRoot, { recursive: true, force: true }); }
+  });
+
+  // How ALchemist tells which newer features a runner has (#10243).
+  test('`capabilities` names what the runner can do, or is an unknown command', async () => {
+    const res = await client.send({ command: 'capabilities' });
+    if (res.type !== 'capabilities') {
+      assert.match(res.error, /^unknown command `capabilities`/, JSON.stringify(res));
+      return;
+    }
+    assert.strictEqual(res.protocolVersion, 2);
+    assert.ok(Array.isArray(res.capabilities) && res.capabilities.every((c: unknown) => typeof c === 'string'), JSON.stringify(res));
+    const extra = await client.send({ command: 'capabilities', x: 1 });
+    assert.match(extra.error, /unknown field `x` for capabilities/, JSON.stringify(extra));
   });
 
   // --- ACCEPTED shapes (must all be an existing directory) ---
@@ -304,8 +340,7 @@ suite('AL Runner v3 contract — serve execute / sourcePaths', function () {
     const failed = tests.find(t => t.method === 'Fails');
     assert.strictEqual(failed.status, 'fail');
     assert.strictEqual(failed.message, 'boom 5');
-    assert.match(failed.stackFrames[0], /^"ProbeLib"\(CodeUnit 50300\)\.Boom line 2 /);
-  });
+    assert.match(failed.stackFrames[0], /^"ProbeLib"\(CodeUnit 50300\)\.Boom line 2 /);  });
 
   test('runSelectedOnly with the complement excluded runs one test', async () => {
     const lines = await client.sendStream({
@@ -313,6 +348,75 @@ suite('AL Runner v3 contract — serve execute / sourcePaths', function () {
       excludeTestsExact: ['Codeunit50301.RunsLoop', 'Codeunit50301.Fails', 'Codeunit50301.UnhandledMessage'],
     });
     assert.deepStrictEqual(lines.filter(l => l.type === 'test').map(l => l.method), ['Messages']);
+  });
+
+  // #10248: the selection by its own names.
+  test('`testsExact` with runSelectedOnly runs exactly those tests; one that matches nothing is exit 6', async function () {
+    needs(this, 'testsExact');
+    const lines = await client.sendStream({
+      command: 'runtests', sourcePaths: [PROBE_APP_DIR], testsExact: ['Codeunit50301.Messages'], runSelectedOnly: true,
+    });
+    assert.deepStrictEqual(lines.filter(l => l.type === 'test').map(l => l.name), ['Codeunit50301.Messages']);
+    assert.strictEqual(lines[lines.length - 1].total, 1);
+    const none = await client.sendStream({ command: 'runtests', sourcePaths: [PROBE_APP_DIR], testsExact: ['nosuch'], runSelectedOnly: true });
+    const summary = none[none.length - 1];
+    assert.strictEqual(summary.exitCode, 6, JSON.stringify(summary));
+    assert.deepStrictEqual(summary.warnings, ['the selection matches no test']);
+  });
+
+  test('a runner without `testsExact` refuses the field', async function () {
+    lacks(this, 'testsExact');
+    const lines = await client.sendStream({ command: 'runtests', sourcePaths: [PROBE_APP_DIR], testsExact: ['Codeunit50301.Messages'], runSelectedOnly: true });
+    assert.match(lines[0].error, /unknown field `testsExact` for runTests/, JSON.stringify(lines));
+  });
+
+  // #9985: where a failed test failed, and its frames.
+  test('a failed test has `frames` with positions, innermost first; a passing one has none', async function () {
+    needs(this, 'testLineFrames');
+    const tests = (await client.sendStream({ command: 'runtests', sourcePaths: [PROBE_APP_DIR] })).filter(l => l.type === 'test');
+    const failed = tests.find(t => t.method === 'Fails');
+    assert.strictEqual(failed.frames.length, failed.stackFrames.length);
+    const { file, line, column, ...rest } = failed.frames[0];
+    assert.deepStrictEqual(rest, { name: 'ProbeLib.Boom', objectType: 'CodeUnit', objectId: 50300, routine: 'Boom' });
+    assert.match(file, /v3-probe\/src\/Lib\.al$/);
+    // Lib.al line 19: `        Error('boom %1', 5);`
+    assert.deepStrictEqual([line, column], [19, 9]);
+    assert.strictEqual(tests.find(t => t.method === 'RunsLoop').frames, undefined);
+
+    const res = await client.send({ command: 'execute', code: 'codeunit 50000 Scratch\n{\n    trigger OnRun()\n    begin\n        Error(\'boom\');\n    end;\n}\n' });
+    const [frame] = res.tests[0].frames;
+    assert.match(frame.file, /al-runner-execute-[^/]+\/Inline\.al$/);
+    assert.deepStrictEqual([frame.name, frame.line, frame.column], ['Scratch.OnRun', 5, 9]);
+  });
+
+  test('a runner without `testLineFrames` sends a failed test without `frames`', async function () {
+    lacks(this, 'testLineFrames');
+    const tests = (await client.sendStream({ command: 'runtests', sourcePaths: [PROBE_APP_DIR] })).filter(l => l.type === 'test');
+    const failed = tests.find(t => t.method === 'Fails');
+    assert.strictEqual(failed.status, 'fail');
+    assert.strictEqual(failed.frames, undefined);
+  });
+
+  // #10247: Stop ends the running test.
+  test('a cancel stops the running test at once: not run, later tests get no line, the server lives on', async function () {
+    needs(this, 'cancelStopsRunningTest');
+    const dir = fs.mkdtempSync(path.join(tmpRoot, 'cancel-'));
+    writeScratchApp(dir, '82220000-0000-0000-0000-000000000010');
+    fs.writeFileSync(path.join(dir, 'Tests.al'),
+      'codeunit 50900 "Cancel Probe Tests"\n{\n    Subtype = Test;\n\n    [Test]\n    procedure A_Slow()\n    var\n        i: Integer;\n        x: Integer;\n    begin\n' +
+      '        for i := 1 to 200000000 do\n            x += 1;\n    end;\n\n    [Test]\n    procedure B_Quick()\n    begin\n    end;\n}\n');
+    const lines = await client.sendStream(
+      { command: 'runtests', sourcePaths: [dir], announceStart: true, testTimeoutSecs: 0 }, 60_000,
+      l => { if (l.type === 'started') { client.write({ command: 'cancel' }); } },
+    );
+    assert.ok(lines.some(l => l.type === 'ack' && l.command === 'cancel' && l.noop === false), JSON.stringify(lines));
+    const tests = lines.filter(l => l.type === 'test');
+    assert.deepStrictEqual(tests.map(t => t.method), ['A_Slow'], JSON.stringify(tests));
+    assert.deepStrictEqual([tests[0].status, tests[0].notRun, tests[0].message], ['error', true, 'NotRun: out-of-scope: cancelled']);
+    const summary = lines[lines.length - 1];
+    assert.deepStrictEqual([summary.cancelled, summary.exitCode, summary.notRun, summary.passed], [true, 130, 1, 0], JSON.stringify(summary));
+    const after = await client.send({ command: 'execute', code: SCRATCH_CODEUNIT });
+    assert.strictEqual(after.exitCode, 0, JSON.stringify(after));
   });
 
   test('execute takes "coverage": "hit" (#9983)', async () => {
@@ -353,14 +457,132 @@ suite('AL Runner v3 contract — serve execute / sourcePaths', function () {
     const dir = fs.mkdtempSync(path.join(tmpRoot, 'broken-'));
     writeScratchApp(dir, '82220000-0000-0000-0000-00000000000b');
     fs.writeFileSync(path.join(dir, 'Scratch.al'), 'codeunit 50000 Scratch\n{\n    trigger OnRun()\n    begin\n        Message(;\n    end;\n}\n');
-    // Without a test codeunit the answer is exit 6, "no test codeunit", and the errors are not reported (#10252).
+    // A test codeunit, so 3.0.0-alpha.17 reports the errors too (#10252 is the test below).
     fs.writeFileSync(path.join(dir, 'Tests.al'), 'codeunit 50001 T\n{\n    Subtype = Test;\n\n    [Test]\n    procedure A()\n    begin\n    end;\n}\n');
     const res = await client.send({ command: 'runtests', sourcePaths: [dir] });
     assert.strictEqual(res.exitCode, 3, JSON.stringify(res));
     const [entry] = res.compilationErrors;
-    // Relative to the folder the runner runs in (tmpRoot here), absolute when the app is on another drive.
+    // Absolute with absoluteCompilationErrorFiles (#10251), else relative to the folder the runner runs in (tmpRoot here).
     assert.strictEqual(path.resolve(tmpRoot, entry.file), path.join(dir, 'Scratch.al'));
+    assert.strictEqual(path.isAbsolute(entry.file), caps.has('absoluteCompilationErrorFiles'), entry.file);
+    if (path.isAbsolute(entry.file)) {
+      assert.ok(!entry.file.includes('\\'), entry.file);
+      assert.ok(entry.errors[0].startsWith(entry.file), entry.errors[0]);
+    }
     assert.match(entry.errors[0], /Scratch\.al\(5,\d+\): error( \w+)?: \S/);
+  });
+
+  // #10252: errors of an app with no test codeunit.
+  test('an app that does not compile and has no test codeunit: exit 3 and `compilationErrors` with compileErrorsBeforeNoTest, else exit 6', async () => {
+    const dir = fs.mkdtempSync(path.join(tmpRoot, 'broken-notest-'));
+    writeScratchApp(dir, '82220000-0000-0000-0000-00000000000d');
+    fs.writeFileSync(path.join(dir, 'Scratch.al'), 'codeunit 50000 Scratch\n{\n    procedure Run()\n    begin\n        Missing();\n    end;\n}\n');
+    const res = await client.send({ command: 'runtests', sourcePaths: [dir] });
+    if (caps.has('compileErrorsBeforeNoTest')) {
+      assert.strictEqual(res.exitCode, 3, JSON.stringify(res));
+      assert.match(res.compilationErrors[0].errors[0], /Scratch\.al\(5,\d+\): error AL0118: /);
+      assert.ok(res.warnings.some((w: string) => /do not compile/.test(w)), JSON.stringify(res.warnings));
+    } else {
+      assert.strictEqual(res.exitCode, 6, JSON.stringify(res));
+      assert.strictEqual(res.compilationErrors, undefined);
+      assert.deepStrictEqual(res.warnings, ['no test codeunit (Subtype = Test) in the given apps']);
+    }
+  });
+
+  // #10250: what ALchemist shows as Problems of a scratch file.
+  test('`execute` with code that does not compile: `compilationErrors` on Inline.al, at the position in the code sent', async function () {
+    needs(this, 'executeCompilationErrors');
+    const res = await client.send({ command: 'execute', code: BROKEN_INLINE });
+    assert.strictEqual(res.exitCode, 3, JSON.stringify(res));
+    assert.deepStrictEqual(res.tests, []);
+    assert.match(res.compilationErrors[0].file, /al-runner-execute-[^/]+\/Inline\.al$/);
+    assert.match(res.compilationErrors[0].errors[0], /Inline\.al\(7,23\): error: \S/);
+  });
+
+  test('`execute` with code that calls a missing name: a compiler error with its code', async function () {
+    needs(this, 'executeCompilationErrors');
+    const res = await client.send({ command: 'execute', code: 'codeunit 50000 Scratch\n{\n    trigger OnRun()\n    begin\n        Foo();\n    end;\n}\n' });
+    assert.strictEqual(res.exitCode, 3, JSON.stringify(res));
+    assert.match(res.compilationErrors[0].errors[0], /error AL0118: /);
+  });
+
+  test('`execute` with sourcePaths of an app that does not compile names the app\'s file, absolute', async function () {
+    needs(this, 'executeCompilationErrors');
+    const dir = fs.mkdtempSync(path.join(tmpRoot, 'broken-exec-'));
+    writeScratchApp(dir, '82220000-0000-0000-0000-00000000000e');
+    fs.writeFileSync(path.join(dir, 'Scratch.al'), 'codeunit 50000 Scratch\n{\n    trigger OnRun()\n    begin\n        Message(;\n    end;\n}\n');
+    const res = await client.send({ command: 'execute', sourcePaths: [dir] });
+    assert.strictEqual(res.exitCode, 3, JSON.stringify(res));
+    const entry = res.compilationErrors.find((e: any) => /Scratch\.al$/.test(e.file));
+    assert.ok(entry, JSON.stringify(res.compilationErrors));
+    assert.ok(path.isAbsolute(entry.file), entry.file);
+    assert.strictEqual(path.resolve(entry.file), path.join(dir, 'Scratch.al'));
+  });
+
+  // #10244: the status bar says Compiling exactly while the runner compiles.
+  test('`announcePhases`: phase lines before the first test line; a kept compile has no compile line', async function () {
+    needs(this, 'announcePhases');
+    const dir = fs.mkdtempSync(path.join(tmpRoot, 'phases-'));
+    writeScratchApp(dir, '82220000-0000-0000-0000-00000000000f');
+    fs.writeFileSync(path.join(dir, 'Tests.al'), 'codeunit 50001 T\n{\n    Subtype = Test;\n\n    [Test]\n    procedure A()\n    begin\n    end;\n}\n');
+    const names = ['setup', 'compile', 'engine', 'baseline', 'tests', 'coverage'];
+    const phasesOf = (lines: any[]) => {
+      const firstTest = lines.findIndex(l => l.type === 'test');
+      assert.ok(firstTest > 0, JSON.stringify(lines));
+      const before = lines.slice(0, firstTest).map(l => l.phase);
+      assert.ok(lines.slice(0, firstTest).every(l => l.type === 'phase'), JSON.stringify(lines));
+      for (const l of lines.filter(x => x.type === 'phase')) { assert.ok(names.includes(l.phase), l.phase); }
+      return before;
+    };
+    const request = { command: 'runtests', sourcePaths: [dir], announcePhases: true };
+    assert.deepStrictEqual(phasesOf(await client.sendStream(request)), ['setup', 'compile', 'engine', 'tests']);
+    assert.ok(!phasesOf(await client.sendStream(request)).includes('compile'));
+  });
+
+  test('a runner without `announcePhases` refuses the field', async function () {
+    lacks(this, 'announcePhases');
+    const lines = await client.sendStream({ command: 'runtests', sourcePaths: [PROBE_APP_DIR], announcePhases: true });
+    assert.match(lines[0].error, /unknown field `announcePhases` for runTests/, JSON.stringify(lines));
+  });
+
+  // #10245: the Test Explorer tree from the runner.
+  test('`listTests` lists the tests of an app in source order, by procedure line and absolute file', async function () {
+    needs(this, 'listTests');
+    const res = await client.send({ command: 'listTests', sourcePaths: [PROBE_APP_DIR] });
+    assert.strictEqual(res.type, 'tests', JSON.stringify(res));
+    assert.deepStrictEqual(res.tests.map((t: any) => t.method), ['RunsLoop', 'Fails', 'Messages', 'UnhandledMessage']);
+    const source = fs.readFileSync(path.join(PROBE_APP_DIR, 'src', 'Tests.al'), 'utf8').split(/\r?\n/);
+    for (const t of res.tests) {
+      assert.strictEqual(t.name, `Codeunit${t.codeunit}.${t.method}`);
+      assert.ok(path.isAbsolute(t.file) && !t.file.includes('\\') && t.file.endsWith('v3-probe/src/Tests.al'), t.file);
+      assert.match(source[t.line - 1], new RegExp(`procedure ${t.method}\\b`), JSON.stringify(t));
+    }
+  });
+
+  test('`listTests` finds a `[Test]` with a comment on its line, in an app that does not compile', async function () {
+    needs(this, 'listTests');
+    const dir = fs.mkdtempSync(path.join(tmpRoot, 'list-'));
+    writeScratchApp(dir, '82220000-0000-0000-0000-000000000011');
+    fs.writeFileSync(path.join(dir, 'Tests.al'),
+      'codeunit 50001 T\n{\n    Subtype = Test;\n\n    [Test] // note\n    procedure OnSameLine()\n    begin\n        Missing();\n    end;\n}\n');
+    const res = await client.send({ command: 'listTests', sourcePaths: [dir] });
+    assert.deepStrictEqual(res.tests.map((t: any) => [t.name, t.line]), [['Codeunit50001.OnSameLine', 6]], JSON.stringify(res));
+  });
+
+  test('`listTests` on an app with no test codeunit answers no tests; an unknown field is refused', async function () {
+    needs(this, 'listTests');
+    const dir = fs.mkdtempSync(path.join(tmpRoot, 'list-none-'));
+    writeScratchApp(dir, '82220000-0000-0000-0000-000000000012');
+    fs.writeFileSync(path.join(dir, 'Calc.al'), 'codeunit 50002 Calc\n{\n}\n');
+    assert.deepStrictEqual(await client.send({ command: 'listTests', sourcePaths: [dir] }), { tests: [], type: 'tests' });
+    const extra = await client.send({ command: 'listTests', sourcePaths: [dir], bogus: 1 });
+    assert.match(extra.error, /unknown field `bogus` for listTests/, JSON.stringify(extra));
+  });
+
+  test('a runner without `listTests` does not know the command', async function () {
+    lacks(this, 'listTests');
+    const res = await client.send({ command: 'listTests', sourcePaths: [PROBE_APP_DIR] });
+    assert.match(res.error, /^unknown command `listtests`/, JSON.stringify(res));
   });
 
   // TDD mode: what ALchemist lists under a test in Test Results.
@@ -385,8 +607,9 @@ suite('AL Runner v3 contract — serve execute / sourcePaths', function () {
     assert.deepStrictEqual(line.generatedStubs, ['Calc: procedure "Multiply"(Arg1: Integer, Arg2: Integer): Integer']);
   });
 
-  // ALchemist says "does not compile" with no position until `execute` sends them too (#10250).
-  test('`execute` with code that does not compile: exit 3 and no `compilationErrors`', async () => {
+  // Without the errors ALchemist only says "does not compile" (#10250).
+  test('`execute` with code that does not compile, runner without `executeCompilationErrors`: exit 3 and no `compilationErrors`', async function () {
+    lacks(this, 'executeCompilationErrors');
     const res = await client.send({ command: 'execute', code: 'codeunit 50000 Scratch\n{\n    trigger OnRun()\n    begin\n        Message(;\n    end;\n}\n' });
     assert.strictEqual(res.exitCode, 3, JSON.stringify(res));
     assert.strictEqual(res.compilationErrors, undefined);

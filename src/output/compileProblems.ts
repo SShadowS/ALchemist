@@ -15,7 +15,7 @@ const ERROR_TEXT = /^.*?\((\d+),(\d+)\): error(?: (\w+))?: (.*)$/s;
 
 /**
  * The runner's `compilationErrors` as positions.
- * It names a file relative to the folder it runs in (the extension host's), or absolute when the app is on another drive (AL Runner #10251).
+ * The file is absolute on a runner with absoluteCompilationErrorFiles, else relative to the folder it runs in (the extension host's).
  */
 export function parseCompileErrors(
   entries: Array<{ file: string; errors: string[] }> | undefined,
@@ -36,10 +36,13 @@ export function parseCompileErrors(
 }
 
 /** The part of a DiagnosticCollection the errors go to. */
-export interface ProblemSink { set(uri: vscode.Uri, diagnostics: vscode.Diagnostic[]): void }
+export interface ProblemSink {
+  set(uri: vscode.Uri, diagnostics: vscode.Diagnostic[]): void;
+  delete(uri: vscode.Uri): void;
+}
 
 /** Adds the errors to the Problems view, per file. The caller clears the collection when a run starts. */
-export function showCompileErrors(collection: ProblemSink, errors: CompileError[]): void {
+export function showCompileErrors(collection: Pick<ProblemSink, 'set'>, errors: CompileError[]): void {
   const byFile = new Map<string, vscode.Diagnostic[]>();
   for (const e of errors) {
     // An empty range: VS Code underlines the word at it.
@@ -50,4 +53,11 @@ export function showCompileErrors(collection: ProblemSink, errors: CompileError[
     byFile.set(e.file, [...(byFile.get(e.file) ?? []), diagnostic]);
   }
   for (const [file, diagnostics] of byFile) { collection.set(vscode.Uri.file(file), diagnostics); }
+}
+
+/** A scratch run replaces the scratch file's errors with its own. */
+export function showScratchCompileErrors(collection: ProblemSink, scratchFile: string, result: { compileErrors?: CompileError[] }): void {
+  // ponytail: errors a scratch run reported in app files stay until the next test run empties the list.
+  collection.delete(vscode.Uri.file(scratchFile));
+  if (result.compileErrors) { showCompileErrors(collection, result.compileErrors); }
 }

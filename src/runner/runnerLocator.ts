@@ -3,9 +3,9 @@ import * as cp from 'child_process';
 /** Finds an AL Runner v3 binary. ALchemist installs nothing: the user provides the runner. */
 
 /** The oldest build ALchemist was verified against. Older alphas refuse requests it sends. */
-export const MIN_AL_RUNNER_VERSION = '3.0.0-alpha.16';
+export const MIN_AL_RUNNER_VERSION = '3.0.0-alpha.17';
 /** The newest build ALchemist was verified against. The alpha protocol can change after it. */
-export const NEWEST_TESTED_AL_RUNNER_VERSION = '3.0.0-alpha.16';
+export const NEWEST_TESTED_AL_RUNNER_VERSION = '3.0.0-alpha.17';
 export const INSTALL_GUIDE_URL = 'https://aldev.tools/al-runner/';
 
 /** What to say about a runner newer than the newest tested one; undefined for every other. */

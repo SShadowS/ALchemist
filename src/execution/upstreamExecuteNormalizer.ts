@@ -100,7 +100,7 @@ export function normalizeExecuteResponse(response: any): NormalizedExecute {
     );
     const capturedValues = upstreamTests.flatMap((t) =>
       ((t.capturedValues ?? []) as CapturedValue[]).map((cv) => ({
-        ...v2ToV1Captured(cv, t.alSourceFile),
+        ...v2ToV1Captured(cv),
         value: toDisplayValue(cv), // canonical: null vs captureError vs number/bool
       })),
     );

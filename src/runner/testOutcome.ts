@@ -1,5 +1,7 @@
 /** What an AL Runner v3 `test` line means for the user. */
 
+import { TestFrame } from '../execution/protocolV2Types';
+
 export type TestState = 'passed' | 'failed' | 'errored' | 'timedOut' | 'notRun' | 'skipped';
 
 export interface TestOutcome {
@@ -31,6 +33,11 @@ export function classifyTest(line: TestLineLike): TestOutcome {
   }
   if (line.status === 'fail') { return { state: 'failed', flagged, reason: undefined }; }
   return { state: 'errored', flagged, reason: undefined };
+}
+
+/** The innermost frame that can be opened: it has a file and a line, and is not inside a package. */
+export function failureFrame(frames: readonly TestFrame[] | undefined): TestFrame | undefined {
+  return frames?.find(f => f.file && f.line !== undefined && !f.file.includes('!/'));
 }
 
 interface CountsLike {

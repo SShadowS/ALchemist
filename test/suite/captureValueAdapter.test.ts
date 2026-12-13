@@ -28,25 +28,16 @@ suite('captureValueAdapter', () => {
     });
   });
 
-  test('prefers capture alSourceFile over event fallback and object name', () => {
+  test('prefers capture alSourceFile over object name', () => {
     const result = v2ToV1Captured(captured({
       alSourceFile: 'src/Owned.Codeunit.al',
       objectName: 'Different Object',
-    }), 'src/Fallback.Codeunit.al');
+    }));
 
     assert.strictEqual(result.sourceFile, 'src/Owned.Codeunit.al');
   });
 
-  test('uses event source file when the capture has no source file', () => {
-    const result = v2ToV1Captured(captured({
-      alSourceFile: undefined,
-      objectName: 'My Codeunit',
-    }), 'src/Test.Codeunit.al');
-
-    assert.strictEqual(result.sourceFile, 'src/Test.Codeunit.al');
-  });
-
-  test('falls back to objectName when neither source-file value exists', () => {
+  test('falls back to objectName when the capture has no source file', () => {
     const result = v2ToV1Captured(captured({
       alSourceFile: undefined,
       objectName: 'My Codeunit',
@@ -94,7 +85,7 @@ suite('captureValueAdapter', () => {
     });
     const snapshot = JSON.stringify(input);
 
-    v2ToV1Captured(input, 'src/Fallback.al');
+    v2ToV1Captured(input);
 
     assert.strictEqual(JSON.stringify(input), snapshot);
   });

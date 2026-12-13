@@ -1,7 +1,8 @@
 import * as assert from 'assert';
 import { compareSemver, parseRunnerVersion, RunnerLocator, MIN_AL_RUNNER_VERSION, NEWEST_TESTED_AL_RUNNER_VERSION, untestedNote } from '../../src/runner/runnerLocator';
 
-const V3 = 'al-runner 3.0.0-alpha.16 (ac03f7325)\n';
+const V3 = 'al-runner 3.0.0-alpha.17 (c74b8974d)\n';
+const EDGE = 'al-runner 3.0.0-alpha.17+edge.20261210 (c45721d7d)\n';
 const V2 = 'al-runner v2.12.0\n';
 
 /** A fake shell: `where`/`which` lists `onPath`; `"<path>" --version` answers from `versions`. */
@@ -18,12 +19,13 @@ function fakeExec(onPath: string[], versions: Record<string, string>) {
 
 suite('AL Runner version gate', () => {
   test('minimum is the alpha ALchemist was verified against', () => {
-    assert.strictEqual(MIN_AL_RUNNER_VERSION, '3.0.0-alpha.16');
+    assert.strictEqual(MIN_AL_RUNNER_VERSION, '3.0.0-alpha.17');
   });
 
   test('an older alpha is too old, a newer alpha and the release are not', () => {
-    assert.ok(compareSemver('3.0.0-alpha.9', MIN_AL_RUNNER_VERSION) < 0, 'alpha.9 < alpha.16: numeric, not lexical');
-    assert.ok(compareSemver('3.0.0-alpha.17', MIN_AL_RUNNER_VERSION) > 0);
+    assert.ok(compareSemver('3.0.0-alpha.9', MIN_AL_RUNNER_VERSION) < 0, 'alpha.9 < alpha.17: numeric, not lexical');
+    assert.ok(compareSemver('3.0.0-alpha.16', MIN_AL_RUNNER_VERSION) < 0);
+    assert.ok(compareSemver('3.0.0-alpha.18', MIN_AL_RUNNER_VERSION) > 0);
     assert.ok(compareSemver('3.0.0-beta.1', MIN_AL_RUNNER_VERSION) > 0);
     assert.ok(compareSemver('3.0.0', MIN_AL_RUNNER_VERSION) > 0);
     assert.ok(compareSemver('3.0.1-alpha.1', MIN_AL_RUNNER_VERSION) > 0);
@@ -33,9 +35,14 @@ suite('AL Runner version gate', () => {
   test('a runner newer than the newest tested one gets a note that names both versions', () => {
     assert.strictEqual(untestedNote(NEWEST_TESTED_AL_RUNNER_VERSION), undefined);
     assert.strictEqual(untestedNote(undefined), undefined);
-    const note = untestedNote('3.0.0-alpha.17');
-    assert.ok(note?.includes('3.0.0-alpha.17') && note.includes(NEWEST_TESTED_AL_RUNNER_VERSION), note);
+    const note = untestedNote('3.0.0-alpha.18');
+    assert.ok(note?.includes('3.0.0-alpha.18') && note.includes(NEWEST_TESTED_AL_RUNNER_VERSION), note);
     assert.ok(untestedNote('3.0.0'));
+  });
+
+  test('an edge build reads as its base version: its features are found by `capabilities`, not by version', () => {
+    assert.strictEqual(parseRunnerVersion(EDGE), '3.0.0-alpha.17');
+    assert.strictEqual(untestedNote(parseRunnerVersion(EDGE)), undefined);
   });
 
   test('compareSemver orders by major, then minor, then patch', () => {
@@ -58,7 +65,7 @@ suite('AL Runner version gate', () => {
   });
 
   test('parseRunnerVersion reads v3 and v2 output', () => {
-    assert.strictEqual(parseRunnerVersion(V3), '3.0.0-alpha.16');
+    assert.strictEqual(parseRunnerVersion(V3), '3.0.0-alpha.17');
     assert.strictEqual(parseRunnerVersion(V2), '2.12.0');
     assert.strictEqual(parseRunnerVersion('command not found'), undefined);
   });
@@ -77,14 +84,20 @@ suite('RunnerLocator', () => {
     assert.strictEqual(await locator.locate(), 'C:/mine/al-runner.exe');
     assert.ok(!calls.some(c => /^(where|which) /.test(c)));
     assert.strictEqual(locator.getPath(), 'C:/mine/al-runner.exe');
-    assert.strictEqual(locator.getVersion(), '3.0.0-alpha.16');
+    assert.strictEqual(locator.getVersion(), '3.0.0-alpha.17');
   });
 
   test('the version is that of the runner found on PATH, not of a skipped v2', async () => {
-    const { exec } = fakeExec(['C:/old/al-runner.exe', 'C:/new/al-runner.exe'], { 'C:/old/al-runner.exe': V2, 'C:/new/al-runner.exe': 'al-runner 3.0.0-alpha.17\n' });
+    const { exec } = fakeExec(['C:/old/al-runner.exe', 'C:/new/al-runner.exe'], { 'C:/old/al-runner.exe': V2, 'C:/new/al-runner.exe': 'al-runner 3.0.0-alpha.18\n' });
     const locator = new RunnerLocator(() => '', exec);
     await locator.locate();
-    assert.strictEqual(locator.getVersion(), '3.0.0-alpha.17');
+    assert.strictEqual(locator.getVersion(), '3.0.0-alpha.18');
+  });
+
+  test('a configured 3.0.0-alpha.16 is refused', async () => {
+    const { exec } = fakeExec([], { 'C:/a16/al-runner.exe': 'al-runner 3.0.0-alpha.16 (ac03f7325)\n' });
+    const locator = new RunnerLocator(() => 'C:/a16/al-runner.exe', exec);
+    await assert.rejects(locator.locate(), /3\.0\.0-alpha\.16.*3\.0\.0-alpha\.17 or newer/s);
   });
 
   test('a configured v2 path is an error that names the version found', async () => {

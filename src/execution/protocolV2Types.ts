@@ -11,24 +11,20 @@
  * `Ack` line.
  */
 
-export type FramePresentationHint = 'normal' | 'subtle' | 'deemphasize' | 'label';
-
-export type AlErrorKind =
-  | 'assertion'
-  | 'runtime'
-  | 'compile'
-  | 'setup'
-  | 'timeout'
-  | 'unknown';
-
 export type TestStatus = 'pass' | 'fail' | 'error' | 'skipped';
 
-export interface AlStackFrame {
+/** One frame of a failed test (AL Runner #9985), innermost first. No file, line or column without a source. */
+export interface TestFrame {
+  /** `Object.Routine`. */
   name: string;
-  source?: { path?: string; name?: string };
-  line?: number;        // 1-based
-  column?: number;      // 1-based
-  presentationHint?: FramePresentationHint;
+  objectType?: string;
+  objectId?: number;
+  routine?: string;
+  /** Absolute, forward slashes; `<package>!/<path>` inside a package. */
+  file?: string;
+  /** 1-based: where the statement starts. */
+  line?: number;
+  column?: number;
 }
 
 export interface CapturedValue {
@@ -39,8 +35,7 @@ export interface CapturedValue {
    * Per-capture AL source file (relative path, forward-slash) — the file
    * that owns this capture's `objectName`. Resolved by the runner via its
    * SourceFileMapper. When present, ALchemist's inline-decoration filter
-   * uses this directly; falls back to the test event's `alSourceFile`,
-   * then to `objectName` (lossy) when this is undefined.
+   * uses this directly; falls back to `objectName` (lossy) when this is undefined.
    */
   alSourceFile?: string;
   variableName: string;
@@ -111,12 +106,9 @@ export interface TestEvent {
   clock?: string;
   durationMs?: number;
   message?: string;
-  errorKind?: AlErrorKind;
-  alSourceFile?: string;
-  alSourceLine?: number;     // 1-based
-  alSourceColumn?: number;   // 1-based
-  /** v3 sends text frames until AL Runner #9985 adds positions. */
-  stackFrames?: Array<AlStackFrame | string>;
+  /** On a failed test, from a runner with AL Runner #9985. */
+  frames?: TestFrame[];
+  stackFrames?: string[];
   stackTrace?: string;
   /** The Message() calls of the test, tagged with statement, loop and iteration. */
   messages?: UpstreamMessage[];
@@ -192,7 +184,14 @@ export interface Progress {
   total?: number;
 }
 
-export type ProtocolLine = TestEvent | Summary | Ack | Progress;
+/** A runTests phase started (`announcePhases`): setup, compile, engine, baseline, tests or coverage. */
+export interface Phase {
+  type: 'phase';
+  phase: string;
+  incremental?: boolean;
+}
+
+export type ProtocolLine = TestEvent | Summary | Ack | Progress | Phase;
 
 /**
  * Type guard: is this parsed JSON object a v2 protocol line?
