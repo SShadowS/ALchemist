@@ -41,6 +41,7 @@ export class ServerExecutionEngine implements ExecutionEngine {
     if (req.coverage) { payload.coverage = true; }
     if (req.perTestCoverage) { payload.perTestCoverage = true; }
     if (req.tdd) { payload.tdd = true; }
+    if (req.profile) { payload.profile = { path: req.profile.path, mode: 'instrumentation' }; }
     /** The selection: the tests themselves on a runner with `testsExact`, else the rest left out. */
     const select = (caps: ReadonlySet<string>) => {
       if (req.affectedOnly) {
@@ -121,6 +122,7 @@ export class ServerExecutionEngine implements ExecutionEngine {
       coverage: lineCoverage(Array.isArray(response.coverage) ? response.coverage : undefined),
       coverageV2: Array.isArray(response.coverage) ? (response.coverage as FileCoverage[]) : undefined,
       ...(Array.isArray(response.perTestCoverage) && { perTestCoverage: response.perTestCoverage }),
+      ...(Array.isArray(response.profile?.files) && { profileFiles: response.profile.files.filter((f: unknown) => typeof f === 'string') }),
       exitCode: response.exitCode ?? 0,
       durationMs: Date.now() - startTime,
       capturedValues: tests.flatMap(t =>

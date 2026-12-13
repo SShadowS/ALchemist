@@ -22,7 +22,7 @@ Live execution and inline feedback for AL (Business Central), like [Quokka.js](h
 | **Compile errors as Problems** | When the apps do not compile, the errors of the test run show in the Problems view, on their file and line. With a runner newer than 3.0.0-alpha.17 so do the errors of a scratch file |
 | **Run on save** | Saving a file runs the tests the change can affect. AL Runner works out which ones. One run at a time: a newer save stops the running save and runs when it has ended, and a save never stops a run you started in the Test Explorer. After the first save that runs tests in a workspace, ALchemist asks once whether to keep this on there. `alchemist.runOnSave` changes it later |
 | **Inline values** | Captured variable values appear as ghost text at the statement that assigned them. After a test run they are the values of one test: the one your cursor is in, or else the first failing test that reached the open file. Hover a line to see that test's values for it. `ALchemist: Focus Test...` (`Ctrl+Shift+A F`) picks another test that reached the file. After you edit a file its inline text is dimmed until the next run of its app ends |
-| **Status bar** | One item. While a run is on it shows `Running`, then how many tests are done, or that the runner is compiling. With a runner newer than 3.0.0-alpha.17 it says Compiling exactly while the runner compiles, else after 3 seconds without a test. After a run it shows passed/total for the whole run and the name of the focused test. It turns red only when a test failed or the run itself failed. A click opens a menu: Stop, Run Now, Run All Tests, Focus Test, Clear Results, Open Scratch File, Show Log. With no runner the menu has Open Install Guide and Find AL Runner Again |
+| **Status bar** | One item. While a run is on it shows `Running`, then how many tests are done, or that the runner is compiling. With a runner newer than 3.0.0-alpha.17 it says Compiling exactly while the runner compiles, else after 3 seconds without a test. After a run it shows passed/total for the whole run and the name of the focused test. It turns red only when a test failed or the run itself failed. A click opens a menu: Stop, Run Now, Run All Tests, Profile Test at Cursor, Show Record Operations (after a profile run), Focus Test, Clear Results, Open Scratch File, Show Log. With no runner the menu has Open Install Guide and Find AL Runner Again |
 | **Failure marks** | Every failed test gets a red mark and its message where it failed, or on its `procedure` line when the runner gives no position (3.0.0-alpha.17 gives none). With a position, Test Results opens the failing line and each stack frame is a link |
 | **Inline Message output** | `Message()` results appear next to the calling line, for the focused test and for scratch runs |
 | **Iteration stepper** | A loop that ran twice or more gets a lens above it: `◀  3 of 10  ▶  Table`. Step with the arrows or `Alt+.` and `Alt+,`. Click the counter to go back to all iterations. While you step, the lines of that loop show the values of one iteration; the rest of the file keeps its values. Hover a line of the loop to see that iteration's values and what they were one iteration before |
@@ -35,6 +35,7 @@ Live execution and inline feedback for AL (Business Central), like [Quokka.js](h
 | **Live test results** | Marks update as each test finishes |
 | **Multi-app workspace** | Finds every AL app in every workspace folder and passes dependencies along from `app.json` |
 | **Stop** | `ALchemist: Stop Run` (`Ctrl+Shift+A S`) and the stop button of Test Results stop any run, a save run too, and keep the runner warm. With a runner newer than 3.0.0-alpha.17 the running test ends at once and shows as not run; with 3.0.0-alpha.17 the run stops after the current test. When a test does not end within 5 seconds, `Stop Run` restarts the runner and says so: the next run compiles again (about a minute) |
+| **Profile a test** | `Profile Tests` in the Test Explorer or `Profile Test at Cursor` writes a profile you can open in Microsoft's profiler view, and lists the record operations of each routine, see [Profiling](#profiling) |
 | **Breakpoint debugging** | Breakpoints, stepping, call stack and locals, see [Debugging](#debugging) |
 
 ## Prerequisites
@@ -88,6 +89,29 @@ ALchemist starts `al-runner debug --stdio`. Breakpoints, pause, `Step Over`, `St
 
 Breakpoint conditions, hit counts and log points are not supported by AL Runner yet. A runner newer than 3.0.0-alpha.17 shows such a breakpoint as unverified, with the reason, and does not stop there; 3.0.0-alpha.17 stops at every hit ([#10246](https://github.com/aldevtools/BusinessCentral.AL.Runner/issues/10246)).
 
+## Profiling
+
+Start it with `Profile Tests` in the Test Explorer (under `Execute Using Profile...`, or the arrow beside Run), or with the command `Profile Test at Cursor`, which is also in the status bar menu. It profiles the tests you selected, through the same warm runner, one run at a time like every other run.
+
+You get one `.alcpuprofile` file per app. A run of one app opens its file right away; a run of several apps says how many files it wrote and offers to open the folder. Microsoft's AL Language extension has a profiler view for this file type (call tree, click to source). I have not tried the file in a window with that extension yet. Without it the file opens as JSON text. The files live in the extension's storage and the next profile run replaces them; copy one elsewhere to keep it.
+
+**Record operations.** After a profile run, a lens above the first statement of each routine that made record operations says how many (`21 record operations in LoopModify`). The hover on the lines of that routine that the runner timed lists them, for example `Modify "Prof Item"` 10, `Next` 10, `FindSet` 1. `Show Record Operations` lists them all, most frequent first, and jumps to the routine. On Business Central each of these is a database call, so this is where to look for loops that hit the database.
+
+Limits:
+
+1. **There is no SQL statement to show.** AL Runner keeps the database in memory and never builds SQL. I show the record operation (`Get`, `FindSet`, `Modify`, `CalcSums` and so on) and the table, exactly as the runner names them.
+2. **The counts are per routine, not per line.** The runner writes one entry per operation, table and routine, so I cannot say which line of the routine made a call. I have asked for the line, and for filters, key and loaded fields, in [AL Runner #10781](https://github.com/aldevtools/BusinessCentral.AL.Runner/issues/10781).
+3. **No filters, keys or loaded fields.** The runner does not record them.
+4. **The times are local times.** The database is in memory, so a record operation costs far less here than on Business Central (AL Runner's profiling manual says 100 to 1000 times; I have not measured it). Read the counts, not the times. `CalcFields` and `CalcSums` scan rows here, where Business Central uses an index.
+5. **Instrumentation only.** It records every call path, so a large suite can need several GB of memory. Profile one test or a few, not the whole suite.
+6. **Only test codeunits are profiled,** not install code or compiling.
+7. **A profile run shows no inline values and no coverage.** The ones from your last normal run stay on screen. On a small app, capturing values made the tests 20 to 60 percent slower, which would spoil the profile.
+8. **In Microsoft's profiler view the self time of an instrumentation file is wrong** (Business Central's own files have the same error). The totals are right.
+9. **An edit to a file removes its lenses and list rows** until the next profile run. A window reload empties the list. An edit to a caller does not: the counts stay those of the last profile run until you profile again.
+10. **A routine of a dependency whose source is not a file in the workspace** is listed without a jump.
+
+Not tried yet: a dependency app, more than one test codeunit per file, non-ASCII paths, `--max-memory`, triggers such as `OnInsert`, and a window that has Microsoft's AL extension installed. It works with AL Runner 3.0.0-alpha.17 and newer. There is no setting for it.
+
 ## How it works
 
 ```
@@ -129,6 +153,8 @@ All commands are in the Command Palette under `ALchemist:`. Most show up only wh
 | Run Now | In an AL file | Save the file if it has changes, then run what a save runs, also when run on save is off |
 | Run All Tests | In an AL file | Run every test of this app and the apps that depend on it, affected or not |
 | Stop Run | While a test run is on | Stop the run: at once with a runner newer than 3.0.0-alpha.17, after the current test with 3.0.0-alpha.17 |
+| Profile Test at Cursor | In an AL file | Profile the test at the cursor, or every test of the file when the cursor is in none |
+| Show Record Operations | After a profile run | List the routines that made record operations, most frequent first, and jump to one |
 | Focus Test... | When there are results | Pick the test whose values are shown, from the tests that reached the open file |
 | Clear Results | When there are results | Remove every inline value, mark and loop. They stay gone until the next run |
 | Show Log | Always | Open the ALchemist log. It never opens on its own |
@@ -190,6 +216,9 @@ These wait on AL Runner, and each has an issue there:
 | `src/scratch/scratchAppLens.ts` | The first-line lens of a scratch file and its app pick |
 | `src/testing/testDiscovery.ts` | Scans `.al` files for `[Test]` procedures, and maps the runner's list of tests to the tree |
 | `src/testing/testController.ts` | VS Code Test Explorer integration |
+| `src/profile/profileFiles.ts` | Empties the profile folder and opens the profile files a run wrote |
+| `src/profile/profileReader.ts` | Reads a profile: the record operations of each routine, counted as the runner wrote them |
+| `src/profile/recordOps.ts` | Keeps the record operations; their lens, hover and list |
 | `src/debug/debugAdapterFactory.ts` | Starts `al-runner debug --stdio` |
 
 ---

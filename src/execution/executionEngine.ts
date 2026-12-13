@@ -19,6 +19,8 @@ export interface RunTestsRequest {
   affectedOnly?: boolean;
   /** Stub what the tests call and the apps do not declare yet, so the tests run. */
   tdd?: boolean;
+  /** Write an instrumentation profile to `path`, which must end in `.alcpuprofile`. */
+  profile?: { path: string };
 }
 
 export interface ExecuteScratchRequest {

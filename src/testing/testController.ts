@@ -31,6 +31,11 @@ function testIdsUnder(items: readonly vscode.TestItem[]): Set<string> {
   return ids;
 }
 
+/** The profile file of the `n`th app of a run; `tests.alcpuprofile` without a workspace model. */
+export function profileFileName(n: number, appName: string | undefined): string {
+  return appName === undefined ? 'tests.alcpuprofile' : `${n}-${appName.replace(/[^A-Za-z0-9._-]+/g, '_')}.alcpuprofile`;
+}
+
 /** `Codeunit<id>.<method>` for a test item; undefined for any other item. */
 export function exactTestName(item: { id: string } | undefined): string | undefined {
   const m = /^test-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}-(\d+)-(.+)$/i.exec(item?.id ?? '');
@@ -112,8 +117,10 @@ export interface RunListener {
   onProgress(done: number): void;
   /** A runner phase started, on a runner that announces them. */
   onPhase(phase: string): void;
-  /** One result per app; `app` is undefined without a workspace model. */
-  onResult(result: ExecutionResult, app: AlApp | undefined): void;
+  /** One result per app; `app` is undefined without a workspace model. `profiled`: a profile run, which carries no values or coverage. */
+  onResult(result: ExecutionResult, app: AlApp | undefined, profiled?: boolean): void;
+  /** The profile files of a profile run that was not cancelled, once, before `onRunEnd`. */
+  onProfiles(files: string[]): void;
   onRunEnd(cancelled: boolean): void;
 }
 
@@ -127,6 +134,8 @@ export class AlchemistTestController {
   private decorationManager?: TestControllerDecorationSink;
   /** The Run profile, read by the wiring tests. */
   readonly runProfile: vscode.TestRunProfile;
+  /** The Profile Tests profile. */
+  readonly profileProfile: vscode.TestRunProfile;
   /** The FileCoverage handed to VS Code by the last run: VS Code cannot read it back. */
   lastCoverage: vscode.FileCoverage[] = [];
   /** The tree shown and the last scan, as `treeKey`s, and a count of refreshes so a late listing is dropped. */
@@ -152,8 +161,11 @@ export class AlchemistTestController {
     private readonly getEngine: () => ExecutionEngine | undefined | Promise<ExecutionEngine | undefined>,
     private readonly model?: WorkspaceModel,
     private readonly listener: Partial<RunListener> = {},
-    /** `tdd`: whether TDD mode is on, read at each run. `listTests`: the runner's list of an app's tests, undefined when it has none. */
-    private readonly options: { tdd?: () => boolean; listTests?: (appPath: string) => Promise<ListedTest[] | undefined> } = {},
+    /**
+     * `tdd`: whether TDD mode is on, read at each run. `listTests`: the runner's list of an app's tests, undefined when it has none.
+     * `profileDir`: an emptied folder for the files of a profile run; without it a profile run is an ordinary run.
+     */
+    private readonly options: { tdd?: () => boolean; listTests?: (appPath: string) => Promise<ListedTest[] | undefined>; profileDir?: () => string } = {},
   ) {
     this.controller = vscode.tests.createTestController('alchemist', 'ALchemist');
 
@@ -178,6 +190,19 @@ export class AlchemistTestController {
       (request, token) => this.debugTests(request, token),
       false,
     );
+
+    // Not default: VS Code offers it under "Execute Using Profile..." and in the run dropdown.
+    this.profileProfile = this.controller.createRunProfile(
+      'Profile Tests',
+      vscode.TestRunProfileKind.Run,
+      (request, token) => this.gate.request(gateToken => this.runTests(request, [token, gateToken], { profile: true }), false),
+      false,
+    );
+  }
+
+  /** Profiles the tests under `items` as the Profile Tests profile does. */
+  profileTests(items: readonly vscode.TestItem[]): Promise<void> {
+    return this.gate.request(gateToken => this.runTests(new vscode.TestRunRequest([...items]), [gateToken], { profile: true }), false);
   }
 
   /**
@@ -284,11 +309,35 @@ export class AlchemistTestController {
   private async runTests(
     request: vscode.TestRunRequest,
     tokens: readonly vscode.CancellationToken[],
-    opts: { affectedOnly?: boolean } = {},
+    opts: { affectedOnly?: boolean; profile?: boolean } = {},
   ): Promise<void> {
     // Waits for the runner lookup. With no runner the status bar already says so.
     const engine = await this.getEngine();
     if (!engine) { return; }
+
+    // A profile run measures and paints nothing: no values, loops or coverage, so the times are not inflated.
+    const profileDir = opts.profile ? this.options.profileDir?.() : undefined;
+    const profileFiles: string[] = [];
+    const requestFor = (sourcePaths: string[], selection: Partial<RunTestsRequest>, profileName: string): RunTestsRequest => ({
+      sourcePaths,
+      ...(profileDir === undefined
+        ? { captureValues: true, iterationTracking: true, coverage: true, perTestCoverage: true }
+        : { captureValues: false }),
+      ...selection,
+      ...(profileDir !== undefined && { profile: { path: path.join(profileDir, profileName) } }),
+      ...(this.options.tdd?.() && { tdd: true }),
+    });
+    /** Hands one app result on; a profile result only collects its files. */
+    const finish = (result: ExecutionResult, app: AlApp | undefined, appPath: string) => {
+      if (profileDir !== undefined) {
+        profileFiles.push(...(result.profileFiles ?? []));
+        this.listener.onResult?.(result, app, true);
+        return;
+      }
+      // Nothing was affected: the coverage of this run is all zero, so the last one and every bucket stay.
+      if (result.summary?.affected?.ran !== 0) { this.applyFinalResult(run, result, app?.id, appPath); }
+      this.listener.onResult?.(result, app);
+    };
 
     this.listener.onRunStart?.();
     this.lastCoverage = [];
@@ -317,12 +366,11 @@ export class AlchemistTestController {
         if (!wsf) { return; }
         if (cancelled()) { return; }
         const result = await engine.runTests(
-          { sourcePaths: [wsf.uri.fsPath], captureValues: true, iterationTracking: true, coverage: true, perTestCoverage: true, ...(this.options.tdd?.() && { tdd: true }) },
+          requestFor([wsf.uri.fsPath], {}, profileFileName(1, undefined)),
           (event) => this.report(run, event, undefined, reported),
           phase => this.listener.onPhase?.(phase),
         );
-        this.applyFinalResult(run, result, undefined, wsf.uri.fsPath);
-        this.listener.onResult?.(result, undefined);
+        finish(result, undefined, wsf.uri.fsPath);
         return;
       }
 
@@ -335,30 +383,29 @@ export class AlchemistTestController {
       // cancel. The current iteration's await may still be in flight,
       // but no new app is started.
       const appsToRun = this.resolveAppsForRequest(request);
-      for (const app of appsToRun) {
+      for (const [i, app] of appsToRun.entries()) {
         if (cancelled()) { break; }
         const depPaths = this.model.getDependencies(app.id).map(a => a.path);
         const sourcePaths = depPaths.length > 0 ? depPaths : [app.path];
-        // The runner picks the tests of an affected run itself and refuses a selection with it.
-        const selection = opts.affectedOnly ? { affectedOnly: true } : this.selectionFor(app, request);
+        // The runner picks the tests of an affected run itself and refuses a selection with it. A profile run is never one.
+        const selection = opts.affectedOnly && profileDir === undefined ? { affectedOnly: true } : this.selectionFor(app, request);
         if (!selection) { continue; }
         const result = await engine.runTests(
-          { sourcePaths, captureValues: true, iterationTracking: true, coverage: true, perTestCoverage: true, ...selection, ...(this.options.tdd?.() && { tdd: true }) },
+          requestFor(sourcePaths, selection, profileFileName(i + 1, app.name)),
           // A test line resolves within the app that ran it: two apps may share a codeunit id and method.
           (event) => this.report(run, event, app.id, reported),
           phase => this.listener.onPhase?.(phase),
         );
         // The user stopped the run and its request died with the runner: that is not a failed run.
         if (cancelled() && !result.summary) { break; }
-        // Nothing was affected: the coverage of this run is all zero, so the last one and every bucket stay.
-        if (result.summary?.affected?.ran !== 0) { this.applyFinalResult(run, result, app.id, app.path); }
-        this.listener.onResult?.(result, app);
+        finish(result, app, app.path);
         if (result.cancelled) { break; }
       }
     } finally {
       cancelSent = true;
       cancelSubs.forEach(s => s.dispose());
       const wasCancelled = cancelled();
+      if (profileDir !== undefined && !wasCancelled) { this.listener.onProfiles?.(profileFiles); }
       if (wasCancelled) {
         // C1: per spec §471, items that didn't get a passed/failed/
         // errored event during a cancelled run should be reported as

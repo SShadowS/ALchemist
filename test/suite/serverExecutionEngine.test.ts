@@ -347,3 +347,34 @@ suite('ServerExecutionEngine: phase lines (announcePhases)', () => {
     assert.ok(!('announcePhases' in send.firstCall.args[0]));
   });
 });
+
+suite('ServerExecutionEngine: profile', () => {
+  const engineAnswering = (summary: object) => {
+    const send = sinon.stub().resolves({ type: 'summary', ...summary });
+    return { send, engine: new ServerExecutionEngine({ send, dispose: sinon.stub().resolves() }) };
+  };
+
+  test('a request with a profile path sends it in instrumentation mode', async () => {
+    const { send, engine } = engineAnswering({});
+    await engine.runTests({ sourcePaths: ['/a'], captureValues: false, profile: { path: 'C:\\p\\1-A.alcpuprofile' } });
+    const payload = send.firstCall.args[0];
+    assert.deepStrictEqual(payload.profile, { path: 'C:\\p\\1-A.alcpuprofile', mode: 'instrumentation' });
+    assert.strictEqual(payload.captureValues, false);
+  });
+
+  test('a request without a profile sends no profile key', async () => {
+    const { send, engine } = engineAnswering({});
+    await engine.runTests({ sourcePaths: ['/a'] });
+    assert.ok(!('profile' in send.firstCall.args[0]));
+  });
+
+  test('the files of the summary become profileFiles; non-strings are dropped', async () => {
+    assert.deepStrictEqual((await engineAnswering({ profile: { files: ['a'] } }).engine.runTests({ sourcePaths: ['/a'] })).profileFiles, ['a']);
+    assert.deepStrictEqual((await engineAnswering({ profile: { files: ['a', 3, null, 'b'] } }).engine.runTests({ sourcePaths: ['/a'] })).profileFiles, ['a', 'b']);
+  });
+
+  test('a summary without a profile gives no profileFiles', async () => {
+    assert.strictEqual((await engineAnswering({}).engine.runTests({ sourcePaths: ['/a'] })).profileFiles, undefined);
+    assert.strictEqual((await engineAnswering({ profile: {} }).engine.runTests({ sourcePaths: ['/a'] })).profileFiles, undefined);
+  });
+});

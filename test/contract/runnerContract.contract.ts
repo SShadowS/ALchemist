@@ -607,6 +607,92 @@ suite('AL Runner v3 contract — serve execute / sourcePaths', function () {
     assert.deepStrictEqual(line.generatedStubs, ['Calc: procedure "Multiply"(Arg1: Integer, Arg2: Integer): Integer']);
   });
 
+  // Profile Tests: one file per app run, and how a record operation sits under its routine.
+  // One test only: ALchemist sends no `testIsolation`, so tests that share keys collide.
+  const PROFILE_LIB =
+    'codeunit 50401 Lib\n{\n    procedure Mixed()\n    var\n        r: Record "Prof Item";\n    begin\n' +
+    '        r.Id := 1;\n        r.Insert();\n        r.Id := 2;\n        r.Insert();\n        r.Get(1);\n        r.Get(2);\n        r.Get(1);\n    end;\n}\n';
+  /** 0-based line of `r.Id := 1;`, the first statement of Mixed. */
+  const MIXED_FIRST_LINE = 6;
+  let profiled: Promise<{ summary: any; sent: string; profile: any; libFile: string }> | undefined;
+  /** One profile run of the app, shared by the tests below. */
+  const profileRun = () => profiled ??= (async () => {
+    const dir = fs.mkdtempSync(path.join(tmpRoot, 'profile-'));
+    fs.writeFileSync(path.join(dir, 'app.json'), JSON.stringify({
+      id: '82220000-0000-0000-0000-0000000000e6', name: 'Profile Contract', publisher: 'ALchemist', version: '1.0.0.0',
+      idRanges: [{ from: 50400, to: 50449 }], runtime: '12.0', dependencies: [],
+    }));
+    fs.writeFileSync(path.join(dir, 'Item.al'),
+      'table 50400 "Prof Item"\n{\n    fields\n    {\n        field(1; Id; Integer) { }\n    }\n    keys { key(PK; Id) { Clustered = true; } }\n}\n');
+    const libFile = path.join(dir, 'Lib.al');
+    fs.writeFileSync(libFile, PROFILE_LIB);
+    fs.writeFileSync(path.join(dir, 'Tests.al'),
+      'codeunit 50402 "Prof Tests"\n{\n    Subtype = Test;\n\n    [Test]\n    procedure RunsMixed()\n    var\n        l: Codeunit Lib;\n    begin\n        l.Mixed();\n    end;\n}\n');
+    // Native separators: ALchemist sends path.join's output.
+    const sent = path.join(tmpRoot, 'p.alcpuprofile');
+    const lines = await client.sendStream({ command: 'runtests', sourcePaths: [dir], captureValues: false, profile: { path: sent, mode: 'instrumentation' } });
+    const summary = lines[lines.length - 1];
+    assert.strictEqual(summary.passed, 1, JSON.stringify(lines));
+    const files = summary.profile?.files;
+    const profile = Array.isArray(files) && typeof files[0] === 'string' && fs.existsSync(files[0])
+      ? JSON.parse(fs.readFileSync(files[0], 'utf8')) : undefined;
+    return { summary, sent, profile, libFile };
+  })();
+
+  /** The record-operation nodes: synthetic, under a synthetic node, and that node's parent. */
+  function operationNodes(profile: any) {
+    const byId = new Map<number, any>(profile.nodes.map((n: any) => [n.id, n]));
+    const parent = new Map<number, any>();
+    for (const n of profile.nodes) { for (const c of n.children ?? []) { parent.set(c, n); } }
+    return profile.nodes
+      .filter((n: any) => n.isSynthetic === true && parent.get(n.id)?.isSynthetic === true)
+      .map((n: any) => ({ node: byId.get(n.id), routine: parent.get(parent.get(n.id).id) }));
+  }
+
+  test('`profile` with a path ending in .alcpuprofile writes one file and names it in the summary', async () => {
+    const { summary, sent, profile } = await profileRun();
+    const files = summary.profile?.files;
+    assert.ok(Array.isArray(files) && files.length === 1 && typeof files[0] === 'string', JSON.stringify(summary.profile));
+    assert.strictEqual(path.resolve(files[0]), path.resolve(sent));
+    assert.ok(profile, `${files[0]} exists and parses`);
+    assert.strictEqual(profile.alRunner?.mode, 'instrumentation');
+    assert.ok(Array.isArray(profile.nodes));
+  });
+
+  test('a record operation is a synthetic node under a synthetic node under its routine', async () => {
+    const { profile, libFile } = await profileRun();
+    const ops = operationNodes(profile);
+    assert.deepStrictEqual(ops.map((o: any) => [o.node.callFrame.functionName, o.node.hitCount]).sort(),
+      [['Get "Prof Item"', 3], ['Insert "Prof Item"', 2]], JSON.stringify(ops.map((o: any) => o.node)));
+    for (const { routine } of ops) {
+      assert.match(routine.callFrame.url, /^file:/);
+      const file = decodeURIComponent(new URL(routine.callFrame.url).pathname).replace(/^\/\/\?\//, '').replace(/^\/(?=[A-Za-z]:)/, '');
+      assert.strictEqual(path.resolve(file).toLowerCase(), path.resolve(libFile).toLowerCase(), routine.callFrame.url);
+      assert.strictEqual(routine.callFrame.lineNumber, MIXED_FIRST_LINE);
+      // The hover answers on these: the 0-based lines of the routine that ran.
+      const lines = [...new Set((routine.positionTicks ?? []).map((t: any) => t.line))].sort((a: any, b: any) => a - b);
+      assert.deepStrictEqual(lines, [6, 7, 8, 9, 10, 11, 12], JSON.stringify(routine.positionTicks));
+    }
+  });
+
+  // The limit the hover states. Meant to fail the day the runner sends each operation's own line: then use it.
+  test('record operations carry the line of their routine, not their own (the limit the hover states)', async () => {
+    const { profile } = await profileRun();
+    const ops = operationNodes(profile);
+    assert.strictEqual(ops.length, 2);
+    for (const { node } of ops) {
+      assert.strictEqual(node.callFrame.lineNumber, MIXED_FIRST_LINE);
+      assert.strictEqual(node.callFrame.url, '');
+    }
+  });
+
+  test('`profile` without `path` is refused', async () => {
+    const lines = await client.sendStream({ command: 'runtests', sourcePaths: [PROBE_APP_DIR], profile: { mode: 'instrumentation' } });
+    const res = lines[lines.length - 1];
+    assert.strictEqual(typeof res.error, 'string', JSON.stringify(res));
+    assert.ok(res.error.includes('path'), res.error);
+  });
+
   // Without the errors ALchemist only says "does not compile" (#10250).
   test('`execute` with code that does not compile, runner without `executeCompilationErrors`: exit 3 and no `compilationErrors`', async function () {
     lacks(this, 'executeCompilationErrors');

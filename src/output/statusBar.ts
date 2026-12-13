@@ -55,7 +55,7 @@ export interface MenuItem {
 }
 
 /** The actions behind a click on the item. */
-export function menuItems(state: { running: boolean; runnerMissing: boolean; hasResults: boolean }): MenuItem[] {
+export function menuItems(state: { running: boolean; runnerMissing: boolean; hasResults: boolean; hasProfile: boolean }): MenuItem[] {
   if (state.runnerMissing) {
     return [
       { label: 'Open Install Guide', command: 'alchemist.openInstallGuide' },
@@ -66,6 +66,8 @@ export function menuItems(state: { running: boolean; runnerMissing: boolean; has
     ...(state.running ? [{ label: 'Stop', command: 'alchemist.stopRun' }] : []),
     { label: 'Run Now', command: 'alchemist.runNow' },
     { label: 'Run All Tests', command: 'alchemist.runAll' },
+    { label: 'Profile Test at Cursor', command: 'alchemist.profileTest' },
+    ...(state.hasProfile ? [{ label: 'Show Record Operations', command: 'alchemist.showRecordOperations' }] : []),
     ...(state.hasResults ? [
       { label: 'Focus Test...', command: 'alchemist.focusTest' },
       { label: 'Clear Results', command: 'alchemist.clearDecorations' },

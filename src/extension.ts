@@ -24,6 +24,8 @@ import { IterationTablePanel } from './iteration/iterationTablePanel';
 import { findEditorsForLoopSourceFile, pathsEqual } from './iteration/iterationViewSync';
 import { WorkspaceModel, bindWorkspaceModelToVsCode, FILE_WATCH_DEBOUNCE_MS } from './workspace/workspaceModel';
 import { planRun, RunPlan, SaveScope, saveScope } from './testing/saveRouting';
+import { openProfiles, resetProfileDir } from './profile/profileFiles';
+import { ProfileStore, RecordOpsCodeLensProvider, RecordOpsHoverProvider, recordOpItems } from './profile/recordOps';
 
 /** Asks once per workspace, after the first save that ran tests, whether run on save stays on. Not when it is off. */
 export async function askRunOnSaveOnce(
@@ -127,6 +129,8 @@ export interface RefocusDeps {
   status: Pick<StatusBarManager, 'setFocus' | 'setResult' | 'clearResult'>;
   /** The cursor test when `Focus Test...` set the focus: until the cursor enters another test, that focus stays. */
   held?: { cursorTestId: string | undefined };
+  /** The record operations of the last profile run. */
+  profileStore?: Pick<ProfileStore, 'clear' | 'dropFile'>;
 }
 
 /** What a test result needs on top of that. */
@@ -137,7 +141,7 @@ export interface ResultDeps extends RefocusDeps {
   problems?: Pick<ProblemSink, 'set'>;
 }
 
-type PaintDeps = Pick<RefocusDeps, 'manager' | 'window' | 'iterationStore'>;
+type PaintDeps = Pick<RefocusDeps, 'manager' | 'window' | 'iterationStore' | 'profileStore'>;
 
 /** Paints one editor: the stepped loop of its file when there is one, else the All view. `steppedId` is the loop that was just stepped: it wins, and its changed values flash. */
 function paintEditor(deps: PaintDeps, editor: vscode.TextEditor, steppedId?: string): void {
@@ -230,14 +234,16 @@ export async function focusTestCommand(deps: RefocusDeps): Promise<void> {
 export function clearResults(deps: RefocusDeps): void {
   deps.manager.clearAll();
   deps.iterationStore.clear();
+  deps.profileStore?.clear();
   deps.held = undefined;
   deps.setContext('alchemist.hasResults', false);
   deps.setContext('alchemist.hasIterationData', false);
   deps.status.clearResult();
 }
 
-/** A document was edited: on the first edit since its last run its inline text is repainted dimmed. */
+/** A document was edited: its profile routines go, and on the first edit since its last run its inline text is repainted dimmed. */
 export function documentEdited(deps: PaintDeps, filePath: string): void {
+  deps.profileStore?.dropFile(filePath);
   if (!deps.manager.markStale(filePath)) { return; }
   for (const editor of findEditorsForLoopSourceFile(deps.window.visibleTextEditors, filePath)) {
     paintEditor(deps, editor);
@@ -267,6 +273,13 @@ export function handleTestResult(deps: ResultDeps, result: ExecutionResult, app:
   deps.setContext('alchemist.hasResults', deps.manager.hasResults());
 }
 
+/** One app's result of a profile run: counts and log only. The values and dimming of the last normal run stay as they are. */
+export function handleProfileResult(deps: Pick<ResultDeps, 'status' | 'log' | 'problems'>, result: ExecutionResult, app: AlApp | undefined): void {
+  if (result.compileErrors && deps.problems) { showCompileErrors(deps.problems, result.compileErrors); }
+  deps.status.setResult(result);
+  deps.log.displayResult(result, app?.name ?? 'tests');
+}
+
 let runnerManager: RunnerLocator;
 let serverProcess: ServerProcess | undefined;
 let executionEngine: ExecutionEngine | undefined;
@@ -279,6 +292,7 @@ let scratchManager: ScratchManager;
 let testController: AlchemistTestController;
 let iterationStore: IterationStore;
 let iterationTablePanel: IterationTablePanel;
+let profileStore: ProfileStore;
 let workspaceModel: WorkspaceModel;
 let modelBinding: { dispose(): void } | undefined;
 let treeRefreshTimer: NodeJS.Timeout | undefined;
@@ -315,7 +329,10 @@ export interface TestHooks {
   awaitEngineReady(): Promise<void>;
   /** Runs every test of one app through the test controller, as Run All does. */
   runApp(appId: string): Promise<void>;
+  /** Profiles every test of one app, as Profile Tests on its item does. */
+  profileApp(appId: string): Promise<void>;
   getTestController(): AlchemistTestController;
+  getProfileStore(): ProfileStore;
   /** What the runner says it knows; empty with no runner. */
   capabilities(): Promise<ReadonlySet<string>>;
 }
@@ -338,6 +355,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
     scratchManager = new ScratchManager(context.globalStorageUri.fsPath, context.globalState);
     iterationStore = new IterationStore();
     iterationTablePanel = new IterationTablePanel(iterationStore, context.extensionUri);
+    profileStore = new ProfileStore(line => outputChannel.appendLine(line));
 
     // Build workspace model from all folders, THEN test controller that depends on it
     const folderPaths = (vscode.workspace.workspaceFolders ?? []).map(f => f.uri.fsPath);
@@ -355,7 +373,18 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
       },
       onProgress: done => statusBar.setProgress(done),
       onPhase: phase => statusBar.setPhase(phase),
-      onResult: (result, app) => handleTestResult(refocusDeps, result, app, runStartedAt),
+      onResult: (result, app, profiled) => profiled
+        ? handleProfileResult(refocusDeps, result, app)
+        : handleTestResult(refocusDeps, result, app, runStartedAt),
+      // The files of the last profile run, opened as they are, and their record operations read.
+      onProfiles: files => {
+        profileStore.load(files);
+        void openProfiles({
+          executeCommand: (command, ...args) => vscode.commands.executeCommand(command, ...args),
+          showInformationMessage: (message, ...items) => vscode.window.showInformationMessage(message, ...items),
+          showWarningMessage: message => vscode.window.showWarningMessage(message),
+        }, files);
+      },
       onRunEnd: () => {
         void vscode.commands.executeCommand('setContext', 'alchemist.running', false);
         statusBar.clearRunning();
@@ -364,6 +393,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
       tdd: () => vscode.workspace.getConfiguration('alchemist').get<boolean>('tddMode', false),
       // No wait for the runner lookup: with no engine yet the scan is the tree.
       listTests: appPath => executionEngine?.listTests([appPath]) ?? Promise.resolve(undefined),
+      // Per workspace, so two windows do not empty each other's folder.
+      // The old files go, so the routines read from them go too.
+      profileDir: () => { profileStore.clear(); return resetProfileDir(path.join((context.storageUri ?? context.globalStorageUri).fsPath, 'profiles')); },
     });
     testController.setDecorationManager(decorationManager);
   } catch (err: any) {
@@ -467,7 +499,17 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
     iterationStore,
     setContext,
     problems,
+    profileStore,
   };
+  context.subscriptions.push(profileStore.onDidChange(() => setContext('alchemist.hasProfile', profileStore.routines().length > 0)));
+
+  /** The test item at `line` of `file`, else every test item of the file. */
+  function testsToProfile(file: string, line: number): vscode.TestItem[] {
+    const items = testController.getTestItemsById();
+    const atCursor = testAtCursor(refocusDeps.tests(), file, line);
+    if (atCursor) { return [items.get(atCursor.id)!]; }
+    return [...items.values()].filter(i => i.uri && pathsEqual(i.uri.fsPath, file));
+  }
 
   /** A scratch result belongs to the scratch file that ran, whatever editor is active now. */
   function handleScratchResult(result: ExecutionResult, filePath: string, startedAt: number, typed: boolean): void {
@@ -608,6 +650,20 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
       if (doc.isDirty && !(await doc.save())) { return; }
       await runPlan(plan, doc, false);
     }),
+    // The test at the cursor, else every test of the active file.
+    vscode.commands.registerCommand('alchemist.profileTest', async () => {
+      if (!(await readyEngine())) { return; }
+      const editor = vscode.window.activeTextEditor;
+      const doc = editor?.document;
+      const items = editor ? testsToProfile(editor.document.uri.fsPath, editor.selection.active.line) : [];
+      if (items.length === 0) {
+        vscode.window.showInformationMessage('Put the cursor in a test, or use Profile Tests in the Test Explorer.');
+        return;
+      }
+      // A profile of unsaved text would not match the file.
+      if (doc!.isDirty && !(await doc!.save())) { return; }
+      await testController.profileTests(items);
+    }),
     vscode.commands.registerCommand('alchemist.stopRun', () => stopRun({
       gate: testController.gate,
       engine: executionEngine,
@@ -617,11 +673,29 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
       status: statusBar,
     })),
     vscode.commands.registerCommand('alchemist.clearDecorations', () => clearResults(refocusDeps)),
+    vscode.commands.registerCommand('alchemist.showRecordOperations', async () => {
+      const items = recordOpItems(profileStore);
+      if (items.length === 0) {
+        vscode.window.showInformationMessage('No profile yet. Run Profile Tests in the Test Explorer first.');
+        return;
+      }
+      const pick = await vscode.window.showQuickPick(items, { placeHolder: 'Record operations of the last profile run, per routine' });
+      if (!pick?.file) { return; }
+      try {
+        await vscode.window.showTextDocument(vscode.Uri.file(pick.file), { selection: new vscode.Range(pick.line, 0, pick.line, 0) });
+      } catch {
+        // Deleted or moved since the profile run.
+        vscode.window.showWarningMessage(`${pick.file} cannot be opened.`);
+      }
+    }),
     vscode.commands.registerCommand('alchemist.focusTest', () => focusTestCommand(refocusDeps)),
     // The click on the status bar item.
     vscode.commands.registerCommand('alchemist.showMenu', async () => {
       const pick = await vscode.window.showQuickPick(
-        menuItems({ running: statusBar.running, runnerMissing: !!runnerMissingReason, hasResults: decorationManager.hasResults() }),
+        menuItems({
+          running: statusBar.running, runnerMissing: !!runnerMissingReason,
+          hasResults: decorationManager.hasResults(), hasProfile: profileStore.routines().length > 0,
+        }),
         { placeHolder: 'ALchemist' },
       );
       if (pick) { await vscode.commands.executeCommand(pick.command); }
@@ -683,7 +757,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
   // --- Hover provider ---
 
   context.subscriptions.push(
-    vscode.languages.registerHoverProvider('al', new CoverageHoverProvider(decorationManager, iterationStore))
+    vscode.languages.registerHoverProvider('al', new CoverageHoverProvider(decorationManager, iterationStore)),
+    // The record operations of the last profile run: a lens per routine and a hover beside the one above.
+    vscode.languages.registerCodeLensProvider({ language: 'al' }, new RecordOpsCodeLensProvider(profileStore)),
+    vscode.languages.registerHoverProvider('al', new RecordOpsHoverProvider(profileStore)),
   );
 
   // --- Debug adapter ---
@@ -712,7 +789,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
       getStatusBar: () => statusBar,
       awaitEngineReady: () => executionEngineReady,
       runApp: async (appId) => { await runViaController([appId]); },
+      profileApp: async (appId) => {
+        const item = testController.getAppTestItem(appId);
+        if (!item) { throw new Error(`No test item for app ${appId}`); }
+        await testController.profileTests([item]);
+      },
       getTestController: () => testController,
+      getProfileStore: () => profileStore,
       capabilities: () => serverProcess?.capabilities() ?? Promise.resolve(new Set<string>()),
     };
   }

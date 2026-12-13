@@ -61,6 +61,8 @@ suite('package.json', () => {
     assert.strictEqual(title('alchemist.showLog'), 'Show Log');
     assert.strictEqual(title('alchemist.runNow'), 'Run Now');
     assert.strictEqual(title('alchemist.stopRun'), 'Stop Run');
+    assert.strictEqual(title('alchemist.profileTest'), 'Profile Test at Cursor');
+    assert.strictEqual(title('alchemist.showRecordOperations'), 'Show Record Operations');
     assert.ok(!commandIds.includes('alchemist.runWiderScope'));
     assert.ok(!commandIds.includes('alchemist.showOutput'));
   });
@@ -76,12 +78,14 @@ suite('package.json', () => {
       'alchemist.iterationTable',
       'alchemist.newScratchFile',
       'alchemist.openScratchFile',
+      'alchemist.profileTest',
       'alchemist.runAll',
       'alchemist.runNow',
       'alchemist.saveScratchAs',
       'alchemist.selectScratchApp',
       'alchemist.showLog',
       'alchemist.showMenu',
+      'alchemist.showRecordOperations',
       'alchemist.stopRun',
     ]);
   });
@@ -112,6 +116,8 @@ suite('package.json', () => {
     const expected: Record<string, string> = {
       'alchemist.runNow': 'editorLangId == al',
       'alchemist.runAll': 'editorLangId == al',
+      'alchemist.profileTest': 'editorLangId == al',
+      'alchemist.showRecordOperations': 'alchemist.hasProfile',
       'alchemist.stopRun': 'alchemist.running',
       'alchemist.focusTest': 'alchemist.hasResults',
       'alchemist.clearDecorations': 'alchemist.hasResults',
@@ -136,7 +142,7 @@ suite('package.json', () => {
   });
 
   test('the palette has an entry for every command of the spec that carries a when, and no other', () => {
-    assert.strictEqual(palette.length, 13);
+    assert.strictEqual(palette.length, 15);
   });
 
   test('every palette entry and every keybinding names a contributed command, once', () => {

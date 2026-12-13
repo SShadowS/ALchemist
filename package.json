@@ -104,6 +104,16 @@
         "category": "ALchemist"
       },
       {
+        "command": "alchemist.profileTest",
+        "title": "Profile Test at Cursor",
+        "category": "ALchemist"
+      },
+      {
+        "command": "alchemist.showRecordOperations",
+        "title": "Show Record Operations",
+        "category": "ALchemist"
+      },
+      {
         "command": "alchemist.stopRun",
         "title": "Stop Run",
         "category": "ALchemist"
@@ -183,6 +193,14 @@
         {
           "command": "alchemist.runAll",
           "when": "editorLangId == al"
+        },
+        {
+          "command": "alchemist.profileTest",
+          "when": "editorLangId == al"
+        },
+        {
+          "command": "alchemist.showRecordOperations",
+          "when": "alchemist.hasProfile"
         },
         {
           "command": "alchemist.stopRun",

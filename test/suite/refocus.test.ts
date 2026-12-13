@@ -1,6 +1,10 @@
 import * as assert from 'assert';
+import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
+import { pathToFileURL } from 'url';
 import * as vscode from 'vscode';
+import { ProfileStore } from '../../src/profile/recordOps';
 import {
   refocus, paintVisibleEditors, paintLoop, RefocusDeps, ResultDeps,
   focusOn, focusTestCommand, clearResults, documentEdited, handleTestResult,
@@ -432,6 +436,44 @@ suite('refocus', () => {
     test('an edit of a document no editor shows is remembered', () => {
       documentEdited(deps, FILE);
       assert.strictEqual(dm.markStale(FILE), false);
+    });
+  });
+
+  suite('the record operations of the last profile run', () => {
+    let profiles: ProfileStore;
+    let dir: string;
+    /** A profile with one routine in each of FILE and TESTS. */
+    setup(() => {
+      dir = fs.mkdtempSync(path.join(os.tmpdir(), 'alchemist-refocus-'));
+      const routine = (id: number, file: string) => [
+        { id, callFrame: { functionName: `R${id}`, url: pathToFileURL(file).href, lineNumber: 3 }, children: [id + 1] },
+        { id: id + 1, callFrame: { functionName: 'Database (in memory)', url: '' }, isSynthetic: true, children: [id + 2] },
+        { id: id + 2, callFrame: { functionName: 'Get "T"', url: '' }, isSynthetic: true, hitCount: 2, children: [] },
+      ];
+      const file = path.join(dir, 'p.alcpuprofile');
+      fs.writeFileSync(file, JSON.stringify({ nodes: [...routine(1, FILE), ...routine(10, TESTS)] }));
+      profiles = new ProfileStore(() => {});
+      profiles.load([file]);
+      deps.profileStore = profiles;
+    });
+    teardown(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+    test('an edit of a file drops its routines, each time, and no other file\'s', () => {
+      documentEdited(deps, FILE);
+      assert.deepStrictEqual(profiles.routines().map(r => r.routine), ['R10']);
+      documentEdited(deps, TESTS);
+      documentEdited(deps, TESTS);
+      assert.deepStrictEqual(profiles.routines(), []);
+    });
+
+    test('Clear Results empties the store', () => {
+      clearResults(deps);
+      assert.deepStrictEqual(profiles.routines(), []);
+    });
+
+    test('a normal test result leaves the store alone', () => {
+      handleTestResult(deps, testResult(), testApp, dm.stamp());
+      assert.strictEqual(profiles.routines().length, 2);
     });
   });
 

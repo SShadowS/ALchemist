@@ -81,4 +81,7 @@ export interface ExecutionResult {
 
   /** Per test, the statements it ran. Only when the run asked for it. */
   perTestCoverage?: import('../execution/protocolV2Types').TestCoverage[];
+
+  /** The profile files the runner wrote, as it named them. */
+  profileFiles?: string[];
 }

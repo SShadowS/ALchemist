@@ -42,7 +42,7 @@ class MockTestRun {
 }
 
 /**
- * Mock controller. Exposes `__lastRunProfile`, `__runProfiles`, and
+ * Mock controller. Exposes `__lastRunProfile` (the default Run profile), `__runProfiles`, and
  * `__lastTestRun` so tests can drive the run-profile callback directly
  * and observe the resulting TestRun without resorting to deeper hacks.
  */
@@ -63,13 +63,8 @@ function createMockTestController(id, label) {
         // No loadDetailedCoverage key: VS Code's profile has none until it is assigned.
       };
       controller.__runProfiles.push(profile);
-      // __lastRunProfile predates the Debug profile (T8) and existing
-      // tests key off it meaning "the Run profile" specifically — only
-      // track Run-kind registrations here so adding a second (Debug)
-      // profile doesn't silently redirect those tests. __runProfiles
-      // above still records every profile, kind included, for tests that
-      // need to find a specific one.
-      if (kind === module.exports.TestRunProfileKind.Run) {
+      // Tests read __lastRunProfile as the default Run profile; __runProfiles has every profile.
+      if (kind === module.exports.TestRunProfileKind.Run && isDefault) {
         controller.__lastRunProfile = profile;
       }
       return profile;
@@ -94,6 +89,7 @@ class MockMarkdownString {
     this.isTrusted = false;
   }
   appendMarkdown(s) { this.value += s; return this; }
+  appendText(s) { this.value += s; return this; }
   appendCodeblock(s, _lang) { this.value += s; return this; }
 }
 
