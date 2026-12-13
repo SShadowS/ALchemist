@@ -78,6 +78,46 @@ const COV_TESTS = `codeunit 50201 MathTests
 }
 `;
 
+// #9985: the test fails inside Lib.Boom, at its Error on line 5 (1-based), column 9.
+const FRAMES_LIB = `codeunit 50300 FramesLib
+{
+    procedure Boom()
+    begin
+        Error('boom');
+    end;
+}
+`;
+const FRAMES_TESTS = `codeunit 50301 FramesTests
+{
+    Subtype = Test;
+
+    [Test]
+    procedure Fails()
+    var
+        L: Codeunit FramesLib;
+    begin
+        L.Boom();
+    end;
+}
+`;
+
+// #10245: the file scan misses a `[Test]` that shares its line; the runner's list has it.
+const LISTED_TESTS = `codeunit 50401 ListedTests
+{
+    Subtype = Test;
+
+    [Test]
+    procedure Ordinary()
+    begin
+    end;
+
+    [Test] // same line
+    procedure OnSameLine()
+    begin
+    end;
+}
+`;
+
 /** One app in its own folder of the workspace: the model stops at the first app.json, so none sits at the root. */
 function writeApp(folder: string, id: string, files: Record<string, string>): string {
   const dir = path.join(WS, folder);
@@ -106,7 +146,7 @@ suite('Wiring: activate() in a real VS Code', function () {
   const vscode = require('vscode');
   let hooks: TestHooks;
   const statusText = (): string => hooks.getStatusBar().text;
-  let brokenDir: string, tddDir: string, covDir: string;
+  let brokenDir: string, tddDir: string, covDir: string, noTestDir: string, framesDir: string, listedDir: string;
   const runnerProblems = () => vscode.languages.getDiagnostics()
     .flatMap(([uri, ds]: [any, any[]]) => ds.filter(d => d.source === 'AL Runner').map(d => `${uri.fsPath}: ${d.message}`));
 
@@ -115,6 +155,9 @@ suite('Wiring: activate() in a real VS Code', function () {
     brokenDir = writeApp('broken', '82220000-0000-0000-0000-0000000000e1', { 'Broken.al': BROKEN, 'Tests.al': TESTS });
     tddDir = writeApp('tdd', '82220000-0000-0000-0000-0000000000e2', { 'Calc.al': TDD_CALC, 'Tests.al': TDD_TESTS });
     covDir = writeApp('cov', '82220000-0000-0000-0000-0000000000e3', { 'Math.al': COV_MATH, 'Tests.al': COV_TESTS });
+    noTestDir = writeApp('notest', '82220000-0000-0000-0000-0000000000e4', { 'Broken.al': BROKEN });
+    framesDir = writeApp('frames', '82220000-0000-0000-0000-0000000000e5', { 'Lib.al': FRAMES_LIB, 'Tests.al': FRAMES_TESTS });
+    listedDir = writeApp('listed', '82220000-0000-0000-0000-0000000000e6', { 'Tests.al': LISTED_TESTS });
 
     pinRunnerViaEnv(resolveReleasedRunner(), vscode.workspace.getConfiguration('alchemist').get('alRunnerPath') as string | undefined);
     const ext = vscode.extensions.getExtension('SShadowSdk.al-chemist');
@@ -160,7 +203,41 @@ suite('Wiring: activate() in a real VS Code', function () {
     await until('the status of the typed run that does not compile', () => statusText() === '$(edit) Scratch does not compile yet');
     assert.ok(totals().includes('42'), 'the last values stay');
 
+    // #10250: the scratch file's errors in Problems, on a runner that sends them for `execute`.
+    const ours = () => vscode.languages.getDiagnostics(editor.document.uri).filter((d: any) => d.source === 'AL Runner');
+    if ((await hooks.capabilities()).has('executeCompilationErrors')) {
+      const problems = ours();
+      assert.strictEqual(problems.length, 1, JSON.stringify(problems));
+      assert.strictEqual(problems[0].severity, vscode.DiagnosticSeverity.Error);
+      assert.deepStrictEqual([problems[0].range.start.line, problems[0].range.start.character], [6, 22], 'at `;` of `40 + ;`');
+      await editor.edit((b: any) => b.replace(whole(), SCRATCH_OK));
+      await until('the typed run that compiles to remove the problem', () => ours().length === 0);
+    } else {
+      assert.deepStrictEqual(ours(), []);
+    }
+
+    // The revert is an edit too, but a file no editor shows is not run: that run would replace a test run.
+    await editor.edit((b: any) => b.replace(whole(), SCRATCH_BROKEN));
+    await until('the typed run that does not compile', () => statusText() === '$(edit) Scratch does not compile yet');
     await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');
+    await new Promise(resolve => setTimeout(resolve, 800));
+    assert.strictEqual(statusText(), '$(edit) Scratch does not compile yet', 'the reverted, closed file did not run');
+  });
+
+  test('a test run of an app with no test codeunit that does not compile: Problems on a runner with compileErrorsBeforeNoTest', async () => {
+    const broken = vscode.Uri.file(path.join(noTestDir, 'Broken.al'));
+    const app = hooks.getWorkspaceModel().getAppContaining(broken.fsPath);
+    assert.ok(app, 'the app with no test codeunit must be in the workspace model');
+    const ours = () => vscode.languages.getDiagnostics(broken).filter((d: any) => d.source === 'AL Runner');
+
+    await hooks.runApp(app.id);
+    if ((await hooks.capabilities()).has('compileErrorsBeforeNoTest')) {
+      const [problem] = ours();
+      assert.ok(problem, `Broken.al must have a problem; status: ${statusText()}`);
+      assert.deepStrictEqual([problem.range.start.line, problem.range.start.character], [4, 16], 'at `;` of `Message(;`');
+    } else {
+      assert.deepStrictEqual(ours(), []);
+    }
   });
 
   test('TDD mode: a test that calls a procedure that does not exist runs against a stub', async () => {
@@ -180,6 +257,38 @@ suite('Wiring: activate() in a real VS Code', function () {
       assert.match(statusText(), /^\$\(error\) 0\/1\b/, 'one test ran, against the stub, and failed');
     } finally {
       await config().update('tddMode', undefined, vscode.ConfigurationTarget.Workspace);
+    }
+  });
+
+  test('a test that fails inside a library is marked at the failing line on a runner with testLineFrames', async () => {
+    // fsPath: the model keeps the drive letter as VS Code spells it.
+    const lib = vscode.Uri.file(path.join(framesDir, 'Lib.al')).fsPath;
+    const app = hooks.getWorkspaceModel().getAppContaining(lib);
+    assert.ok(app, 'the frames app must be in the workspace model');
+    await hooks.runApp(app.id);
+    const bucket = hooks.getDecorationManager().getBuckets().find(b => b.label === 'Fails' && b.appPath === app.path);
+    assert.ok(bucket, `the failing test must have a value bucket; status: ${statusText()}`);
+    assert.strictEqual(bucket.failed, true);
+    if ((await hooks.capabilities()).has('testLineFrames')) {
+      assert.ok(bucket.failure, 'the failure position');
+      assert.strictEqual(path.resolve(bucket.failure.file).toLowerCase(), path.resolve(lib).toLowerCase());
+      assert.deepStrictEqual([bucket.failure.line, bucket.failure.column], [5, 9]);
+    } else {
+      assert.strictEqual(bucket.failure, undefined);
+    }
+  });
+
+  test('a `[Test]` sharing its line is in the Test Explorer and runs, on a runner with listTests', async () => {
+    const app = hooks.getWorkspaceModel().getAppContaining(vscode.Uri.file(path.join(listedDir, 'Tests.al')).fsPath);
+    assert.ok(app, 'the listed app must be in the workspace model');
+    const onSameLine = () => [...hooks.getTestController().getTestItemsById().values()]
+      .find(i => i.label === 'OnSameLine' && i.id.includes(app.id));
+    if ((await hooks.capabilities()).has('listTests')) {
+      await until('the item the runner lists', onSameLine);
+      await hooks.runApp(app.id);
+      assert.strictEqual(statusText(), '$(check) 2/2');
+    } else {
+      assert.strictEqual(onSameLine(), undefined);
     }
   });
 
