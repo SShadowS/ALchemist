@@ -23,6 +23,7 @@ suite('package.json', () => {
       'alchemist.showHitCounts',
       'alchemist.showInlineValues',
       'alchemist.showScratchCoverage',
+      'alchemist.tddMode',
     ]);
   });
 
@@ -31,6 +32,12 @@ suite('package.json', () => {
     assert.deepStrictEqual(runOnSave.enum, ['affected', 'all', 'off']);
     assert.strictEqual(runOnSave.default, 'affected');
     assert.strictEqual(runOnSave.type, 'string');
+  });
+
+  test('TDD mode is off by default: with it on a misspelled name is a stub, not a compile error', () => {
+    const setting = contributes.configuration.properties['alchemist.tddMode'];
+    assert.strictEqual(setting.type, 'boolean');
+    assert.strictEqual(setting.default, false);
   });
 
   test('the four switches are booleans that are on by default', () => {

@@ -7,7 +7,7 @@ import { ExecutionResult } from '../runner/outputParser';
 import { TestEvent } from '../execution/protocolV2Types';
 import { WorkspaceModel } from '../workspace/workspaceModel';
 import { AlApp } from '../workspace/types';
-import { toVsCodeCoverage, getDetails } from '../execution/coverageAdapter';
+import { toVsCodeCoverage, getDetails, getDetailsForTest, TestItemCoverage } from '../execution/coverageAdapter';
 import { CoverageModel } from '../execution/coverageModel';
 import { v2ToV1Captured } from '../execution/captureValueAdapter';
 import { adaptUpstreamLoop } from '../execution/upstreamExecuteNormalizer';
@@ -101,6 +101,10 @@ export class AlchemistTestController {
   /** The 0-based `procedure` line of each test item. */
   private readonly procedureLines = new Map<string, number>();
   private decorationManager?: TestControllerDecorationSink;
+  /** The Run profile, read by the wiring tests. */
+  readonly runProfile: vscode.TestRunProfile;
+  /** The FileCoverage handed to VS Code by the last run: VS Code cannot read it back. */
+  lastCoverage: vscode.FileCoverage[] = [];
 
   /** The item of a v3 test line: codeunit id and method, in the app that ran it. */
   private resolveTestItem(event: TestEvent, appId: string | undefined): vscode.TestItem | undefined {
@@ -118,37 +122,24 @@ export class AlchemistTestController {
     private readonly getEngine: () => ExecutionEngine | undefined | Promise<ExecutionEngine | undefined>,
     private readonly model?: WorkspaceModel,
     private readonly listener: Partial<RunListener> = {},
+    /** `tdd`: whether TDD mode is on, read at each run. */
+    private readonly options: { tdd?: () => boolean } = {},
   ) {
     this.controller = vscode.tests.createTestController('alchemist', 'ALchemist');
 
     // A Test Explorer run waits its turn and is never replaced by a save.
-    const runProfile = this.controller.createRunProfile(
+    const runProfile = this.runProfile = this.controller.createRunProfile(
       'Run Tests',
       vscode.TestRunProfileKind.Run,
       (request, token) => this.gate.request(gateToken => this.runTests(request, [token, gateToken]), false),
       true,
     );
 
-    // VS Code 1.88+ supports loadDetailedCoverage on run profiles. We
-    // feature-detect via property assignability rather than a typeof
-    // check on the prototype because the @types/vscode declaration may
-    // not yet expose it.
-    if (runProfile && 'loadDetailedCoverage' in runProfile) {
-      (runProfile as unknown as {
-        loadDetailedCoverage?: (
-          testRun: vscode.TestRun,
-          fc: vscode.FileCoverage,
-          token: vscode.CancellationToken,
-        ) => Promise<vscode.StatementCoverage[]>;
-      }).loadDetailedCoverage = async (_testRun, fc, _token) => {
-        // Empty array signals "no per-statement detail available" — VS Code
-        // then degrades to file-level summary, which is the desired fallback
-        // for FileCoverage instances created outside this adapter (e.g.
-        // synthetic FCs minted by tests, or non-streaming code paths that
-        // didn't register details with the adapter cache).
-        return getDetails(fc) ?? [];
-      };
-    }
+    // Assigned, never feature-detected: VS Code's profile has no such key until it is set.
+    // An empty array means no statement detail; the file summary still shows.
+    runProfile.loadDetailedCoverage = async (_testRun, fc) => getDetails(fc) ?? [];
+    // VS Code 1.96+: the coverage of one test, picked in the coverage view. Older hosts never call it.
+    runProfile.loadDetailedCoverageForTest = async (_testRun, fc, item) => getDetailsForTest(fc, item) ?? [];
 
     // Debug profile: the Debug gutter action starts a DAP session on the same runner.
     this.controller.createRunProfile(
@@ -265,6 +256,7 @@ export class AlchemistTestController {
     if (!engine) { return; }
 
     this.listener.onRunStart?.();
+    this.lastCoverage = [];
     const run = this.controller.createTestRun(request);
     const allTokens = [...tokens, run.token];
     const cancelled = () => allTokens.some(t => t.isCancellationRequested);
@@ -290,7 +282,7 @@ export class AlchemistTestController {
         if (!wsf) { return; }
         if (cancelled()) { return; }
         const result = await engine.runTests(
-          { sourcePaths: [wsf.uri.fsPath], captureValues: true, iterationTracking: true, coverage: true },
+          { sourcePaths: [wsf.uri.fsPath], captureValues: true, iterationTracking: true, coverage: true, perTestCoverage: true, ...(this.options.tdd?.() && { tdd: true }) },
           (event) => this.report(run, event, undefined, reported),
         );
         this.applyFinalResult(run, result, undefined, wsf.uri.fsPath);
@@ -315,7 +307,7 @@ export class AlchemistTestController {
         const selection = opts.affectedOnly ? { affectedOnly: true } : this.selectionFor(app, request);
         if (!selection) { continue; }
         const result = await engine.runTests(
-          { sourcePaths, captureValues: true, iterationTracking: true, coverage: true, ...selection },
+          { sourcePaths, captureValues: true, iterationTracking: true, coverage: true, perTestCoverage: true, ...selection, ...(this.options.tdd?.() && { tdd: true }) },
           // A test line resolves within the app that ran it: two apps may share a codeunit id and method.
           (event) => this.report(run, event, app.id, reported),
         );
@@ -378,6 +370,13 @@ export class AlchemistTestController {
     reported.add(item.id);
     this.listener.onProgress?.(reported.size);
     for (const m of event.messages ?? []) { run.appendOutput(`Message: ${m.text}\r\n`, undefined, item); }
+    if (event.stubbed && event.generatedStubs?.length) {
+      const many = event.generatedStubs.length > 1;
+      run.appendOutput(
+        `Ran against ${many ? 'stubs, they do' : 'a stub, it does'} not exist yet:\r\n${event.generatedStubs.map(s => `  ${s}\r\n`).join('')}`,
+        undefined, item,
+      );
+    }
     const outcome = classifyTest(event);
     switch (outcome.state) {
       case 'passed':
@@ -442,7 +441,13 @@ export class AlchemistTestController {
   private applyFinalResult(run: vscode.TestRun, result: ExecutionResult, appId: string | undefined, appPath: string): void {
     // Each FileCoverage goes straight to VS Code's own coverage view.
     if (result.coverageV2 && typeof (run as unknown as { addCoverage?: (fc: vscode.FileCoverage) => void }).addCoverage === 'function') {
-      const fcs = toVsCodeCoverage(result.coverageV2);
+      // A test's coverage goes by `Codeunit<id>.<method>`, as its test line does.
+      const items = new Map((result.testEvents ?? []).map(e => [e.name, this.resolveTestItem(e, appId)]));
+      const perTest = (result.perTestCoverage ?? [])
+        .map(t => ({ item: items.get(t.test), coverage: t.coverage }))
+        .filter((t): t is TestItemCoverage => t.item !== undefined);
+      const fcs = toVsCodeCoverage(result.coverageV2, perTest);
+      this.lastCoverage.push(...fcs);
       for (const fc of fcs) {
         run.addCoverage(fc);
       }

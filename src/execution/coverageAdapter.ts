@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { FileCoverage } from './protocolV2Types';
+import { FileCoverage, StatementRecord } from './protocolV2Types';
 
 /**
  * Per-FileCoverage statement-detail registry.
@@ -17,6 +17,14 @@ import { FileCoverage } from './protocolV2Types';
  * `detailedCoverage` runtime property via an unsafe cast.
  */
 const detailsByFc = new WeakMap<vscode.FileCoverage, vscode.StatementCoverage[]>();
+/** Per FileCoverage, the statements each test ran, by test item id. */
+const detailsByTest = new WeakMap<vscode.FileCoverage, Map<string, vscode.StatementCoverage[]>>();
+
+/** The coverage of one test, with the Test Explorer item it belongs to. */
+export interface TestItemCoverage {
+  item: vscode.TestItem;
+  coverage: FileCoverage[];
+}
 
 /**
  * Translate AL.Runner protocol-v2 `FileCoverage[]` into VS Code's native
@@ -55,8 +63,12 @@ const detailsByFc = new WeakMap<vscode.FileCoverage, vscode.StatementCoverage[]>
  *   `lines[]`-derived details; the file still reports summary coverage via
  *   `totalStatements`/`hitStatements`, but with no per-statement detail.
  */
-export function toVsCodeCoverage(input: FileCoverage[]): vscode.FileCoverage[] {
+export function toVsCodeCoverage(input: FileCoverage[], perTest: TestItemCoverage[] = []): vscode.FileCoverage[] {
   return input.map(fc => {
+    // The tests that ran a statement of this file. VS Code older than 1.96 ignores them.
+    const tests = perTest
+      .map(t => ({ item: t.item, statements: t.coverage.find(c => c.file === fc.file)?.statements ?? [] }))
+      .filter(t => t.statements.length > 0);
     const fileCoverage = new vscode.FileCoverage(
       vscode.Uri.file(fc.file),
       // v3 sends no counts; the full statement table has them.
@@ -64,36 +76,35 @@ export function toVsCodeCoverage(input: FileCoverage[]): vscode.FileCoverage[] {
         fc.hitStatements ?? (fc.statements ?? []).filter(s => s.hits > 0).length,
         fc.totalStatements ?? (fc.statements ?? []).length,
       ),
+      undefined,
+      undefined,
+      tests.length > 0 ? tests.map(t => t.item) : undefined,
     );
-    // Details come from AL.Runner >= 2.7.0's statement table: a real Range per
-    // statement with its own count, so several statements on one line render
-    // separately instead of collapsing onto column 0 with a summed count.
-    // Older runners send no table and get summary-only coverage.
-    const details = (fc.statements ?? []).map(s => {
-      const startLine = s.line - 1;
-      const startCol = s.column - 1;
-      // `endLine`/`endColumn` are independently optional on StatementRecord,
-      // so a record could in principle carry only one of them. Treat the
-      // pair as all-or-nothing rather than defaulting each independently —
-      // a half-populated pair would otherwise produce a nonsense range
-      // (spanning lines but zero-width horizontally, or vice versa). Use
-      // the full end position only when both are present; otherwise
-      // collapse to the zero-width range at the start, same as when both
-      // are absent.
-      const hasFullEnd = s.endLine !== undefined && s.endColumn !== undefined;
-      const endLine = hasFullEnd ? s.endLine! - 1 : startLine;
-      const endCol = hasFullEnd ? s.endColumn! - 1 : startCol;
-      return new vscode.StatementCoverage(
-        s.hits,
-        new vscode.Range(
-          new vscode.Position(startLine, startCol),
-          new vscode.Position(endLine, endCol),
-        ),
-      );
-    });
-    detailsByFc.set(fileCoverage, details);
+    detailsByFc.set(fileCoverage, toDetails(fc.statements ?? []));
+    detailsByTest.set(fileCoverage, new Map(tests.map(t => [t.item.id, toDetails(t.statements)])));
     return fileCoverage;
   });
+}
+
+/** One Range per statement with its own count, so several statements on one line render apart. */
+function toDetails(statements: StatementRecord[]): vscode.StatementCoverage[] {
+  return statements.map(s => {
+    const startLine = s.line - 1;
+    const startCol = s.column - 1;
+    // The end only when both parts are there: half a pair would give a nonsense range.
+    const hasFullEnd = s.endLine !== undefined && s.endColumn !== undefined;
+    const endLine = hasFullEnd ? s.endLine! - 1 : startLine;
+    const endCol = hasFullEnd ? s.endColumn! - 1 : startCol;
+    return new vscode.StatementCoverage(
+      s.hits,
+      new vscode.Range(new vscode.Position(startLine, startCol), new vscode.Position(endLine, endCol)),
+    );
+  });
+}
+
+/** What one test ran of a `FileCoverage` of {@link toVsCodeCoverage}; undefined when it ran none of it. */
+export function getDetailsForTest(fc: vscode.FileCoverage, item: vscode.TestItem): vscode.StatementCoverage[] | undefined {
+  return detailsByTest.get(fc)?.get(item.id);
 }
 
 /**

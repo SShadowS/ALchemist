@@ -372,6 +372,11 @@
           "default": true,
           "description": "Run a scratch file while you type, 0.4 seconds after the last keystroke. A newer run stops the one that is running."
         },
+        "alchemist.tddMode": {
+          "type": "boolean",
+          "default": false,
+          "description": "Run tests against stubs for what they call and the app does not declare yet, so a test can fail before its code exists. A misspelled name then becomes a stub too, not a compile error. Changing this makes the next run compile again."
+        },
         "alchemist.showInlineValues": {
           "type": "boolean",
           "default": true,

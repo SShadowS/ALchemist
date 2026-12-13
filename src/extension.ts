@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
-import { RunnerLocator, INSTALL_GUIDE_URL } from './runner/runnerLocator';
+import { RunnerLocator, INSTALL_GUIDE_URL, untestedNote } from './runner/runnerLocator';
 import { ServerProcess } from './execution/serverProcess';
 import { ServerExecutionEngine } from './execution/serverExecutionEngine';
 import { ExecutionEngine } from './execution/executionEngine';
@@ -8,7 +8,7 @@ import { DecorationManager } from './editor/decorations';
 import { CoverageHoverProvider } from './editor/hoverProvider';
 import { AlchemistDebugAdapterFactory, ALCHEMIST_DEBUG_TYPE } from './debug/debugAdapterFactory';
 import { AlchemistOutputChannel } from './output/outputChannel';
-import { StatusBarManager, RunMode, menuItems } from './output/statusBar';
+import { StatusBarManager, RunMode, menuItems, COMPILE_ERROR_EXIT } from './output/statusBar';
 import { LatestRun } from './testing/latestRun';
 import { ExecutionResult } from './runner/outputParser';
 import { showCompileErrors, ProblemSink } from './output/compileProblems';
@@ -285,8 +285,6 @@ let treeRefreshTimer: NodeJS.Timeout | undefined;
 let typedRunTimer: NodeJS.Timeout | undefined;
 /** The pause in typing after which a scratch file runs. */
 const TYPED_RUN_DELAY_MS = 400;
-/** The runner's exit code when the code does not compile. */
-const COMPILE_ERROR_EXIT = 3;
 let modelChangeUnsub: (() => void) | undefined;
 
 /** Why there is no engine, as the runner lookup put it. */
@@ -312,10 +310,12 @@ async function readyEngine(quiet = false): Promise<ExecutionEngine | undefined> 
 export interface TestHooks {
   getDecorationManager(): DecorationManager;
   getWorkspaceModel(): WorkspaceModel;
+  getStatusBar(): StatusBarManager;
   /** Resolves once `executionEngineReady` has settled (engine spawned or failed). */
   awaitEngineReady(): Promise<void>;
   /** Runs every test of one app through the test controller, as Run All does. */
   runApp(appId: string): Promise<void>;
+  getTestController(): AlchemistTestController;
 }
 
 export async function activate(context: vscode.ExtensionContext): Promise<TestHooks | undefined> {
@@ -357,7 +357,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
         void vscode.commands.executeCommand('setContext', 'alchemist.running', false);
         statusBar.clearRunning();
       },
-    });
+    }, { tdd: () => vscode.workspace.getConfiguration('alchemist').get<boolean>('tddMode', false) });
     testController.setDecorationManager(decorationManager);
   } catch (err: any) {
     console.error('ALchemist: failed to initialize components:', err);
@@ -379,7 +379,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
       notify: (reason) => {
         void vscode.window.showErrorMessage(reason, 'Open install guide').then((action) => { if (action) { openInstallGuide(); } });
       },
-    }).then((reason) => { runnerMissingReason = reason; });
+    }).then((reason) => {
+      runnerMissingReason = reason;
+      // A runner newer than the tested one: said once in the log and in the tooltip, never in a dialog.
+      const note = reason === undefined ? untestedNote(runnerManager.getVersion()) : undefined;
+      statusBar.setRunnerNote(note);
+      if (note) { outputChannel.appendLine(note); }
+    });
     return executionEngineReady;
   }
 
@@ -431,7 +437,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
         const startedAt = decorationManager.stamp();
         const result = await eng.executeScratch(scratchRequest(filePath, app && deps.length === 0 ? [app.path] : deps, text));
         // A newer run replaced this one: its result is the one to show.
-        if (!token.isCancellationRequested) { handleScratchResult(result, filePath, startedAt); }
+        // Only a typed run passes the buffer.
+        if (!token.isCancellationRequested) { handleScratchResult(result, filePath, startedAt, text !== undefined); }
       },
     );
   }
@@ -454,8 +461,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
   };
 
   /** A scratch result belongs to the scratch file that ran, whatever editor is active now. */
-  function handleScratchResult(result: ExecutionResult, filePath: string, startedAt: number): void {
-    statusBar.setResult(result);
+  function handleScratchResult(result: ExecutionResult, filePath: string, startedAt: number, typed: boolean): void {
+    statusBar.setResult(result, typed);
     outputChannel.displayResult(result, path.basename(filePath));
     // Code that does not compile ran nothing: the last values stay, dimmed.
     if (result.exitCode === COMPILE_ERROR_EXIT) { return; }
@@ -692,8 +699,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
     return {
       getDecorationManager: () => decorationManager,
       getWorkspaceModel: () => workspaceModel,
+      getStatusBar: () => statusBar,
       awaitEngineReady: () => executionEngineReady,
       runApp: async (appId) => { await runViaController([appId]); },
+      getTestController: () => testController,
     };
   }
   return undefined;

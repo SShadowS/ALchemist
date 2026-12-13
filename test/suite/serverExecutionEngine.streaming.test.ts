@@ -33,6 +33,26 @@ suite('ServerExecutionEngine: recorded v3 runTests', () => {
     assert.strictEqual(stub.lastPayload.coverage, true);
   });
 
+  test('`perTestCoverage` is asked for and handed on as the runner sent it', async () => {
+    const perTestCoverage = [{ test: 'Codeunit1.A', coverage: [{ file: 'C:/app/A.al', statements: [{ id: 1, scope: 'A', line: 2, column: 1, hits: 1 }] }] }];
+    const stub = new StubProcess({ type: 'summary', protocolVersion: 2, perTestCoverage });
+    const engine = new ServerExecutionEngine(stub);
+    const result = await engine.runTests({ sourcePaths: ['x'], coverage: true, perTestCoverage: true });
+    assert.strictEqual(stub.lastPayload.perTestCoverage, true);
+    assert.deepStrictEqual(result.perTestCoverage, perTestCoverage);
+    const none = await new ServerExecutionEngine(new StubProcess({ type: 'summary', protocolVersion: 2 })).runTests({ sourcePaths: ['x'] });
+    assert.strictEqual(none.perTestCoverage, undefined);
+  });
+
+  test('sends `tdd` only when asked: it is part of the runner\'s compile cache key', async () => {
+    const stub = new StubProcess({ type: 'summary', protocolVersion: 2 });
+    const engine = new ServerExecutionEngine(stub);
+    await engine.runTests({ sourcePaths: ['x'], tdd: true });
+    assert.strictEqual(stub.lastPayload.tdd, true);
+    await engine.runTests({ sourcePaths: ['x'] });
+    assert.ok(!('tdd' in stub.lastPayload));
+  });
+
   test('every capture gets the file of its statement from the coverage table', async () => {
     const result = await run();
     assert.ok(result.capturedValues.length > 0);

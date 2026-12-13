@@ -91,6 +91,10 @@ suite('statusText: every row of the spec table', () => {
   test('scratch result', () => {
     assert.strictEqual(statusText({ result: { kind: 'scratch', ok: true, durationMs: 120 } }), '$(check) Scratch 120 ms');
     assert.strictEqual(statusText({ result: { kind: 'scratch', ok: false, durationMs: 120 }, focus: 'T' }), '$(warning) Scratch failed');
+    assert.strictEqual(
+      statusText({ result: { kind: 'scratch', ok: false, durationMs: 120, typing: true } }),
+      '$(edit) Scratch does not compile yet',
+    );
   });
 
   test('a run shows over the last result, and no runner over everything', () => {
@@ -135,6 +139,13 @@ suite('StatusBarManager', () => {
     } finally {
       (vscode.window as any).createStatusBarItem = original;
     }
+  });
+
+  test('text is the text of the item', () => {
+    assert.strictEqual(sb.text, itemOf(sb).text);
+    sb.setRunning('test');
+    assert.strictEqual(sb.text, itemOf(sb).text);
+    assert.notStrictEqual(sb.text, '$(beaker) ALchemist');
   });
 
   test('starts idle', () => {
@@ -344,6 +355,34 @@ suite('StatusBarManager', () => {
     sb.clearRunning();
     assert.strictEqual(text(), '$(warning) Scratch failed');
     assert.ok(!isRed());
+  });
+
+  test('a typed scratch run that does not compile is not a failure; a saved one is', () => {
+    sb.setResult(makeResult({ mode: 'scratch', exitCode: 3 }), true);
+    assert.strictEqual(text(), '$(edit) Scratch does not compile yet');
+    assert.strictEqual(itemOf(sb).tooltip, 'ALchemist: the scratch file does not compile yet');
+    assert.ok(!isRed());
+    sb.setResult(makeResult({ mode: 'scratch', exitCode: 3 }));
+    assert.strictEqual(text(), '$(warning) Scratch failed');
+  });
+
+  test('a typed scratch run that compiles shows as any scratch run: failed at run time, or its duration', () => {
+    sb.setResult(makeResult({ mode: 'scratch', exitCode: 1 }), true);
+    assert.strictEqual(text(), '$(warning) Scratch failed');
+    sb.setResult(makeResult({ mode: 'scratch', durationMs: 7 }), true);
+    assert.strictEqual(text(), '$(check) Scratch 7 ms');
+  });
+
+  test('a runner note is the last line of every tooltip, except while the runner is missing', () => {
+    sb.setRunnerNote('AL Runner 3.0.0-alpha.17 is newer than the tested one.');
+    assert.strictEqual(itemOf(sb).tooltip, 'ALchemist: ready\nAL Runner 3.0.0-alpha.17 is newer than the tested one.');
+    sb.setResult(testResult(1));
+    assert.strictEqual(itemOf(sb).tooltip, 'ALchemist: 1 of 1 passed, 0 failed\nAL Runner 3.0.0-alpha.17 is newer than the tested one.');
+    sb.setRunnerMissing('gone');
+    assert.strictEqual(itemOf(sb).tooltip, 'gone');
+    sb.setRunnerMissing(undefined);
+    sb.setRunnerNote(undefined);
+    assert.strictEqual(itemOf(sb).tooltip, 'ALchemist: 1 of 1 passed, 0 failed');
   });
 
   test('clearResult goes back to idle and drops the focus', () => {

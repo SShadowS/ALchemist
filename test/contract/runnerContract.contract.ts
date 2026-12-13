@@ -363,6 +363,28 @@ suite('AL Runner v3 contract — serve execute / sourcePaths', function () {
     assert.match(entry.errors[0], /Scratch\.al\(5,\d+\): error( \w+)?: \S/);
   });
 
+  // TDD mode: what ALchemist lists under a test in Test Results.
+  test('`tdd`: a call to a procedure that does not exist runs against a stub, and the test line names it', async () => {
+    const dir = fs.mkdtempSync(path.join(tmpRoot, 'tdd-'));
+    writeScratchApp(dir, '82220000-0000-0000-0000-00000000000c');
+    fs.writeFileSync(path.join(dir, 'Calc.al'), 'codeunit 50002 Calc\n{\n}\n');
+    fs.writeFileSync(path.join(dir, 'Tests.al'),
+      'codeunit 50001 T\n{\n    Subtype = Test;\n\n    [Test]\n    procedure Multiplies()\n    var\n        Calc: Codeunit Calc;\n    begin\n' +
+      "        if Calc.Multiply(2, 3) <> 6 then Error('bad');\n    end;\n}\n");
+    const plain = await client.sendStream({ command: 'runtests', sourcePaths: [dir] });
+    assert.match(JSON.stringify(plain[plain.length - 1].compilationErrors), /Multiply/, 'without `tdd` the call does not compile');
+    const lines = await client.sendStream({ command: 'runtests', sourcePaths: [dir], tdd: true, coverage: true, perTestCoverage: true });
+    const [line] = lines.filter(l => l.type === 'test');
+    // Per-test coverage: keyed by the name of the test line, with the file spelled as in `coverage`.
+    const summary = lines[lines.length - 1];
+    assert.deepStrictEqual(summary.perTestCoverage.map((t: any) => t.test), [line.name]);
+    const ran = summary.perTestCoverage[0].coverage.map((c: any) => c.file);
+    assert.ok(ran.length > 0 && ran.every((f: string) => summary.coverage.some((c: any) => c.file === f)), JSON.stringify(ran));
+    assert.strictEqual(line?.status, 'fail', JSON.stringify(lines));
+    assert.strictEqual(line.stubbed, true);
+    assert.deepStrictEqual(line.generatedStubs, ['Calc: procedure "Multiply"(Arg1: Integer, Arg2: Integer): Integer']);
+  });
+
   // ALchemist says "does not compile" with no position until `execute` sends them too (#10250).
   test('`execute` with code that does not compile: exit 3 and no `compilationErrors`', async () => {
     const res = await client.send({ command: 'execute', code: 'codeunit 50000 Scratch\n{\n    trigger OnRun()\n    begin\n        Message(;\n    end;\n}\n' });

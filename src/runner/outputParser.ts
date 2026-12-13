@@ -83,4 +83,7 @@ export interface ExecutionResult {
 
   /** Per statement, as the runner sent it: the Test Explorer's coverage and every position lookup read this. */
   coverageV2?: import('../execution/protocolV2Types').FileCoverage[];
+
+  /** Per test, the statements it ran. Only when the run asked for it. */
+  perTestCoverage?: import('../execution/protocolV2Types').TestCoverage[];
 }

@@ -5,6 +5,9 @@ import { classifyTest } from '../runner/testOutcome';
 
 export type RunMode = 'test' | 'scratch-standalone' | 'scratch-project';
 
+/** The runner's exit code when the code does not compile. */
+export const COMPILE_ERROR_EXIT = 3;
+
 /** With no test line for this long, a run is taken to be compiling. */
 export const COMPILE_TEXT_AFTER_MS = 3000;
 
@@ -12,11 +15,14 @@ export const COMPILE_TEXT_AFTER_MS = 3000;
 export type StatusResult =
   | { kind: 'tests'; passed: number; total: number; failed: number }
   | { kind: 'runFailed'; error: string }
-  | { kind: 'scratch'; ok: boolean; durationMs: number };
+  /** `typing`: a run while typing whose code does not compile yet. */
+  | { kind: 'scratch'; ok: boolean; durationMs: number; typing?: boolean };
 
 export interface StatusState {
   /** The locator's reason while there is no usable AL Runner. */
   runnerMissing?: string;
+  /** A note about the runner that was found, for the tooltip. */
+  runnerNote?: string;
   /** The run that is on: test lines so far, 3 s passed with none, Stop pressed. */
   run?: { done: number; compiling: boolean; stopping: boolean };
   result?: StatusResult;
@@ -35,7 +41,10 @@ export function statusText(state: StatusState): string {
   }
   if (!result) { return '$(beaker) ALchemist'; }
   if (result.kind === 'runFailed') { return '$(error) Run failed'; }
-  if (result.kind === 'scratch') { return result.ok ? `$(check) Scratch ${result.durationMs} ms` : '$(warning) Scratch failed'; }
+  if (result.kind === 'scratch') {
+    if (result.typing) { return '$(edit) Scratch does not compile yet'; }
+    return result.ok ? `$(check) Scratch ${result.durationMs} ms` : '$(warning) Scratch failed';
+  }
   const counts = `$(${result.failed > 0 ? 'error' : 'check'}) ${result.passed}/${result.total}`;
   return state.focus ? `${counts} $(eye) ${state.focus}` : counts;
 }
@@ -89,6 +98,9 @@ export class StatusBarManager {
     this.item.show();
   }
 
+  /** The text of the item. */
+  get text(): string { return this.item.text; }
+
   /** Whether a run is on. */
   get running(): boolean {
     return this.state.run !== undefined;
@@ -97,6 +109,12 @@ export class StatusBarManager {
   /** No usable AL Runner: `reason` is the locator's message. Undefined when one was found. */
   setRunnerMissing(reason: string | undefined): void {
     this.state.runnerMissing = reason;
+    this.render();
+  }
+
+  /** A note about the runner found, shown as the last line of the tooltip. Undefined removes it. */
+  setRunnerNote(note: string | undefined): void {
+    this.state.runnerNote = note;
     this.render();
   }
 
@@ -134,10 +152,13 @@ export class StatusBarManager {
     this.render();
   }
 
-  /** One result: of a scratch run, or of one app of a test run. */
-  setResult(result: ExecutionResult): void {
+  /** One result: of a scratch run (`typed`: it ran while typing), or of one app of a test run. */
+  setResult(result: ExecutionResult, typed = false): void {
     if (result.mode !== 'test') {
-      this.state.result = { kind: 'scratch', ok: result.exitCode === 0, durationMs: result.durationMs };
+      this.state.result = {
+        kind: 'scratch', ok: result.exitCode === 0, durationMs: result.durationMs,
+        ...(typed && result.exitCode === COMPILE_ERROR_EXIT && { typing: true }),
+      };
     } else {
       const t = this.totals;
       const lines = result.testEvents;
@@ -178,7 +199,8 @@ export class StatusBarManager {
       && (result?.kind === 'runFailed' || (result?.kind === 'tests' && result.failed > 0));
     this.item.text = statusText(this.state);
     this.item.backgroundColor = failed ? new vscode.ThemeColor('statusBarItem.errorBackground') : undefined;
-    this.item.tooltip = this.tooltip();
+    const note = runnerMissing === undefined && this.state.runnerNote;
+    this.item.tooltip = note ? `${this.tooltip()}\n${note}` : this.tooltip();
   }
 
   private tooltip(): string {
@@ -188,6 +210,7 @@ export class StatusBarManager {
     if (run) { return `ALchemist: running ${this.mode === 'test' ? 'tests' : 'a scratch file'}`; }
     if (!result) { return 'ALchemist: ready'; }
     if (result.kind === 'runFailed') { return result.error; }
+    if (result.kind === 'scratch' && result.typing) { return 'ALchemist: the scratch file does not compile yet'; }
     if (result.kind === 'scratch') { return `ALchemist: scratch run, ${result.durationMs} ms`; }
     const counts = `ALchemist: ${result.passed} of ${result.total} passed, ${result.failed} failed`;
     return focus ? `${counts}\nInline values: ${focus}` : counts;

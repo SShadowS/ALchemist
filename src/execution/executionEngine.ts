@@ -6,12 +6,16 @@ export interface RunTestsRequest {
   captureValues?: boolean;
   iterationTracking?: boolean;
   coverage?: boolean;
+  /** Also what each test ran, for "which tests cover this". */
+  perTestCoverage?: boolean;
   /** Tests to leave out, as `Codeunit<id>.<method>`. */
   excludeTestsExact?: string[];
   /** Run only the selected tests, not the rest of their codeunits. */
   runSelectedOnly?: boolean;
   /** Run only the test codeunits a change since the last such run can affect. Not with a selection. */
   affectedOnly?: boolean;
+  /** Stub what the tests call and the apps do not declare yet, so the tests run. */
+  tdd?: boolean;
 }
 
 export interface ExecuteScratchRequest {

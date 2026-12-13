@@ -10,7 +10,7 @@ Planned as 1.0.0. ALchemist now runs on AL Runner 3 (the Rust rewrite) and nothi
 - `alchemist.dotnetPath` is gone. AL Runner 3 needs no .NET SDK.
 - A dependency you only have as a compiled `.app` without source cannot be run against. AL Runner 3 compiles dependencies from source.
 - The precision/fallback tier in the status bar is gone, with the tree-sitter index behind it. AL Runner now decides which tests a change affects.
-- Settings, six instead of thirteen:
+- Settings, seven instead of thirteen:
   - `alchemist.runOnSave` is now `affected`, `all` or `off` (default `affected`) and replaces the old on/off `runOnSave` and `testRunOnSave`. An old `false` still reads as `off`; an old `testRunOnSave` value is not read, so set `runOnSave` again if you used `all`.
   - `alchemist.showInlineValues` replaces `showCapturedValues` and `showInlineMessages`. It covers values, `Message()` output and the marks of failed tests.
   - `alchemist.showScratchCoverage` replaces `showGutterCoverage` and `dimUncoveredLines`. It covers the gutter marks and the dimmed lines of scratch files.
@@ -27,7 +27,10 @@ Planned as 1.0.0. ALchemist now runs on AL Runner 3 (the Rust rewrite) and nothi
 - `alchemist.showIterationStepper`, `alchemist.iterationFlashDuration` and `alchemist.iterationHoverDetail` are gone. The lens is always there, and a changed value is highlighted for 600 ms.
 
 ### Added
-- A scratch file runs while you type, 0.4 seconds after the last keystroke, without a save. A newer run stops the one that is running. Code that does not compile leaves the last values in place, dimmed. `alchemist.scratchRunOnType` turns it off.
+- A scratch file runs while you type, 0.4 seconds after the last keystroke, without a save. A newer run stops the one that is running. Code that does not compile leaves the last values in place, dimmed. `alchemist.scratchRunOnType` turns it off. While you type, code that does not compile shows `Scratch does not compile yet` in the status bar; `Scratch failed` is for a save and for code that fails when it runs.
+- TDD mode (`alchemist.tddMode`, off by default): tests run against stubs for what they call and the app does not declare yet, so a test can fail before its code exists. Test Results lists the stubs under each test that ran one, as the declaration to write. With it on, a misspelled name is a stub too and not a compile error, and switching it makes the next run compile again.
+- Coverage per test: in VS Code 1.96 or newer the Test Coverage view can filter a file's coverage to one test, so you see which tests ran a line.
+- When the runner is newer than the newest one this ALchemist was tested with, the log and the status bar tooltip say so. No dialog. It goes by the version number: a build of `main` that still reports the tested version gets no note.
 - Compile errors of a test run show in the Problems view, on their file and line, with the source `AL Runner`. The next test run empties the list. The status bar shows the first error and the log has them all. A scratch file that does not compile only says so in the log: the runner sends no positions for `execute` yet.
 - Running a test, a codeunit or a selection from the Test Explorer runs only those tests, not the whole app.
 - Saving a file runs the tests the change can affect (`runOnSave: affected`). When nothing is affected, the last results stay on screen and the log says how many tests were left alone.
@@ -79,6 +82,7 @@ Planned as 1.0.0. ALchemist now runs on AL Runner 3 (the Rust rewrite) and nothi
 - Error messages say "AL Runner", not "AL.Runner".
 
 ### Fixed
+- The Test Coverage view shows the covered and uncovered statements of a test run. It showed only the per-file percentages.
 - A test is found however many comments, attributes and blank lines stand between `[Test]` and its `procedure`. It used to be lost when the procedure was more than 3 lines below.
 - `Delete Scratch File` and `Move Scratch File to Workspace...` also remove the `app.json` an older version wrote next to the scratch file, so the folder goes too.
 - Every failed test gets its red mark and message, not only the last one. A failure the runner gives no position for is marked on the test's `procedure` line.
@@ -94,7 +98,7 @@ Planned as 1.0.0. ALchemist now runs on AL Runner 3 (the Rust rewrite) and nothi
 ### Known limits
 - `Message()` output on test runs and scratch files that run against an app need a runner newer than the published 3.0.0-alpha.16 (aldevtools/BusinessCentral.AL.Runner#9984 and #9987, both on `main`).
 - A failed test is not marked at its source line, and stack frames are text (aldevtools/BusinessCentral.AL.Runner#9985).
-- AL Runner 3 is in alpha. Its protocol refuses fields it does not know, so a runner newer than the one tested here can break a run until ALchemist catches up.
+- AL Runner 3 is in alpha. Its protocol refuses fields it does not know, so a runner newer than the one tested here can break a run until ALchemist catches up. The status bar tooltip says when you run such a runner.
 
 ## 0.6.1 (2026-09-08)
 

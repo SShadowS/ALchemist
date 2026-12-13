@@ -36,6 +36,8 @@ export class ServerExecutionEngine implements ExecutionEngine {
     if (req.iterationTracking) { payload.iterationTracking = true; }
     // The full table, not "hit": the Test Explorer's coverage needs the statements that did not run.
     if (req.coverage) { payload.coverage = true; }
+    if (req.perTestCoverage) { payload.perTestCoverage = true; }
+    if (req.tdd) { payload.tdd = true; }
     if (req.affectedOnly) {
       payload.affectedOnly = true;
     } else if (req.excludeTestsExact?.length) {
@@ -99,6 +101,7 @@ export class ServerExecutionEngine implements ExecutionEngine {
       },
       coverage: lineCoverage(Array.isArray(response.coverage) ? response.coverage : undefined),
       coverageV2: Array.isArray(response.coverage) ? (response.coverage as FileCoverage[]) : undefined,
+      ...(Array.isArray(response.perTestCoverage) && { perTestCoverage: response.perTestCoverage }),
       exitCode: response.exitCode ?? 0,
       durationMs: Date.now() - startTime,
       capturedValues: tests.flatMap(t =>

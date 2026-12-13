@@ -4,7 +4,15 @@ import * as cp from 'child_process';
 
 /** The oldest build ALchemist was verified against. Older alphas refuse requests it sends. */
 export const MIN_AL_RUNNER_VERSION = '3.0.0-alpha.16';
+/** The newest build ALchemist was verified against. The alpha protocol can change after it. */
+export const NEWEST_TESTED_AL_RUNNER_VERSION = '3.0.0-alpha.16';
 export const INSTALL_GUIDE_URL = 'https://aldev.tools/al-runner/';
+
+/** What to say about a runner newer than the newest tested one; undefined for every other. */
+export function untestedNote(version: string | undefined): string | undefined {
+  if (!version || compareSemver(version, NEWEST_TESTED_AL_RUNNER_VERSION) <= 0) { return undefined; }
+  return `AL Runner ${version} is newer than ${NEWEST_TESTED_AL_RUNNER_VERSION}, the newest one this ALchemist was tested with. If runs fail, update ALchemist.`;
+}
 
 /** Negative when a < b, 0 when equal, positive when a > b, by semver precedence (`3.0.0-alpha.9` < `3.0.0-alpha.16` < `3.0.0`). */
 export function compareSemver(a: string, b: string): number {
@@ -52,8 +60,15 @@ export class RunnerLocator {
     private readonly exec: Exec = shellExec,
   ) {}
 
+  private resolvedVersion: string | undefined;
+
   getPath(): string | undefined {
     return this.resolvedPath;
+  }
+
+  /** The version of the runner `locate` found. */
+  getVersion(): string | undefined {
+    return this.resolvedVersion;
   }
 
   /** The runner path. Throws with a message for the user when no v3 runner is found. */
@@ -68,6 +83,7 @@ export class RunnerLocator {
       if (compareSemver(version, MIN_AL_RUNNER_VERSION) < 0) {
         throw new Error(`The configured AL Runner at ${configured} is version ${version}. ${needs}.`);
       }
+      this.resolvedVersion = version;
       return (this.resolvedPath = configured);
     }
 
@@ -76,6 +92,7 @@ export class RunnerLocator {
       const version = await this.versionOf(candidate);
       if (!version) { continue; }
       if (compareSemver(version, MIN_AL_RUNNER_VERSION) >= 0) {
+        this.resolvedVersion = version;
         return (this.resolvedPath = candidate);
       }
       tooOld.push(`${candidate} (${version})`);

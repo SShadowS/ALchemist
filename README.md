@@ -28,7 +28,8 @@ Live execution and inline feedback for AL (Business Central), like [Quokka.js](h
 | **Iteration stepper** | A loop that ran twice or more gets a lens above it: `◀  3 of 10  ▶  Table`. Step with the arrows or `Alt+.` and `Alt+,`. Click the counter to go back to all iterations. While you step, the lines of that loop show the values of one iteration; the rest of the file keeps its values. Hover a line of the loop to see that iteration's values and what they were one iteration before |
 | **Iteration table panel** | A panel listing every iteration with every variable the loop captured |
 | **Inline hit counts** | A line that ran more than once shows `×N` |
-| **Coverage** | Test runs feed VS Code's own coverage view. Scratch runs get gutter dots and dimmed lines for code that did not run |
+| **Coverage** | Test runs feed VS Code's own coverage view. In VS Code 1.96 or newer it can filter a file to one test, so you see which tests ran a line. Scratch runs get gutter dots and dimmed lines for code that did not run |
+| **TDD mode** | With `alchemist.tddMode` on, a test runs against stubs for the procedures it calls and the app does not have yet. Test Results lists each stub as the declaration to write |
 | **Test Explorer** | Tests grouped by app and codeunit, with passed, failed, not run, skipped and timed out as separate states |
 | **Run one test** | Running a test, a codeunit or a selection runs only those tests |
 | **Live test results** | Marks update as each test finishes |
@@ -39,7 +40,7 @@ Live execution and inline feedback for AL (Business Central), like [Quokka.js](h
 ## Prerequisites
 
 - VS Code 1.88.0 or later.
-- AL Runner **3.0.0-alpha.16 or newer** on your PATH, or its path in `alchemist.alRunnerPath`. Get it from <https://aldev.tools/al-runner/>. ALchemist checks `al-runner --version` and tells you which copy it found if it is too old. An AL Runner 2 `dotnet tool` earlier on the PATH is skipped.
+- AL Runner **3.0.0-alpha.16 or newer** on your PATH, or its path in `alchemist.alRunnerPath`. Get it from <https://aldev.tools/al-runner/>. ALchemist checks `al-runner --version` and tells you which copy it found if it is too old. A runner newer than the newest one ALchemist was tested with (3.0.0-alpha.16) runs, with a note in the log and the status bar tooltip. The check goes by the version number, so a build of `main` that still calls itself 3.0.0-alpha.16 gets no note. An AL Runner 2 `dotnet tool` earlier on the PATH is skipped.
 
 ## Installation
 
@@ -74,7 +75,7 @@ codeunit 50000 Scratch
 - `ALchemist: Move Scratch File to Workspace...` writes the file where you pick, removes the scratch copy and opens the new file.
 - `ALchemist: Delete Scratch File` asks first.
 - A scratch file is sent to AL Runner as inline code. Nothing is written next to it.
-- It runs while you type, 0.4 seconds after the last keystroke, and on save. Code that does not compile leaves the last values in place, dimmed.
+- It runs while you type, 0.4 seconds after the last keystroke, and on save. Code that does not compile leaves the last values in place, dimmed, and the status bar says `Scratch does not compile yet`.
 
 ## Debugging
 
@@ -113,6 +114,7 @@ ALchemist starts `al-runner debug --stdio`. Breakpoints, pause, `Step Over`, `St
 | `alchemist.alRunnerPath` | `""` | Path to the AL Runner 3 binary. Empty: the first AL Runner 3 on PATH. |
 | `alchemist.runOnSave` | `"affected"` | What saving an AL file runs. `affected`: the tests the change can affect, in the file's app and the apps that depend on it. `all`: every test of every app. `off`: nothing. A scratch file runs on every save unless this is `off`. An old `false` reads as `off`. |
 | `alchemist.scratchRunOnType` | `true` | Run a scratch file while you type, 0.4 seconds after the last keystroke. A newer run stops the one that is running. |
+| `alchemist.tddMode` | `false` | Run tests against stubs for what they call and the app does not declare yet. A misspelled name then becomes a stub too, not a compile error. Changing it makes the next run compile again (about a minute with Microsoft's apps). |
 | `alchemist.showInlineValues` | `true` | Show values, `Message()` output and the marks of failed tests inline. |
 | `alchemist.showHitCounts` | `true` | Show `×N` after lines that ran more than once. |
 | `alchemist.showScratchCoverage` | `true` | In scratch files, show a gutter mark on each line that ran and dim the lines that did not. |

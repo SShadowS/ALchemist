@@ -105,6 +105,9 @@ export interface TestEvent {
   notRun?: boolean;
   skipped?: boolean;
   flagged?: boolean;
+  /** With `tdd`: the test ran a stub. `generatedStubs` are their declarations. */
+  stubbed?: boolean;
+  generatedStubs?: string[];
   clock?: string;
   durationMs?: number;
   message?: string;
@@ -153,6 +156,12 @@ export interface FileCoverage {
   hitStatements?: number;
   /** AL.Runner >= 2.7.0. Absent on older runners — see MIN_AL_RUNNER_VERSION. */
   statements?: StatementRecord[];
+}
+
+/** What one test ran: only the statements it ran, with its own hits. `test` is `Codeunit<id>.<method>`. */
+export interface TestCoverage {
+  test: string;
+  coverage: FileCoverage[];
 }
 
 export interface Summary {

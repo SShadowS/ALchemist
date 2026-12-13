@@ -60,7 +60,7 @@ function createMockTestController(id, label) {
         kind,
         runHandler,
         isDefault,
-        loadDetailedCoverage: undefined,
+        // No loadDetailedCoverage key: VS Code's profile has none until it is assigned.
       };
       controller.__runProfiles.push(profile);
       // __lastRunProfile predates the Debug profile (T8) and existing

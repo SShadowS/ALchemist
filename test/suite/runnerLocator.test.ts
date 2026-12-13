@@ -1,5 +1,5 @@
 import * as assert from 'assert';
-import { compareSemver, parseRunnerVersion, RunnerLocator, MIN_AL_RUNNER_VERSION } from '../../src/runner/runnerLocator';
+import { compareSemver, parseRunnerVersion, RunnerLocator, MIN_AL_RUNNER_VERSION, NEWEST_TESTED_AL_RUNNER_VERSION, untestedNote } from '../../src/runner/runnerLocator';
 
 const V3 = 'al-runner 3.0.0-alpha.16 (ac03f7325)\n';
 const V2 = 'al-runner v2.12.0\n';
@@ -28,6 +28,14 @@ suite('AL Runner version gate', () => {
     assert.ok(compareSemver('3.0.0', MIN_AL_RUNNER_VERSION) > 0);
     assert.ok(compareSemver('3.0.1-alpha.1', MIN_AL_RUNNER_VERSION) > 0);
     assert.ok(compareSemver('2.12.0', MIN_AL_RUNNER_VERSION) < 0);
+  });
+
+  test('a runner newer than the newest tested one gets a note that names both versions', () => {
+    assert.strictEqual(untestedNote(NEWEST_TESTED_AL_RUNNER_VERSION), undefined);
+    assert.strictEqual(untestedNote(undefined), undefined);
+    const note = untestedNote('3.0.0-alpha.17');
+    assert.ok(note?.includes('3.0.0-alpha.17') && note.includes(NEWEST_TESTED_AL_RUNNER_VERSION), note);
+    assert.ok(untestedNote('3.0.0'));
   });
 
   test('compareSemver orders by major, then minor, then patch', () => {
@@ -69,6 +77,14 @@ suite('RunnerLocator', () => {
     assert.strictEqual(await locator.locate(), 'C:/mine/al-runner.exe');
     assert.ok(!calls.some(c => /^(where|which) /.test(c)));
     assert.strictEqual(locator.getPath(), 'C:/mine/al-runner.exe');
+    assert.strictEqual(locator.getVersion(), '3.0.0-alpha.16');
+  });
+
+  test('the version is that of the runner found on PATH, not of a skipped v2', async () => {
+    const { exec } = fakeExec(['C:/old/al-runner.exe', 'C:/new/al-runner.exe'], { 'C:/old/al-runner.exe': V2, 'C:/new/al-runner.exe': 'al-runner 3.0.0-alpha.17\n' });
+    const locator = new RunnerLocator(() => '', exec);
+    await locator.locate();
+    assert.strictEqual(locator.getVersion(), '3.0.0-alpha.17');
   });
 
   test('a configured v2 path is an error that names the version found', async () => {

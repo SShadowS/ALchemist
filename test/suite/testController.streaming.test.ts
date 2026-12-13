@@ -351,6 +351,39 @@ suite('TestController streaming (v2)', () => {
     assert.ok(/flagged/i.test(run.outputCalls[0].output));
   });
 
+  test('a test that ran against stubs lists them, whatever its outcome', async () => {
+    const stub = 'Calc: procedure "Multiply"(Arg1: Integer, Arg2: Integer): Integer';
+    for (const status of ['pass', 'fail'] as const) {
+      const run = await runOne({
+        type: 'test', codeunit: 50100, method: 'ComputeDoubles', name: 'Codeunit50100.ComputeDoubles',
+        status, stubbed: true, generatedStubs: [stub],
+      });
+      assert.strictEqual(run.outputCalls.length, 1, status);
+      assert.strictEqual(run.outputCalls[0].output, `Ran against a stub, it does not exist yet:\r\n  ${stub}\r\n`);
+      assert.strictEqual(run.outputCalls[0].item.label, 'ComputeDoubles');
+    }
+    const two = await runOne({
+      type: 'test', codeunit: 50100, method: 'ComputeDoubles', name: 'Codeunit50100.ComputeDoubles',
+      status: 'fail', stubbed: true, generatedStubs: [stub, 'Calc: procedure "Divide"(): Integer'],
+    });
+    assert.strictEqual(two.outputCalls[0].output, `Ran against stubs, they do not exist yet:\r\n  ${stub}\r\n  Calc: procedure "Divide"(): Integer\r\n`);
+  });
+
+  test('TDD mode is asked for on every request while it is on, and never otherwise', async () => {
+    let on = true;
+    const engine = new StubEngine();
+    const model = new WorkspaceModel([path.join(FIX, 'multi-app')]);
+    await model.scan();
+    const controller = new AlchemistTestController(() => engine, model, {}, { tdd: () => on });
+    await controller.refreshTestsFromModel(model);
+    const run = () => triggerRun((controller as any).controller, new vscode.TestRunRequest(), new vscode.CancellationTokenSource().token);
+    await run();
+    assert.strictEqual(engine.lastReq!.tdd, true);
+    on = false;
+    await run();
+    assert.ok(!('tdd' in engine.lastReq!));
+  });
+
   test('an unflagged pass writes no output', async () => {
     const run = await runOne({ type: 'test', codeunit: 50100, method: 'ComputeDoubles', name: 'x', status: 'pass' });
     assert.strictEqual(run.outputCalls.length, 0);
@@ -453,6 +486,39 @@ suite('TestController streaming (v2)', () => {
     assert.strictEqual((details[1].location as vscode.Range).start.line, 5);
     assert.strictEqual(details[0].executed, 2);
     assert.strictEqual(details[1].executed, 0);
+  });
+
+  test('per-test coverage: a file names the tests that ran it, and each test loads only its own statements', async () => {
+    const st = (id: number, line: number, hits: number) => ({ id, scope: 'S', line, column: 1, hits });
+    const cov: ProtoFileCoverage[] = [{ file: 'src/A.al', lines: [], statements: [st(0, 5, 2), st(1, 6, 0), st(2, 7, 1)] }];
+    const event: TestEvent = { type: 'test', codeunit: 50100, method: 'ComputeDoubles', name: 'Codeunit50100.ComputeDoubles', status: 'pass' };
+    const perTestCoverage = [
+      { test: 'Codeunit50100.ComputeDoubles', coverage: [{ file: 'src/A.al', lines: [], statements: [st(0, 5, 2)] }] },
+      // A test the tree does not know: dropped.
+      { test: 'Codeunit1.Gone', coverage: [{ file: 'src/A.al', lines: [], statements: [st(2, 7, 1)] }] },
+    ];
+    const engine = new StubEngine([[], [event]], [makeEmpty(), makeEmpty({ coverageV2: cov, perTestCoverage })]);
+    const { mockController } = await makeController(engine);
+    const token = new vscode.CancellationTokenSource().token;
+    const run = await triggerRun(mockController, new vscode.TestRunRequest(), token);
+
+    assert.strictEqual(engine.lastReq!.perTestCoverage, true, 'every run asks for it');
+    const [fc] = run.coverageCalls;
+    assert.deepStrictEqual(fc.includesTests.map((i: vscode.TestItem) => i.label), ['ComputeDoubles']);
+
+    const load = mockController.__lastRunProfile.loadDetailedCoverageForTest;
+    const details = await load(run, fc, fc.includesTests[0], token);
+    assert.deepStrictEqual(details.map((d: any) => [d.location.start.line, d.executed]), [[4, 2]]);
+    assert.deepStrictEqual(await load(run, fc, { id: 'other' }, token), [], 'a test that did not run the file');
+    assert.strictEqual((await mockController.__lastRunProfile.loadDetailedCoverage(run, fc, token)).length, 3, 'the whole run still has every statement');
+  });
+
+  test('a run with no per-test coverage names no tests on its files', async () => {
+    const cov: ProtoFileCoverage[] = [{ file: 'src/A.al', lines: [], statements: [{ id: 0, scope: 'S', line: 5, column: 1, hits: 2 }] }];
+    const engine = new StubEngine([[]], [makeEmpty({ coverageV2: cov })]);
+    const { mockController } = await makeController(engine);
+    const run = await triggerRun(mockController, new vscode.TestRunRequest(), new vscode.CancellationTokenSource().token);
+    assert.strictEqual(run.coverageCalls[0].includesTests, undefined);
   });
 
   test('engine returns no coverageV2 → no addCoverage calls', async () => {
@@ -969,6 +1035,22 @@ suite('AlchemistTestController — legacy single-folder sourcePaths (no Workspac
       assert.ok(path.isAbsolute(req.sourcePaths[0]), `expected an absolute path, got ${req.sourcePaths[0]}`);
       assert.ok(!req.sourcePaths[0].endsWith('.al'), 'sourcePaths entry must be a directory, not a file');
       assert.ok(fs.statSync(req.sourcePaths[0]).isDirectory(), `expected an existing directory, got ${req.sourcePaths[0]}`);
+    } finally {
+      (vscode as any).workspace.workspaceFolders = [];
+    }
+  });
+
+  test('the fallback request asks for per-test coverage, and for tdd when it is on', async () => {
+    const wsFolder = path.join(FIX, 'multi-app', 'MainApp');
+    (vscode as any).workspace.workspaceFolders = [{ uri: { fsPath: wsFolder }, name: 'ws', index: 0 }];
+    try {
+      for (const on of [true, false]) {
+        const engine = new StubEngine([[]], [makeEmpty()]);
+        const controller = new AlchemistTestController(() => engine, undefined, {}, { tdd: () => on });
+        await triggerRun((controller as any).controller, new vscode.TestRunRequest(), new vscode.CancellationTokenSource().token);
+        assert.strictEqual(engine.lastReq!.perTestCoverage, true);
+        if (on) { assert.strictEqual(engine.lastReq!.tdd, true); } else { assert.ok(!('tdd' in engine.lastReq!)); }
+      }
     } finally {
       (vscode as any).workspace.workspaceFolders = [];
     }
