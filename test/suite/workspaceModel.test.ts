@@ -1,7 +1,7 @@
 import * as assert from 'assert';
 import * as path from 'path';
 import * as sinon from 'sinon';
-import { findAppJsonRootsIn, bindWorkspaceModelToVsCode, FILE_WATCH_DEBOUNCE_MS } from '../../src/workspace/workspaceModel';
+import { findAppJsonRootsIn, bindWorkspaceModelToVsCode, watchFiles, FILE_WATCH_DEBOUNCE_MS } from '../../src/workspace/workspaceModel';
 import { WorkspaceModel } from '../../src/workspace/workspaceModel';
 
 const FIX = path.resolve(__dirname, '../../../test/fixtures');
@@ -441,13 +441,68 @@ suite('bindWorkspaceModelToVsCode', () => {
       onDidDelete: (h: () => void) => { handlers.delete.push(h); return { dispose: () => {} }; },
       dispose: sinon.spy(),
     };
+    const folderHandlers: (() => void)[] = [];
+    const foldersSub = { dispose: sinon.spy() };
     const api = {
       workspace: {
         createFileSystemWatcher: sinon.stub().returns(watcher),
+        workspaceFolders: undefined as { uri: { fsPath: string } }[] | undefined,
+        onDidChangeWorkspaceFolders: (h: () => void) => { folderHandlers.push(h); return foldersSub; },
       },
     };
-    return { api, watcher, handlers };
+    return { api, watcher, handlers, folderHandlers, foldersSub };
   }
+
+  test('a folder added to or removed from the workspace: its apps come and go, and the listeners hear it', async () => {
+    clock.restore();
+    const os = require('os');
+    const fsp = require('fs');
+    const tmp = fsp.mkdtempSync(path.join(os.tmpdir(), 'alchemist-bind-test-'));
+    try {
+      for (const name of ['A', 'B']) {
+        fsp.mkdirSync(path.join(tmp, name), { recursive: true });
+        fsp.writeFileSync(path.join(tmp, name, 'app.json'),
+          JSON.stringify({ id: name.toLowerCase(), name, publisher: 'p', version: '1.0.0.0' }));
+      }
+      const model = new WorkspaceModel([path.join(tmp, 'A')]);
+      await model.scan();
+      let changes = 0;
+      model.onDidChange(() => { changes++; });
+      const { api, folderHandlers, foldersSub } = makeMockVsCodeApi();
+      const binding = bindWorkspaceModelToVsCode(model, api as any);
+      const names = () => model.getApps().map(a => a.name).sort();
+
+      api.workspace.workspaceFolders = ['A', 'B'].map(n => ({ uri: { fsPath: path.join(tmp, n) } }));
+      folderHandlers[0]();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepStrictEqual(names(), ['A', 'B']);
+      assert.strictEqual(changes, 1);
+
+      api.workspace.workspaceFolders = [{ uri: { fsPath: path.join(tmp, 'B') } }];
+      folderHandlers[0]();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepStrictEqual(names(), ['B']);
+      assert.strictEqual(changes, 2);
+
+      binding.dispose();
+      assert.ok(foldersSub.dispose.calledOnce);
+    } finally {
+      fsp.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('watchFiles watches its glob and calls back on a created, a changed and a deleted file, until disposed', () => {
+    const { api, watcher, handlers } = makeMockVsCodeApi();
+    let events = 0;
+    const watch = watchFiles(api as any, '**/*.al', () => { events++; });
+    assert.deepStrictEqual(api.workspace.createFileSystemWatcher.firstCall.args, ['**/*.al']);
+    handlers.create[0]();
+    handlers.change[0]();
+    handlers.delete[0]();
+    assert.strictEqual(events, 3);
+    watch.dispose();
+    assert.ok(watcher.dispose.calledOnce);
+  });
 
   test('subscribes to all three watcher events', () => {
     const os = require('os');

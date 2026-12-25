@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { ExecutionResult } from '../runner/outputParser';
-import { countsLine } from '../runner/testOutcome';
+import { countsLine, timingsLine } from '../runner/testOutcome';
 
 export class AlchemistOutputChannel {
   private readonly channel: vscode.OutputChannel;
@@ -23,6 +23,11 @@ export class AlchemistOutputChannel {
     const modeLabel = result.mode === 'scratch' ? 'scratch' : 'test';
     this.channel.appendLine(`  \u25B6 ${fileName} (${modeLabel})`);
     this.channel.appendLine(`  \u23F1 ${result.durationMs}ms`);
+    // The runner's own split of the time, of a test run.
+    const timings = result.mode === 'test' ? timingsLine(result.timings) : undefined;
+    if (timings) { this.channel.appendLine(`  ${timings}`); }
+    // What Run Again with Same Seed sends back.
+    if (result.seed !== undefined) { this.channel.appendLine(`  Seed ${result.seed}`); }
     this.channel.appendLine('');
 
     if (result.mode === 'test') {
@@ -36,6 +41,31 @@ export class AlchemistOutputChannel {
       this.channel.appendLine('  Errors:');
       for (const err of result.stderrOutput) {
         this.channel.appendLine(`    ${err}`);
+      }
+      this.channel.appendLine('');
+    }
+
+    // Why an app ran no test, for one.
+    if (result.warnings?.length) {
+      this.channel.appendLine('  Warnings:');
+      for (const warning of result.warnings) {
+        this.channel.appendLine(`    ${warning}`);
+      }
+      this.channel.appendLine('');
+    }
+
+    if (result.skippedDependencies?.length) {
+      this.channel.appendLine('  Dependencies left out, so this result is not complete:');
+      for (const d of result.skippedDependencies) {
+        this.channel.appendLine(`    ${d.name} ${d.version} (${d.publisher}): ${d.reason}`);
+      }
+      this.channel.appendLine('');
+    }
+
+    if (result.orderHints?.length) {
+      this.channel.appendLine('  Order hints:');
+      for (const h of result.orderHints) {
+        this.channel.appendLine(`    ${h.name}: ${h.orderHint}`);
       }
       this.channel.appendLine('');
     }

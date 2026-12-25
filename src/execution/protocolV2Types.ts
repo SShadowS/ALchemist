@@ -41,6 +41,8 @@ export interface CapturedValue {
   variableName: string;
   value: unknown;       // schema permits any JSON
   statementId: number;
+  /** Its place in the test, in one series with the record events. */
+  seq?: number;
   /** The file of its statement, absolute (AL Runner #9986). */
   file?: string;
   line?: number;
@@ -51,6 +53,11 @@ export interface CapturedValue {
   /** #2043 upstream: non-null when the value could not be read/rendered;
    * value is null and MUST NOT be shown as a genuine null. */
   captureError?: string;
+  /** The field a field assignment assigned and the value it got (capability `capturedAssignedField`, AL Runner PR 10790). */
+  field?: { id: number; name: string };
+  fieldValue?: unknown;
+  /** Set when the field's value could not be read (Blob, Media); `fieldValue` is null then. */
+  fieldCaptureError?: string;
 }
 
 /** #2056 upstream `execute` wire: one loop instance. Ids are integers unique per response. */
@@ -88,7 +95,81 @@ export interface UpstreamMessage {
   column?: number;
 }
 
-export interface TestEvent {
+/** A table, or a field of one. */
+export interface RecordNamed { id: number; name: string }
+
+/** What every record event has: its place in the test (`seq` is shared with the captures) and, with a source, in the code. */
+interface RecordEventBase {
+  seq: number;
+  /** Absolute, forward slashes. The test runner's own events have none. */
+  file?: string;
+  line?: number;
+  column?: number;
+  scopeName?: string;
+  /** The record variable. A load in a compound `until` condition has none. */
+  variableName?: string;
+  statementId?: number;
+  loop?: number;
+  iteration?: number;
+  /** A row of the test runner, or a read the platform did behind a statement. */
+  inDependency?: boolean;
+}
+
+interface RecordRowEvent extends RecordEventBase {
+  table: RecordNamed;
+  temporary: boolean;
+  /** The primary key of the row. A Next that finds nothing has none. */
+  key?: (RecordNamed & { value: unknown })[];
+}
+
+export type RecordWriteOperation = 'insert' | 'modify' | 'delete' | 'rename' | 'modifyAll' | 'deleteAll' | 'truncate';
+
+/** One write to a table (capability `recordWrites`). */
+export interface RecordWrite extends RecordRowEvent {
+  kind: 'write';
+  operation: RecordWriteOperation;
+  ok: boolean;
+  runTrigger: boolean;
+  /** The fields the write changed. An insert has no `before`. */
+  fields?: (RecordNamed & { before?: unknown; after?: unknown })[];
+  /** How many rows a modifyAll, deleteAll or truncate wrote; such a write has no `key`. */
+  rows?: number;
+  errorDeferred?: boolean;
+  byPlatform?: boolean;
+  /** Not every field or row of the write is in the event. */
+  incomplete?: boolean;
+  captureError?: string;
+}
+
+/** One row read into a record variable (capability `recordLoads`). No field values; on a failed Get `key` is the key asked for. */
+export interface RecordLoad extends RecordRowEvent {
+  kind: 'load';
+  operation: 'load';
+  found: boolean;
+}
+
+/** The end of a transaction (capability `recordTransactionEnds`). */
+export interface RecordTransactionEnd extends RecordEventBase {
+  kind: 'transactionEnd';
+  operation: 'commit' | 'rollback';
+  /** What ended it: statement, assertError, guardedRun, ... */
+  by?: string;
+  /** On a rollback: the `seq` of each write it took back. */
+  undone?: number[];
+  undoneIncomplete?: boolean;
+}
+
+export type RecordEvent = RecordWrite | RecordLoad | RecordTransactionEnd;
+
+/** The record events of one test, in the order they ran, and what the runner cut. Sent on a request with `recordEvents`. */
+export interface TestRecordEvents {
+  recordEvents?: RecordEvent[];
+  recordEventsTruncated?: boolean;
+  recordLoadsTruncated?: boolean;
+  transactionEndsTruncated?: boolean;
+}
+
+export interface TestEvent extends TestRecordEvents {
   type: 'test';
   /** `Codeunit<id>.<method>`. Not the Test Explorer label. */
   name: string;
@@ -156,6 +237,21 @@ export interface TestCoverage {
   coverage: FileCoverage[];
 }
 
+/** A dependency the runner left out of a run, with its reason. */
+export interface SkippedDependency {
+  id?: string;
+  name: string;
+  publisher: string;
+  version: string;
+  reason: string;
+}
+
+/** The runner's note on a test whose result depends on the test order. `name` is `Codeunit<id>.<method>`. */
+export interface OrderHint {
+  name: string;
+  orderHint: string;
+}
+
 export interface Summary {
   type: 'summary';
   exitCode: number;
@@ -164,10 +260,20 @@ export interface Summary {
   errors: number;
   total: number;
   cached?: boolean;
+  /** The compile reused what the last one built. */
+  incremental?: boolean;
+  /** Where the time went, in ms per phase, with `workspaceCache` saying how the workspace was compiled. */
+  timings?: { [part: string]: unknown };
+  wallSeconds?: number;
+  /** The seed of the run, and where it came from. */
+  seed?: number;
+  seedSource?: string;
   cancelled?: boolean;
   changedFiles?: string[];
   compilationErrors?: { file: string; errors: string[] }[];
   coverage?: FileCoverage[];
+  skippedDependencies?: SkippedDependency[];
+  orderHints?: OrderHint[];
   /** Tolerated forward-compat fields. */
   [extra: string]: unknown;
 }

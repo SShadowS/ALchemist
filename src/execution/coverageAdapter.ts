@@ -58,13 +58,14 @@ export interface TestItemCoverage {
  * - Per-statement details are stored in a module-private `WeakMap`
  *   (`detailsByFc`) and retrieved via `getDetails(fc)`. This avoids the
  *   previous runtime-property cast and keeps the adapter API typed.
+ * - A file listed more than once becomes one entry: see `mergeFiles`.
  * - `statements` is optional (absent on AL.Runner < 2.7.0). When absent,
  *   `getDetails` returns an empty array — there is no fallback to
  *   `lines[]`-derived details; the file still reports summary coverage via
  *   `totalStatements`/`hitStatements`, but with no per-statement detail.
  */
 export function toVsCodeCoverage(input: FileCoverage[], perTest: TestItemCoverage[] = []): vscode.FileCoverage[] {
-  return input.map(fc => {
+  return mergeFiles(input).map(fc => {
     // The tests that ran a statement of this file. VS Code older than 1.96 ignores them.
     const tests = perTest
       .map(t => ({ item: t.item, statements: t.coverage.find(c => c.file === fc.file)?.statements ?? [] }))
@@ -83,6 +84,28 @@ export function toVsCodeCoverage(input: FileCoverage[], perTest: TestItemCoverag
     detailsByFc.set(fileCoverage, toDetails(fc.statements ?? []));
     detailsByTest.set(fileCoverage, new Map(tests.map(t => [t.item.id, toDetails(t.statements)])));
     return fileCoverage;
+  });
+}
+
+/**
+ * One entry per file. A file that several apps' results list (a dependency of each) gets the hits of all of them:
+ * VS Code keeps one FileCoverage per file and run, so a second one would replace the first.
+ */
+function mergeFiles(input: FileCoverage[]): FileCoverage[] {
+  const byFile = new Map<string, FileCoverage[]>();
+  for (const fc of input) { byFile.set(fc.file, [...(byFile.get(fc.file) ?? []), fc]); }
+  return [...byFile.values()].map(group => {
+    if (group.length === 1) { return group[0]; }
+    // By position: the same text was compiled each time, but nothing says its statement ids are the same.
+    const statements = new Map<string, StatementRecord>();
+    for (const s of group.flatMap(fc => fc.statements ?? [])) {
+      const key = `${s.line}:${s.column}`;
+      const seen = statements.get(key);
+      statements.set(key, seen ? { ...seen, hits: seen.hits + s.hits } : s);
+    }
+    if (statements.size > 0) { return { file: group[0].file, statements: [...statements.values()] }; }
+    // Counts only, from a runner without statement tables: the higher ones.
+    return group.reduce((a, b) => ((b.hitStatements ?? 0) > (a.hitStatements ?? 0) ? b : a));
   });
 }
 

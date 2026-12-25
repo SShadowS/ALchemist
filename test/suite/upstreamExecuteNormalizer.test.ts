@@ -3,6 +3,7 @@ import {
   normalizeExecuteResponse,
   adaptUpstreamLoop,
   toDisplayValue,
+  recordEventsOf,
 } from '../../src/execution/upstreamExecuteNormalizer';
 import { UpstreamLoop, UpstreamMessage, CapturedValue } from '../../src/execution/protocolV2Types';
 
@@ -49,6 +50,16 @@ suite('upstreamExecuteNormalizer', () => {
       assert.deepStrictEqual(data.steps[1].capturedValues.map((c) => [c.variableName, c.value]), [['i', '2']]);
       // the other loop's and the untagged record never leak in
       assert.ok(!data.steps.some((s) => s.capturedValues.some((c) => c.value === '9' || c.value === '99')));
+    });
+
+    test('a field assignment is a column of its own: the field and the value it got', () => {
+      const caps = [
+        cap({ variableName: 'L', value: 'H1, 1', field: { id: 3, name: 'Amount' }, fieldValue: 10.0, loop: 0, iteration: 1 }),
+        cap({ variableName: 'L', value: 'H1, 1', loop: 0, iteration: 1 }),
+      ];
+      const l = loop({ id: 0, iterations: [{ index: 1, statements: [1], lines: [7] }] });
+      assert.deepStrictEqual(adaptUpstreamLoop(l, caps, []).steps[0].capturedValues.map((c) => [c.variableName, c.value]),
+        [['L.Amount', '10'], ['L', 'H1, 1']]);
     });
 
     test('keeps scopeName and statementId so a callee local is distinguishable', () => {
@@ -172,9 +183,89 @@ suite('upstreamExecuteNormalizer', () => {
       assert.strictEqual(r.iterations[1].steps[0].messages[0], 'B1');
     });
 
+    test('a field assignment of a scratch run shows the field value, not the record key', () => {
+      const r = normalizeExecuteResponse({
+        tests: [{ name: 'X.OnRun', loops: [], capturedValues: [
+          cap({ variableName: 'L', value: 'H1', field: { id: 1, name: 'K' }, fieldValue: 'H1' }),
+          cap({ variableName: 'L', value: 'H1', field: { id: 3, name: 'Amount' }, fieldValue: 20 }),
+          cap({ variableName: 'L', value: 'H1', field: { id: 4, name: 'My Name' }, fieldValue: 'x' }),
+          cap({ variableName: 'L', value: 'H1', field: { id: 5, name: 'Pic' }, fieldCaptureError: 'unreadable' }),
+          cap({ variableName: 'n', value: null, captureError: 'boom' }),
+        ] }],
+      });
+      assert.deepStrictEqual(r.capturedValues.map((c) => [c.variableName, c.value]), [
+        ['L.K', 'H1'], ['L.Amount', '20'], ['L."My Name"', 'x'], ['L', 'H1'], ['n', '<capture error: boom>'],
+      ]);
+    });
+
+    test('each capture and message is read a fixed number of times, however many iterations', () => {
+      let reads = 0;
+      const counted = <T extends object>(o: T): T => {
+        const loopId = (o as any).loop;
+        return Object.defineProperty(o, 'loop', { get: () => { reads++; return loopId; }, enumerable: true });
+      };
+      const n = 300;
+      const iterations = Array.from({ length: n }, (_, i) => ({ index: i + 1, statements: [1], lines: [5] }));
+      const caps = iterations.map((it) => counted(cap({ variableName: 'i', value: it.index, loop: 0, iteration: it.index })));
+      const msgs = iterations.map((it) => counted({ text: `M${it.index}`, loop: 0, iteration: it.index }));
+      const r = normalizeExecuteResponse({ tests: [{ name: 'X.OnRun', loops: [loop({ id: 0, iterations })], capturedValues: caps }], messages: msgs });
+      assert.deepStrictEqual(r.iterations[0].steps[n - 1].capturedValues.map((c) => c.value), [String(n)]);
+      assert.deepStrictEqual(r.iterations[0].steps[n - 1].messages, [`M${n}`]);
+      assert.ok(reads <= 4 * 2 * n, `${reads} reads of the loop tag for ${2 * n} records`);
+    });
+
     test('unresolvedScopes surfaced from upstream tests', () => {
       const r = normalizeExecuteResponse({ tests: [{ name: 'X.OnRun', loops: [], capturedValues: [], unresolvedScopes: ['OnValidate@src/T.al'] }] });
       assert.deepStrictEqual(r.unresolvedScopes, ['OnValidate@src/T.al']);
+    });
+  });
+
+  suite('recordEventsOf', () => {
+    const table = { id: 71001, name: 'Chk Line' };
+    const key = [{ id: 1, name: 'No.', value: 'H1' }];
+    const write = { kind: 'write', operation: 'insert', ok: true, runTrigger: false, seq: 1, table, temporary: false, key, fields: [{ id: 3, name: 'Amount', after: 100 }] };
+    const load = { kind: 'load', operation: 'load', found: true, seq: 2, table, temporary: false, key };
+    const rollback = { kind: 'transactionEnd', operation: 'rollback', by: 'assertError', seq: 3, undone: [1] };
+
+    test('the three kinds are kept as sent, in order', () => {
+      assert.deepStrictEqual(recordEventsOf({ recordEvents: [write, load, rollback] }), { recordEvents: [write, load, rollback] });
+    });
+
+    test('every write operation and both transaction ends are known', () => {
+      const events = [
+        ...['insert', 'modify', 'delete', 'rename', 'modifyAll', 'deleteAll', 'truncate'].map(operation => ({ ...write, operation })),
+        ...['commit', 'rollback'].map(operation => ({ ...rollback, operation })),
+      ];
+      assert.strictEqual(recordEventsOf({ recordEvents: events }).recordEvents!.length, 9);
+    });
+
+    test('an unknown kind, an unknown operation and a non-object are skipped', () => {
+      const events = [
+        { kind: 'lock', operation: 'lock', seq: 0 },
+        write,
+        { ...write, operation: 'upsert' },
+        { ...load, operation: 'peek' },
+        { ...rollback, operation: 'savepoint' },
+        { kind: 'constructor', operation: 'load' },
+        { operation: 'insert' },
+        null,
+        'write',
+        load,
+      ];
+      assert.deepStrictEqual(recordEventsOf({ recordEvents: events }).recordEvents, [write, load]);
+    });
+
+    test('the truncation flags are kept, each on its own', () => {
+      for (const flag of ['recordEventsTruncated', 'recordLoadsTruncated', 'transactionEndsTruncated']) {
+        assert.deepStrictEqual(recordEventsOf({ recordEvents: [], [flag]: true }), { recordEvents: [], [flag]: true });
+      }
+      assert.deepStrictEqual(recordEventsOf({ recordEvents: [], recordEventsTruncated: false }), { recordEvents: [] });
+    });
+
+    test('a test without the array has nothing: the run did not ask or the runner cannot', () => {
+      for (const t of [{}, { recordEvents: null }, { recordEvents: 'x', recordEventsTruncated: true }, null, undefined]) {
+        assert.deepStrictEqual(recordEventsOf(t), {});
+      }
     });
   });
 });

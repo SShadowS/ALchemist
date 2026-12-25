@@ -1,11 +1,14 @@
 import * as cp from 'child_process';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 
-/** Finds an AL Runner v3 binary. ALchemist installs nothing: the user provides the runner. */
+/** Finds an AL Runner v3 binary: the configured one, the downloaded one, or one on PATH. */
 
 /** The oldest build ALchemist was verified against. Older alphas refuse requests it sends. */
-export const MIN_AL_RUNNER_VERSION = '3.0.0-alpha.17';
+export const MIN_AL_RUNNER_VERSION = '3.0.0-alpha.18';
 /** The newest build ALchemist was verified against. The alpha protocol can change after it. */
-export const NEWEST_TESTED_AL_RUNNER_VERSION = '3.0.0-alpha.17';
+export const NEWEST_TESTED_AL_RUNNER_VERSION = '3.0.0-alpha.18';
 export const INSTALL_GUIDE_URL = 'https://aldev.tools/al-runner/';
 
 /** What to say about a runner newer than the newest tested one; undefined for every other. */
@@ -44,20 +47,58 @@ export function parseRunnerVersion(stdout: string): string | undefined {
   return match ? match[1] : undefined;
 }
 
-type Exec = (cmd: string) => Promise<string>;
+type Exec = (file: string, args: string[]) => Promise<string>;
 
-/** stdout of `cmd`, or '' when it fails. */
-const shellExec: Exec = (cmd) => new Promise((resolve) => {
-  cp.exec(cmd, { env: { ...process.env, ALRUNNER_NO_PATH_NOTE: '1' } }, (err, out) => resolve(err ? '' : out));
+/** stdout of `file`, or '' when it fails. No shell, as `serve` is started: a path that passes here starts there. */
+const execFile: Exec = (file, args) => new Promise((resolve) => {
+  try {
+    cp.execFile(file, args, { env: { ...process.env, ALRUNNER_NO_PATH_NOTE: '1' } }, (err, out) => resolve(err ? '' : out));
+  } catch {
+    // Windows throws for a .cmd or .bat: it starts only through a shell.
+    resolve('');
+  }
 });
+
+/**
+ * Every `al-runner` in the folders of `pathVar`, in its order, with each extension of `exts` (`['']` off Windows).
+ * Read from the file system: `where` prints in the console's code page, which loses letters outside ASCII.
+ */
+export function runnersOnPath(pathVar: string, exts: string[]): string[] {
+  const found = new Set<string>();
+  for (const entry of pathVar.split(path.delimiter)) {
+    const dir = entry.trim().replace(/^"(.*)"$/, '$1');
+    if (!dir) { continue; }
+    for (const ext of exts) {
+      const file = path.join(dir, `al-runner${ext}`);
+      // An entry no file can be under (bad characters, no access) holds no runner.
+      try { if (fs.statSync(file).isFile()) { found.add(file); } } catch { /* not there */ }
+    }
+  }
+  return [...found];
+}
+
+/** `downloadDir`, then PATH, then where the runner's install script puts it without adding it to PATH. */
+export function searchPath(downloadDir?: string): string {
+  const scriptDir = process.platform === 'win32'
+    ? path.join(process.env.LOCALAPPDATA ?? path.join(os.homedir(), 'AppData', 'Local'), 'alrunner', 'bin')
+    : path.join(os.homedir(), '.local', 'bin');
+  return [downloadDir, process.env.PATH, scriptDir].filter(Boolean).join(path.delimiter);
+}
+
+/** The runners in the folders of `searchPath`. */
+export const findRunners = (downloadDir?: string) => runnersOnPath(
+  searchPath(downloadDir),
+  process.platform === 'win32' ? (process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD').toLowerCase().split(';').filter(e => e) : [''],
+);
 
 export class RunnerLocator {
   private resolvedPath: string | undefined;
 
-  /** `configuredPath` returns `alchemist.alRunnerPath` or `ALCHEMIST_RUNNER_PATH`, or ''. */
+  /** `configuredPath` returns `alchemist.alRunnerPath` or `ALCHEMIST_RUNNER_PATH`, or ''. `onPath` lists every `al-runner` on PATH, in PATH order. */
   constructor(
     private readonly configuredPath: () => string,
-    private readonly exec: Exec = shellExec,
+    private readonly exec: Exec = execFile,
+    private readonly onPath: () => string[] = findRunners,
   ) {}
 
   private resolvedVersion: string | undefined;
@@ -88,7 +129,8 @@ export class RunnerLocator {
     }
 
     const tooOld: string[] = [];
-    for (const candidate of await this.pathCandidates()) {
+    // Every copy is tried: a v2 dotnet tool may sit before the v3 binary.
+    for (const candidate of this.onPath()) {
       const version = await this.versionOf(candidate);
       if (!version) { continue; }
       if (compareSemver(version, MIN_AL_RUNNER_VERSION) >= 0) {
@@ -104,13 +146,6 @@ export class RunnerLocator {
   }
 
   private async versionOf(runnerPath: string): Promise<string | undefined> {
-    return parseRunnerVersion(await this.exec(`"${runnerPath}" --version`));
-  }
-
-  /** Every `al-runner` on PATH, in PATH order: a v2 dotnet tool may sit before the v3 binary. */
-  private async pathCandidates(): Promise<string[]> {
-    const cmd = process.platform === 'win32' ? 'where' : 'which -a';
-    const out = await this.exec(`${cmd} al-runner`);
-    return out.split(/\r?\n/).map(s => s.trim()).filter(s => s.length > 0);
+    return parseRunnerVersion(await this.exec(runnerPath, ['--version']));
   }
 }

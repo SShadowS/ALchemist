@@ -1,19 +1,23 @@
 // The one status bar item and the menu behind it.
 import * as vscode from 'vscode';
 import { ExecutionResult } from '../runner/outputParser';
-import { classifyTest } from '../runner/testOutcome';
+import { classifyTest, timingsLine } from '../runner/testOutcome';
 
 export type RunMode = 'test' | 'scratch-standalone' | 'scratch-project';
 
 /** The runner's exit code when the code does not compile. */
 export const COMPILE_ERROR_EXIT = 3;
 
+/** The runner's exit code when the selection matched no test, or the apps have none. */
+export const NO_TEST_EXIT = 6;
+
 /** With no test line for this long, a run is taken to be compiling. */
 export const COMPILE_TEXT_AFTER_MS = 3000;
 
 /** What the last run left. Test counts are for the whole run, summed over its apps. */
 export type StatusResult =
-  | { kind: 'tests'; passed: number; total: number; failed: number }
+  /** `leftOut`: how many dependencies the runner left out, so the result is not complete. */
+  | { kind: 'tests'; passed: number; total: number; failed: number; leftOut?: number }
   | { kind: 'runFailed'; error: string }
   /** `typing`: a run while typing whose code does not compile yet. */
   | { kind: 'scratch'; ok: boolean; durationMs: number; typing?: boolean };
@@ -24,8 +28,10 @@ export interface StatusState {
   /** A note about the runner that was found, for the tooltip. */
   runnerNote?: string;
   /** The run that is on: test lines so far, compiling (a compile phase, or 3 s with no test line), Stop pressed. */
-  run?: { done: number; compiling: boolean; stopping: boolean };
+  run?: { done: number; compiling: boolean; stopping: boolean; /** The setup phase takes long: a first run downloads in it. */ preparing?: boolean };
   result?: StatusResult;
+  /** Where the time of the last test result went, as the runner split it. */
+  timings?: string;
   /** The label of the focused test. */
   focus?: string;
 }
@@ -36,7 +42,7 @@ export function statusText(state: StatusState): string {
   if (state.runnerMissing !== undefined) { return '$(warning) AL Runner missing'; }
   if (run?.stopping) { return '$(sync~spin) Stopping after the current test'; }
   if (run) {
-    const what = run.compiling ? 'Compiling, a first run can take a minute' : run.done > 0 ? `${run.done} done` : 'Running';
+    const what = run.preparing ? 'Preparing, a first run can download 520 MB' : run.compiling ?'Compiling, a first run can take a minute' : run.done > 0 ? `${run.done} done` : 'Running';
     return `$(sync~spin) ${what} $(debug-stop)`;
   }
   if (!result) { return '$(beaker) ALchemist'; }
@@ -55,9 +61,10 @@ export interface MenuItem {
 }
 
 /** The actions behind a click on the item. */
-export function menuItems(state: { running: boolean; runnerMissing: boolean; hasResults: boolean; hasProfile: boolean }): MenuItem[] {
+export function menuItems(state: { running: boolean; runnerMissing: boolean; hasResults: boolean; hasProfile: boolean; hasSeed: boolean }): MenuItem[] {
   if (state.runnerMissing) {
     return [
+      { label: 'Download AL Runner', command: 'alchemist.downloadRunner' },
       { label: 'Open Install Guide', command: 'alchemist.openInstallGuide' },
       { label: 'Find AL Runner Again', command: 'alchemist.findRunner' },
     ];
@@ -68,8 +75,10 @@ export function menuItems(state: { running: boolean; runnerMissing: boolean; has
     { label: 'Run All Tests', command: 'alchemist.runAll' },
     { label: 'Profile Test at Cursor', command: 'alchemist.profileTest' },
     ...(state.hasProfile ? [{ label: 'Show Record Operations', command: 'alchemist.showRecordOperations' }] : []),
+    ...(state.hasSeed ? [{ label: 'Run Again with Same Seed', command: 'alchemist.rerunWithSeed' }] : []),
     ...(state.hasResults ? [
       { label: 'Focus Test...', command: 'alchemist.focusTest' },
+      { label: 'Show Record Timeline', command: 'alchemist.showRecordTimeline' },
       { label: 'Clear Results', command: 'alchemist.clearDecorations' },
     ] : []),
     { label: 'Open Scratch File...', command: 'alchemist.openScratchFile' },
@@ -84,12 +93,16 @@ interface RunTotals {
   failed: number;
   /** The first error line of an app whose run failed. */
   error?: string;
+  /** The dependencies the runner left out, each once: several apps of a run can name the same one. */
+  leftOut: Set<string>;
 }
+
+const noTotals = (): RunTotals => ({ passed: 0, total: 0, failed: 0, leftOut: new Set() });
 
 export class StatusBarManager {
   private readonly item: vscode.StatusBarItem;
   private state: StatusState = {};
-  private totals: RunTotals = { passed: 0, total: 0, failed: 0 };
+  private totals = noTotals();
   private mode: RunMode = 'test';
   private compileTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -122,7 +135,7 @@ export class StatusBarManager {
 
   setRunning(mode: RunMode): void {
     this.mode = mode;
-    this.totals = { passed: 0, total: 0, failed: 0 };
+    this.totals = noTotals();
     this.state.run = { done: 0, compiling: false, stopping: false };
     clearTimeout(this.compileTimer);
     this.compileTimer = setTimeout(() => {
@@ -138,14 +151,22 @@ export class StatusBarManager {
     clearTimeout(this.compileTimer);
     this.state.run.done = done;
     this.state.run.compiling = false;
+    this.state.run.preparing = false;
     this.render();
   }
 
-  /** A runner phase started: Compiling shows exactly while it compiles, and the 3 s guess is off. */
+  /** A runner phase started: Compiling shows exactly while it compiles, Preparing once the setup has taken 3 s. */
   setPhase(phase: string): void {
     if (!this.state.run) { return; }
     clearTimeout(this.compileTimer);
     this.state.run.compiling = phase === 'compile';
+    this.state.run.preparing = false;
+    if (phase === 'setup') {
+      this.compileTimer = setTimeout(() => {
+        if (this.state.run) { this.state.run.preparing = true; }
+        this.render();
+      }, COMPILE_TEXT_AFTER_MS);
+    }
     this.render();
   }
 
@@ -172,10 +193,12 @@ export class StatusBarManager {
       };
     } else {
       const t = this.totals;
+      // Not summed: with several apps in one run, the last app's line is enough.
+      this.state.timings = timingsLine(result.timings);
       const lines = result.testEvents;
       const total = result.summary?.total ?? result.tests.length;
-      // No test and a failing exit code: a compile error or a runner error.
-      if (result.exitCode !== 0 && total === 0) {
+      // No test and a failing exit code: a compile error or a runner error. An app with no test is neither.
+      if (result.exitCode !== 0 && result.exitCode !== NO_TEST_EXIT && total === 0) {
         t.error ??= result.stderrOutput[0]?.split(/\r?\n/)[0] || 'The run failed. See the log.';
       }
       t.passed += result.summary?.passed ?? result.tests.filter(x => x.status === 'passed').length;
@@ -184,9 +207,10 @@ export class StatusBarManager {
       t.failed += lines
         ? lines.filter(e => ['failed', 'errored'].includes(classifyTest(e).state)).length
         : result.summary?.failed ?? 0;
+      for (const d of result.skippedDependencies ?? []) { t.leftOut.add(d.id ?? `${d.name} ${d.version} ${d.publisher}`); }
       this.state.result = t.error !== undefined
         ? { kind: 'runFailed', error: t.error }
-        : { kind: 'tests', passed: t.passed, total: t.total, failed: t.failed };
+        : { kind: 'tests', passed: t.passed, total: t.total, failed: t.failed, leftOut: t.leftOut.size };
     }
     this.render();
   }
@@ -200,6 +224,7 @@ export class StatusBarManager {
   /** Clear Results: no result and no focused test. */
   clearResult(): void {
     this.state.result = undefined;
+    this.state.timings = undefined;
     this.state.focus = undefined;
     this.render();
   }
@@ -218,13 +243,16 @@ export class StatusBarManager {
     const { run, result, focus, runnerMissing } = this.state;
     if (runnerMissing !== undefined) { return runnerMissing; }
     if (run?.stopping) { return 'ALchemist: stopping the run'; }
+    if (run?.preparing) { return 'ALchemist: AL Runner prepares the run. The first time it can download about 520 MB of Business Central files. Later runs reuse them.'; }
     if (run) { return `ALchemist: running ${this.mode === 'test' ? 'tests' : 'a scratch file'}`; }
     if (!result) { return 'ALchemist: ready'; }
     if (result.kind === 'runFailed') { return result.error; }
     if (result.kind === 'scratch' && result.typing) { return 'ALchemist: the scratch file does not compile yet'; }
     if (result.kind === 'scratch') { return `ALchemist: scratch run, ${result.durationMs} ms`; }
     const counts = `ALchemist: ${result.passed} of ${result.total} passed, ${result.failed} failed`;
-    return focus ? `${counts}\nInline values: ${focus}` : counts;
+    const leftOut = result.leftOut && `${result.leftOut} ${result.leftOut === 1 ? 'dependency' : 'dependencies'} left out, see the log`;
+    const lines = [counts, leftOut, this.state.timings, focus && `Inline values: ${focus}`];
+    return lines.filter(Boolean).join('\n');
   }
 
   dispose(): void {

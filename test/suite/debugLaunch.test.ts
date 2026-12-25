@@ -196,6 +196,65 @@ suite('AlchemistTestController — Debug profile', () => {
     (vscode as any).workspace.workspaceFolders = [];
   });
 
+  suite('the whole selection', () => {
+    const APP = '11111111-2222-3333-4444-555555555555';
+    const item = (method: string) => ({ id: `test-${APP}-50100-${method}`, label: method });
+    const codeunit = { id: `codeunit-${APP}-50100`, label: 'Sales Tests', children: [item('TestA'), item('TestB'), item('TestC')] };
+
+    /** The configurations of the sessions a Debug request starts. */
+    async function debug(request: unknown, controller = new AlchemistTestController(() => undefined)): Promise<any[]> {
+      (vscode as any).workspace.workspaceFolders = [{ uri: { fsPath: path.resolve('/ws') }, name: 'ws', index: 0 }];
+      (vscode as any).debug.startDebuggingCalls.length = 0;
+      const profiles = (controller as any).controller.__runProfiles as Array<{ kind: number; runHandler: Function }>;
+      await profiles.find(p => p.kind === vscode.TestRunProfileKind.Debug)!.runHandler(request, {});
+      (vscode as any).workspace.workspaceFolders = [];
+      return (vscode as any).debug.startDebuggingCalls.map((c: any) => c.config);
+    }
+
+    test('two selected tests: both are in the filter, and the session says how many', async () => {
+      const [config] = await debug({ include: [item('TestA'), item('TestB')] });
+      assert.deepStrictEqual(config.testFilter, ['Codeunit50100.TestA', 'Codeunit50100.TestB']);
+      assert.strictEqual(config.name, 'ALchemist: Debug 2 tests');
+    });
+
+    test('a codeunit: its tests are the filter, not every test of the app', async () => {
+      const [config] = await debug({ include: [codeunit] });
+      assert.deepStrictEqual(config.testFilter, ['Codeunit50100.TestA', 'Codeunit50100.TestB', 'Codeunit50100.TestC']);
+      assert.strictEqual(config.name, 'ALchemist: Debug Sales Tests');
+    });
+
+    test('an excluded test is left out', async () => {
+      const [config] = await debug({ include: [codeunit], exclude: [item('TestB')] });
+      assert.deepStrictEqual(config.testFilter, ['Codeunit50100.TestA', 'Codeunit50100.TestC']);
+    });
+
+    test('every selected test excluded: no session', async () => {
+      assert.deepStrictEqual(await debug({ include: [item('TestA')], exclude: [codeunit] }), []);
+    });
+
+    test('a codeunit that holds every test of the session\'s apps: no filter', async () => {
+      const model = new WorkspaceModel([path.join(FIX, 'multi-app')]);
+      await model.scan();
+      const controller = new AlchemistTestController(() => undefined, model);
+      await controller.refreshTestsFromModel(model);
+      const codeunits: any[] = [];
+      (controller as any).controller.items.forEach((app: any) => app.children.forEach((cu: any) => codeunits.push(cu)));
+      assert.strictEqual(codeunits.length, 1);
+      const [config] = await debug({ include: codeunits }, controller);
+      assert.ok(!('testFilter' in config));
+    });
+
+    test('nothing selected and one test excluded: every other test', async () => {
+      const model = new WorkspaceModel([path.join(FIX, 'multi-app')]);
+      await model.scan();
+      const controller = new AlchemistTestController(() => undefined, model);
+      await controller.refreshTestsFromModel(model);
+      const zero = [...controller.getTestItemsById().values()].find(i => i.label === 'ComputeZero')!;
+      const [config] = await debug({ include: undefined, exclude: [zero] }, controller);
+      assert.strictEqual(config.testFilter, 'Codeunit50100.ComputeDoubles');
+    });
+  });
+
   test('debug session without a WorkspaceModel falls back to bundleDir alone (no empty sourcePaths)', async () => {
     (vscode as any).workspace.workspaceFolders = [{ uri: { fsPath: path.resolve('/ws') }, name: 'ws', index: 0 }];
     (vscode as any).debug.startDebuggingCalls.length = 0;

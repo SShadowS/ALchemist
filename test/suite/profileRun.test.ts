@@ -2,7 +2,8 @@ import * as assert from 'assert';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { handleProfileResult } from '../../src/extension';
+import * as vscode from 'vscode';
+import { handleProfileResult, profileAtCursor } from '../../src/extension';
 import { openProfiles, resetProfileDir } from '../../src/profile/profileFiles';
 import { ExecutionResult } from '../../src/runner/outputParser';
 
@@ -75,6 +76,61 @@ suite('resetProfileDir', () => {
     const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'alc-prof-')), 'a', 'profiles');
     assert.strictEqual(resetProfileDir(dir), dir);
     assert.ok(fs.statSync(dir).isDirectory());
+  });
+});
+
+suite('profileAtCursor', () => {
+  const FILE = path.resolve('/a/src/T.al');
+  let log: string[];
+  let infos: string[];
+  const original = vscode.window.showInformationMessage;
+  setup(() => {
+    log = [];
+    infos = [];
+    (vscode.window as any).showInformationMessage = (text: string) => { infos.push(text); };
+  });
+  teardown(() => { (vscode.window as any).showInformationMessage = original; });
+
+  /** An editor on FILE with the cursor on line 24; `saves` is what save() answers. */
+  function host(over: { isDirty?: boolean; saves?: boolean; languageId?: string; items?: string[] } = {}) {
+    const document = {
+      uri: { fsPath: FILE }, languageId: over.languageId ?? 'al', isDirty: over.isDirty ?? false,
+      save: async () => { log.push('save'); return over.saves ?? true; },
+    };
+    return {
+      editor: { document, selection: { active: { line: 24 } } } as any,
+      rescan: () => { log.push('rescan'); },
+      testsAt: (file: string, line: number) => { log.push(`testsAt ${path.basename(file)}:${line}`); return (over.items ?? ['A']) as any; },
+      profile: async (items: any) => { log.push(`profile ${items}`); },
+    };
+  }
+
+  test('a dirty file is saved and scanned again before the test is picked', async () => {
+    await profileAtCursor(host({ isDirty: true }));
+    assert.deepStrictEqual(log, ['save', 'rescan', 'testsAt T.al:24', 'profile A']);
+  });
+
+  test('a saved file is neither saved nor scanned again', async () => {
+    await profileAtCursor(host());
+    assert.deepStrictEqual(log, ['testsAt T.al:24', 'profile A']);
+  });
+
+  test('a save that fails profiles nothing', async () => {
+    await profileAtCursor(host({ isDirty: true, saves: false }));
+    assert.deepStrictEqual(log, ['save']);
+  });
+
+  test('no test in the file: a message, no run', async () => {
+    await profileAtCursor(host({ items: [] }));
+    assert.deepStrictEqual(log, ['testsAt T.al:24']);
+    assert.deepStrictEqual(infos, ['Put the cursor in a test, or use Profile Tests in the Test Explorer.']);
+  });
+
+  test('a file that is not AL, or no editor: the message, and nothing is saved', async () => {
+    await profileAtCursor(host({ isDirty: true, languageId: 'json' }));
+    await profileAtCursor({ ...host(), editor: undefined });
+    assert.deepStrictEqual(log, []);
+    assert.strictEqual(infos.length, 2);
   });
 });
 

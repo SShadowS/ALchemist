@@ -4,6 +4,7 @@ import { ExecutionResult, CoverageEntry, CapturedValue } from '../runner/outputP
 import { CoverageModel, FileStatementIndex } from '../execution/coverageModel';
 import { CaptureRecord, IterationData, IterationStep, MessageRecord } from '../iteration/types';
 import { pathsEqual, normalizePath } from '../iteration/iterationViewSync';
+import type { RecordTimelineTest } from '../records/recordTimelinePanel';
 
 /** What one test did the last time it ran, keyed by its test item id. */
 export interface TestBucket {
@@ -20,10 +21,14 @@ export interface TestBucket {
   /** Its Message() calls, with the statement that sent each. */
   messages?: MessageRecord[];
   loops: IterationData[];
+  /** Its record events and captures as the runner sent them, for the record timeline. */
+  records?: RecordTimelineTest;
   /** The app folder the paths of `loops` are relative to. */
   appPath: string;
   /** The statement index of the app result this came from: ids are unique per runner response only. */
   model: CoverageModel;
+  /** Only the statements this test ran, with its own hits. Absent when the runner sent no per-test coverage. */
+  hits?: CoverageModel;
 }
 
 /** The values to show in one file: of the scratch run in its scratch file, of the focused test elsewhere. */
@@ -32,20 +37,27 @@ export interface ValueSource {
   captures: CapturedValue[];
   messages?: MessageRecord[];
   model: CoverageModel;
+  /** The hits of this source alone; without it the counts are those of `model`, every test of the run. */
+  hits?: CoverageModel;
 }
 
-/** A failed test's mark; `line` and `column` are 0-based. */
+/** A failed test's mark; `line` and `column` are 0-based. `testId`: the test whose run the line is of. No `message`: VS Code shows it there. */
 interface FailureMark {
   line: number;
   column: number;
-  message: string;
+  message?: string;
+  testId?: string;
 }
+
+/** The stamp of a run's start, and per file it read with unsaved edits the older stamp its lines there are of. */
+interface RunStamp { at: number; old: Map<string, number> }
 
 interface ScratchRun {
   result: ExecutionResult;
   filePath: string;
   wsPath: string;
   source: ValueSource;
+  run: RunStamp;
 }
 
 /** How long a value that changed since the previous iteration stays highlighted. */
@@ -125,21 +137,47 @@ export function distributeMessages(callCount: number, messages: string[]): Map<n
 }
 
 /**
- * Format an ordered list of captured values for inline display.
- * Mirrors `distributeMessages`'s compact-form convention so messages
- * and captures look consistent in the editor.
- *
- * Examples:
- *   formatCaptureGroup(['1'])                            → '1'
- *   formatCaptureGroup(['1', '2'])                       → '1 | 2'
- *   formatCaptureGroup(['1', '2', '3'])                  → '1 | 2 | 3'
- *   formatCaptureGroup(['2', ..., '56']) // 10 values    → '2 ‥ 56  (×10)'
+ * The values of one statement and variable, in order, for inline display: the last one, and how many there were.
+ * One value is `1`, ten are `56  (last of 10)`, an empty one is `(empty)`. The hover lists them all.
  */
 export function formatCaptureGroup(values: string[]): string {
   if (values.length === 0) return '';
-  if (values.length === 1) return values[0];
-  if (values.length <= 3) return values.join(' | ');
-  return `${values[0]} ‥ ${values[values.length - 1]}  (×${values.length})`;
+  const last = values[values.length - 1] === '' ? '(empty)' : values[values.length - 1];
+  return values.length === 1 ? last : `${last}  (last of ${values.length})`;
+}
+
+/** One edit of a document, as VS Code reports it: 0-based positions in the text before the event. */
+export interface TextChange {
+  range: { start: { line: number; character: number }; end: { line: number; character: number } };
+  text: string;
+}
+
+/** An edit that moved lines: rows `from`..`to` (0-based) became `added` more rows. `head`: the start of row `from` stayed on it. */
+export interface LineShift { from: number; to: number; added: number; head: boolean }
+
+/** The edits of one event that moved lines, lowest in the document first, so each applies to rows the ones before it left alone. */
+export function lineShifts(changes: readonly TextChange[], lineText?: (line: number) => string): LineShift[] {
+  const shifts: LineShift[] = [];
+  // Rows added by the changes above this one: `lineText` reads the text after the event.
+  let above = 0;
+  for (const { range: { start, end }, text } of [...changes].sort((a, b) => a.range.start.line - b.range.start.line)) {
+    const added = text.split('\n').length - 1 - (end.line - start.line);
+    if (added !== 0 || end.line !== start.line) {
+      // Only white space before the edit: the statement of the row moved with what came after.
+      const head = start.character > 0 && (lineText?.(start.line + above) ?? 'x').slice(0, start.character).trim() !== '';
+      shifts.unshift({ from: start.line, to: end.line, added, head });
+    }
+    above += added;
+  }
+  return shifts;
+}
+
+/** Where a 0-based row is after one edit; undefined when the edit deleted it. */
+export function shiftLine(row: number, shift: LineShift): number | undefined {
+  if (row < shift.from || (row === shift.from && shift.head)) { return row; }
+  // ponytail: a row deleted up to its end counts as joined to the row above. The column of the statement would tell.
+  if (row >= shift.to) { return row + shift.added; }
+  return undefined;
 }
 
 export class DecorationManager {
@@ -161,6 +199,14 @@ export class DecorationManager {
   private scratch: ScratchRun | undefined;
   /** The files edited since their last run, by normalized path, with the stamp of the last edit. */
   private readonly stale = new Map<string, number>();
+  /** The edits of a file that moved lines, in order. Kept while a result from before them is left. */
+  private readonly shifts = new Map<string, Array<LineShift & { at: number }>>();
+  /** The start of the last completed run that read a file with no unsaved edits. */
+  private readonly cleanAt = new Map<string, number>();
+  /** The run each bucket came from, by test item id. */
+  private readonly ranAt = new Map<string, RunStamp>();
+  /** The run that started last: results set from now on are its. */
+  private run: RunStamp = { at: 0, old: new Map() };
   /** Orders edits and run starts. */
   private clock = 0;
 
@@ -195,11 +241,15 @@ export class DecorationManager {
       },
     });
 
+    // Sets ALchemist's text apart from the code, whatever colours the theme gives the code.
+    const inlineBackground = new vscode.ThemeColor('alchemist.inlineBackground');
+
     this.capturedValueDecorationType = vscode.window.createTextEditorDecorationType({
       after: {
         color: new vscode.ThemeColor('alchemist.capturedValueForeground'),
         margin: '0 0 0 16px',
         fontStyle: 'italic',
+        backgroundColor: inlineBackground,
       },
     });
 
@@ -212,6 +262,7 @@ export class DecorationManager {
         color: new vscode.ThemeColor('alchemist.messageForeground'),
         margin: '0 0 0 16px',
         fontStyle: 'normal',
+        backgroundColor: inlineBackground,
       },
     });
 
@@ -220,6 +271,7 @@ export class DecorationManager {
         color: new vscode.ThemeColor('alchemist.errorForeground'),
         margin: '0 0 0 16px',
         fontStyle: 'normal',
+        backgroundColor: inlineBackground,
       },
     });
 
@@ -237,6 +289,7 @@ export class DecorationManager {
         color: new vscode.ThemeColor('alchemist.hitCountForeground'),
         margin: '0 0 0 12px',
         fontStyle: 'italic',
+        backgroundColor: inlineBackground,
       },
     });
   }
@@ -245,17 +298,26 @@ export class DecorationManager {
   setTestValues(bucket: TestBucket): void {
     this.buckets.delete(bucket.id);
     this.buckets.set(bucket.id, bucket);
+    this.ranAt.set(bucket.id, this.run);
+  }
+
+  /** The test tree changed: the bucket of a test it no longer has goes, and its failure mark with it. */
+  keepTests(has: (id: string) => boolean): void {
+    for (const id of [...this.buckets.keys()]) {
+      if (!has(id)) { this.buckets.delete(id); this.ranAt.delete(id); }
+    }
   }
 
   /** Keeps the result of a scratch run with the scratch file it belongs to. */
   setScratchResult(result: ExecutionResult, filePath: string, wsPath: string): void {
+    const model = CoverageModel.fromFileCoverage(result.coverageV2 ?? [], wsPath);
     this.scratch = {
-      result, filePath, wsPath,
+      result, filePath, wsPath, run: this.run,
       source: {
         label: 'Scratch run',
         captures: result.capturedValues.map(cv => ({ ...cv, sourceFile: cv.sourceFile && path.resolve(wsPath, cv.sourceFile) })),
         messages: result.structuredMessages,
-        model: CoverageModel.fromFileCoverage(result.coverageV2 ?? [], wsPath),
+        model, hits: model,
       },
     };
   }
@@ -269,38 +331,102 @@ export class DecorationManager {
     return this.buckets.size > 0 || this.scratch !== undefined;
   }
 
-  /** A point in time to compare edits with. A run takes one when it starts. */
-  stamp(): number {
-    return ++this.clock;
+  /**
+   * A point in time to compare edits with. A run takes one when it starts: the results set until the next one are its.
+   * `unsaved`: the files with unsaved edits then, which the runner reads as they are on disk.
+   */
+  stamp(unsaved: readonly string[] = []): number {
+    const at = ++this.clock;
+    // ponytail: the disk text counts as that of the file's last clean run, so after a later save the text can sit lines off; a save stamp per file if that matters
+    this.run = { at, old: new Map(unsaved.map(normalizePath).map(key => [key, this.cleanAt.get(key) ?? 0])) };
+    return at;
   }
 
-  /** A document was edited: its inline text is old. True when it was not stale already. */
-  markStale(filePath: string): boolean {
+  /**
+   * A document was edited: its inline text is old. True when it was not stale already.
+   * `changes` are the edits of one event, `lineText` a line of the text after it: the lines of the last run follow them.
+   */
+  markStale(filePath: string, changes: readonly TextChange[] = [], lineText?: (line: number) => string): boolean {
     const key = normalizePath(filePath);
     const first = !this.stale.has(key);
-    this.stale.set(key, ++this.clock);
+    const at = ++this.clock;
+    this.stale.set(key, at);
+    const moved = lineShifts(changes, lineText).map(s => ({ ...s, at }));
+    if (moved.length > 0) { this.shifts.set(key, [...(this.shifts.get(key) ?? []), ...moved]); }
     return first;
   }
 
-  /** A run that started at `startedAt` ended. The files in `folders` (a scratch run: the file itself) with no later edit are fresh again. True when any was stale. */
-  clearStale(startedAt: number, folders: readonly string[]): boolean {
+  /** The stamp the lines of a file (normalized) are of: in the run of test `testId`, else in what the file shows. */
+  private since(key: string, testId?: string): number {
+    const run = testId !== undefined ? this.ranAt.get(testId)
+      : this.scratch && normalizePath(this.scratch.filePath) === key ? this.scratch.run
+      : this.focusedId !== undefined ? this.ranAt.get(this.focusedId) : undefined;
+    return run?.old.get(key) ?? run?.at ?? 0;
+  }
+
+  /**
+   * Where a 1-based line of a run is now, after the edits since that run. Undefined when it was deleted.
+   * The run is that of test `testId`, else that of what the file shows: its scratch run or the focused test.
+   */
+  lineNow(filePath: string, line: number, testId?: string): number | undefined {
+    const key = normalizePath(filePath);
+    const since = this.since(key, testId);
+    let row: number | undefined = line - 1;
+    for (const shift of this.shifts.get(key) ?? []) {
+      if (shift.at <= since) { continue; }
+      row = shiftLine(row, shift);
+      if (row === undefined) { return undefined; }
+    }
+    return row + 1;
+  }
+
+  /** The 0-based row of the document a 1-based line of a run is on now; -1 when it is gone. `testId` as in `lineNow`. */
+  private row(editor: vscode.TextEditor, line: number, testId?: string): number {
+    const now = this.lineNow(editor.document.uri.fsPath, line, testId);
+    return now === undefined || now > editor.document.lineCount ? -1 : now - 1;
+  }
+
+  /**
+   * A run that started at `startedAt` ended. The files in `folders` (a scratch run: the file itself) with no later edit are fresh again.
+   * Not the `unsaved` ones: they had unsaved edits when the run started, and the runner read the file on disk. True when any was stale.
+   */
+  clearStale(startedAt: number, folders: readonly string[], unsaved: readonly string[] = []): boolean {
     const roots = folders.map(normalizePath);
+    const skip = new Set(unsaved.map(normalizePath));
     let cleared = false;
     for (const [file, editedAt] of this.stale) {
+      if (skip.has(file)) { continue; }
       const inside = roots.some(root => {
         const rel = path.relative(root, file);
         return !rel.startsWith('..') && !path.isAbsolute(rel);
       });
-      if (editedAt > startedAt || !inside) { continue; }
+      if (!inside) { continue; }
+      this.cleanAt.set(file, startedAt);
+      if (editedAt > startedAt) { continue; }
       this.stale.delete(file);
       cleared = true;
+    }
+    // An edit from before every result still held moves no line any more. A test that did not run again keeps its own.
+    for (const [file, list] of this.shifts) {
+      const oldest = Math.min(
+        this.cleanAt.get(file) ?? 0,
+        this.scratch && normalizePath(this.scratch.filePath) === file ? this.scratch.run.at : Infinity,
+        ...[...this.ranAt.values()].map(run => run.old.get(file) ?? run.at),
+      );
+      const kept = list.filter(s => s.at > oldest);
+      if (kept.length > 0) { this.shifts.set(file, kept); } else { this.shifts.delete(file); }
     }
     return cleared;
   }
 
+  /** True when the file was edited since its last run. */
+  isStale(filePath: string): boolean {
+    return this.stale.has(normalizePath(filePath));
+  }
+
   /** The inline text of one decoration, dimmed while its file is stale. */
   private inline(editor: vscode.TextEditor, contentText: string): vscode.DecorationInstanceRenderOptions {
-    const stale = this.stale.has(normalizePath(editor.document.uri.fsPath));
+    const stale = this.isStale(editor.document.uri.fsPath);
     return { after: { contentText, ...(stale && { color: new vscode.ThemeColor('disabledForeground') }) } };
   }
 
@@ -365,15 +491,14 @@ export class DecorationManager {
       if (source) { this.applyInlineMessages(editor, source, iter, inLoop); }
     }
 
-    if (config.get<boolean>('showHitCounts', true)) {
-      // Counts cover every test of a run, so a file no focused test reached still shows the newest ones.
-      const index = source?.model.forFile(filePath)
-        ?? (scratch ? undefined : this.getBuckets().reverse().map(b => b.model.forFile(filePath)).find(i => i));
-      this.applyHitCounts(editor, index, inLoop);
-    }
+    const valueCounts = source && inlineValues ? this.applyInlineCapturedValues(editor, source, iter, inLoop) : new Map<number, number>();
 
-    if (source && inlineValues) {
-      this.applyInlineCapturedValues(editor, source, iter, inLoop);
+    if (config.get<boolean>('showHitCounts', true)) {
+      // The source's own hits when it has them. Otherwise those of every test of a run, so a file no focused test reached still shows the newest ones.
+      const own = source?.hits ? source.hits.forFile(filePath) : source?.model.forFile(filePath);
+      const newest = own || source?.hits || scratch ? undefined : this.getBuckets().reverse().find(b => b.model.forFile(filePath));
+      // A value text that stands for as many values as the line ran already says the count.
+      this.applyHitCounts(editor, own ?? newest?.model.forFile(filePath), (line, hits) => inLoop(line) || valueCounts.get(line) === hits, source?.hits === undefined, newest?.id);
     }
   }
 
@@ -400,6 +525,9 @@ export class DecorationManager {
     this.scratch = undefined;
     this.focusedId = undefined;
     this.stale.clear();
+    this.shifts.clear();
+    this.cleanAt.clear();
+    this.ranAt.clear();
   }
 
   private applyCoverageGutters(editor: vscode.TextEditor, coverage: CoverageEntry[], filePath: string, workspacePath: string): void {
@@ -410,8 +538,8 @@ export class DecorationManager {
     const uncovered: vscode.DecorationOptions[] = [];
 
     for (const line of entry.lines) {
-      const lineIndex = line.number - 1; // VSCode is 0-indexed
-      if (lineIndex < 0 || lineIndex >= editor.document.lineCount) continue;
+      const lineIndex = this.row(editor, line.number);
+      if (lineIndex < 0) continue;
       const range = new vscode.Range(lineIndex, 0, lineIndex, 0);
 
       if (line.hits > 0) {
@@ -438,8 +566,8 @@ export class DecorationManager {
     const dimmed: vscode.DecorationOptions[] = [];
     for (const line of entry.lines) {
       if (line.hits === 0) {
-        const lineIndex = line.number - 1;
-        if (lineIndex < 0 || lineIndex >= editor.document.lineCount) continue;
+        const lineIndex = this.row(editor, line.number);
+        if (lineIndex < 0) continue;
         const range = editor.document.lineAt(lineIndex).range;
         dimmed.push({ range });
       }
@@ -455,7 +583,9 @@ export class DecorationManager {
       const at = b.failure
         ? { file: b.failure.file, line: b.failure.line - 1, column: (b.failure.column ?? 1) - 1 }
         : { file: b.declaration.file, line: b.declaration.procedureLine, column: 0 };
-      if (pathsEqual(at.file, filePath)) { marks.push({ line: at.line, column: at.column, message: b.message ?? 'Test failed' }); }
+      // A placed failure has its message from the test run already, on the same line.
+      const message = b.failure ? undefined : b.message ?? 'Test failed';
+      if (pathsEqual(at.file, filePath)) { marks.push({ line: at.line, column: at.column, message, testId: b.id }); }
     }
     return marks;
   }
@@ -474,12 +604,15 @@ export class DecorationManager {
     const texts: vscode.DecorationOptions[] = [];
     const gutters: vscode.DecorationOptions[] = [];
     for (const m of marks) {
-      if (m.line < 0 || m.line >= editor.document.lineCount) { continue; }
-      texts.push({
-        range: new vscode.Range(new vscode.Position(m.line, m.column), editor.document.lineAt(m.line).range.end),
-        renderOptions: this.inline(editor, `  \u2717 ${m.message}`),
-      });
-      gutters.push({ range: new vscode.Range(m.line, 0, m.line, 0) });
+      const line = this.row(editor, m.line + 1, m.testId);
+      if (line < 0) { continue; }
+      if (m.message !== undefined) {
+        texts.push({
+          range: new vscode.Range(new vscode.Position(line, m.column), editor.document.lineAt(line).range.end),
+          renderOptions: this.inline(editor, `  \u2717 ${m.message}`),
+        });
+      }
+      gutters.push({ range: new vscode.Range(line, 0, line, 0) });
     }
     // One call per type: a second call would replace the ranges of the first.
     editor.setDecorations(this.errorLineDecorationType, gutters);
@@ -502,8 +635,8 @@ export class DecorationManager {
 
     const messageDecorations: vscode.DecorationOptions[] = [];
     for (const [line, texts] of placed) {
-      const lineIdx = line - 1;
-      if (lineIdx >= editor.document.lineCount) { continue; }
+      const lineIdx = this.row(editor, line);
+      if (lineIdx < 0) { continue; }
       const entry = distributeMessages(1, texts).get(0)!;
       let hoverMessage: vscode.MarkdownString | undefined;
 
@@ -525,32 +658,40 @@ export class DecorationManager {
     editor.setDecorations(this.messageDecorationType, messageDecorations);
   }
 
-  /** Places the values of this file by their statement: the source's outside a stepped loop, the iteration's inside it. */
+  /**
+   * Places the values of this file by their statement: the source's outside a stepped loop, the iteration's inside it.
+   * Returns the 1-based lines that got a value, each with the most values one of its texts stands for.
+   */
   private applyInlineCapturedValues(
     editor: vscode.TextEditor,
     source: ValueSource,
     iter: IterationView | undefined,
     inLoop: (line: number) => boolean,
-  ): void {
+  ): Map<number, number> {
     const filePath = editor.document.uri.fsPath;
     const index = source.model.forFile(filePath);
-    if (!index) return;
+    if (!index) return new Map();
 
     const fileValues = source.captures.filter(cv => cv.sourceFile && pathsEqual(cv.sourceFile, filePath));
     const all = this.placeValues(editor, fileValues, index, line => !inLoop(line));
     const stepped = iter ? this.placeValues(editor, iter.step.captureRecords, index, inLoop) : [];
     const flash = stepped.filter(p => iter!.changed.has(p.name)).map(p => p.option);
     const settled = [...all, ...stepped].map(p => p.option);
-    if (settled.length === 0) return;
+    const lines = new Map<number, number>();
+    for (const p of [...all, ...stepped]) {
+      lines.set(p.line, Math.max(lines.get(p.line) ?? 0, p.count));
+    }
+    if (settled.length === 0) return lines;
 
     editor.setDecorations(this.capturedValueDecorationType, settled.filter(o => !flash.includes(o)));
-    if (flash.length === 0) return;
+    if (flash.length === 0) return lines;
     editor.setDecorations(this.changedValueFlashDecorationType, flash);
     this.flashTimers.set(editor, setTimeout(() => {
       this.flashTimers.delete(editor);
       editor.setDecorations(this.changedValueFlashDecorationType, []);
       editor.setDecorations(this.capturedValueDecorationType, settled);
     }, ITERATION_FLASH_MS));
+    return lines;
   }
 
   /**
@@ -562,46 +703,48 @@ export class DecorationManager {
     values: CaptureRecord[],
     index: FileStatementIndex,
     keep: (line: number) => boolean,
-  ): Array<{ name: string; option: vscode.DecorationOptions }> {
+  ): Array<{ name: string; line: number; count: number; option: vscode.DecorationOptions }> {
     // AL names are case-insensitive, so the groups are too. The text keeps the case the runner sent.
-    const groups = new Map<string, { line: number; head: CaptureRecord; series: string[] }>();
+    const groups = new Map<string, { line: number; row: number; head: CaptureRecord; series: string[] }>();
     for (const cv of values) {
       if (cv.scopeName === undefined || cv.statementId === undefined) continue;
       const key = `${cv.scopeName.toLowerCase()}:${cv.statementId}:${cv.variableName.toLowerCase()}`;
       const group = groups.get(key);
       if (group) { group.series.push(cv.value); continue; }
       const line = index.lookup(cv.scopeName, cv.statementId)?.line;
-      if (line === undefined || line < 1 || line > editor.document.lineCount || !keep(line)) continue;
-      groups.set(key, { line, head: cv, series: [cv.value] });
+      const row = line === undefined ? -1 : this.row(editor, line);
+      if (line === undefined || row < 0 || !keep(line)) continue;
+      groups.set(key, { line, row, head: cv, series: [cv.value] });
     }
 
-    return [...groups.values()].map(({ line, head, series }) => ({
+    return [...groups.values()].map(({ line, row, head, series }) => ({
       name: head.variableName.toLowerCase(),
+      line,
+      count: series.length,
       option: {
-        range: editor.document.lineAt(line - 1).range,
+        range: editor.document.lineAt(row).range,
         renderOptions: this.inline(editor, `  ${head.variableName} = ${formatCaptureGroup(series)}`),
       },
     }));
   }
 
   /**
-   * Paint `×N` after every line whose most-executed statement ran more than
-   * once. Applied on every run, not only during a Coverage run, so the count
-   * is visible in the plain editor.
+   * Paint `ran N×` after every line whose most-executed statement ran more than
+   * once, for the lines `skip` (1-based) does not take: a stepped loop's (a count
+   * says nothing about one iteration) and those whose value text says the same number.
    *
    * N is the MAX across the line's statements, not the sum: three statements
    * on one line each hit once means the line ran once.
    */
-  private applyHitCounts(editor: vscode.TextEditor, index: FileStatementIndex | undefined, inLoop: (line: number) => boolean): void {
+  private applyHitCounts(editor: vscode.TextEditor, index: FileStatementIndex | undefined, skip: (line: number, hits: number) => boolean, allTests: boolean, testId?: string): void {
     const decorations: vscode.DecorationOptions[] = [];
     for (const [line, hits] of index?.lineRollup() ?? []) {
-      // A whole-run count says nothing about one iteration.
-      if (hits <= 1 || inLoop(line)) continue;
-      const lineIndex = line - 1;
-      if (lineIndex < 0 || lineIndex >= editor.document.lineCount) continue;
+      if (hits <= 1 || skip(line, hits)) continue;
+      const lineIndex = this.row(editor, line, testId);
+      if (lineIndex < 0) continue;
       decorations.push({
         range: editor.document.lineAt(lineIndex).range,
-        renderOptions: this.inline(editor, `  ×${hits}`),
+        renderOptions: this.inline(editor, `  ran ${hits}×${allTests ? ' in all tests' : ''}`),
       });
     }
     editor.setDecorations(this.hitCountDecorationType, decorations);

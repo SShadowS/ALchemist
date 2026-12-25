@@ -2,8 +2,8 @@
 // The runner sends per-test `loops[]`, and flat `capturedValues` and `messages`
 // records tagged with `loop` and `iteration`. Runs on the raw response.
 import { CapturedValue as CapturedValueV1 } from '../runner/outputParser';
-import { CapturedValue, UpstreamLoop, UpstreamMessage } from './protocolV2Types';
-import { v2ToV1Captured } from './captureValueAdapter';
+import { CapturedValue, TestRecordEvents, UpstreamLoop, UpstreamMessage } from './protocolV2Types';
+import { captureErrorText, shownCapture, v2ToV1Captured } from './captureValueAdapter';
 import { IterationData } from '../iteration/types';
 
 /** 'upstream': the response carries loops. 'none': iteration tracking was off. */
@@ -24,7 +24,7 @@ export interface NormalizedExecute {
 
 /** Canonical value rendering. Never equates a capture error with a genuine null. */
 export function toDisplayValue(cv: Pick<CapturedValue, 'value' | 'captureError'>): string {
-  if (cv.captureError != null) return `<capture error: ${cv.captureError}>`;
+  if (cv.captureError != null) return captureErrorText(cv.captureError);
   const v = cv.value;
   if (v === null || v === undefined) return '';
   if (typeof v === 'string') return v;
@@ -36,19 +36,46 @@ export function toDisplayValue(cv: Pick<CapturedValue, 'value' | 'captureError'>
   }
 }
 
+type Tagged = { loop?: number; iteration?: number };
+
+/** The tagged records of a flat series by `loop:iteration`, in order; one pass. */
+function byIteration<T extends Tagged>(items: T[]): Map<string, T[]> {
+  const groups = new Map<string, T[]>();
+  for (const item of items) {
+    const loop = item.loop;
+    if (loop === undefined || loop === null) { continue; }
+    const key = `${loop}:${item.iteration}`;
+    const group = groups.get(key);
+    if (group) { group.push(item); } else { groups.set(key, [item]); }
+  }
+  return groups;
+}
+
+/** The loops of one test as the store takes them; the flat series are grouped once, not once per iteration. */
+export function adaptUpstreamLoops(loops: UpstreamLoop[], caps: CapturedValue[], msgs: UpstreamMessage[]): IterationData[] {
+  const capGroups = byIteration(caps);
+  const msgGroups = byIteration(msgs);
+  return loops.map((l) => adaptGrouped(l, capGroups, msgGroups));
+}
+
 /** One loop as the store takes it: the flat series filtered on this loop's id and each iteration's index. */
-export function adaptUpstreamLoop(
+export function adaptUpstreamLoop(loop: UpstreamLoop, caps: CapturedValue[], msgs: UpstreamMessage[]): IterationData {
+  return adaptUpstreamLoops([loop], caps, msgs)[0];
+}
+
+function adaptGrouped(
   loop: UpstreamLoop,
-  caps: CapturedValue[],
-  msgs: UpstreamMessage[],
+  caps: Map<string, CapturedValue[]>,
+  msgs: Map<string, UpstreamMessage[]>,
 ): IterationData {
   const steps = (loop.iterations ?? []).map((it) => {
-    const own = msgs.filter((m) => m.loop === loop.id && m.iteration === it.index);
+    const key = `${loop.id}:${it.index}`;
+    const own = msgs.get(key) ?? [];
     return {
       iteration: it.index,
       // The tags decide, not the scope: a callee's capture with this loop's tag belongs here.
-      capturedValues: caps
-        .filter((cv) => cv.loop === loop.id && cv.iteration === it.index)
+      capturedValues: (caps.get(key) ?? [])
+        .map(shownCapture)
         .map((cv) => ({
           variableName: cv.variableName,
           value: toDisplayValue(cv),
@@ -76,6 +103,27 @@ export function adaptUpstreamLoop(
   };
 }
 
+/** The record event kinds this client reads, and the operations of each. */
+const RECORD_OPERATIONS = new Map<string, ReadonlySet<string>>([
+  ['write', new Set(['insert', 'modify', 'delete', 'rename', 'modifyAll', 'deleteAll', 'truncate'])],
+  ['load', new Set(['load'])],
+  ['transactionEnd', new Set(['commit', 'rollback'])],
+]);
+
+const RECORD_TRUNCATION_FLAGS = ['recordEventsTruncated', 'recordLoadsTruncated', 'transactionEndsTruncated'] as const;
+
+/** The record events of one test line and its truncation flags; a kind or operation not known here is skipped. Nothing when the line has no array. */
+export function recordEventsOf(test: any): TestRecordEvents {
+  if (!Array.isArray(test?.recordEvents)) { return {}; }
+  const kept: TestRecordEvents = {
+    recordEvents: test.recordEvents.filter((e: any) => RECORD_OPERATIONS.get(e?.kind)?.has(e.operation)),
+  };
+  for (const flag of RECORD_TRUNCATION_FLAGS) {
+    if (test[flag] === true) { kept[flag] = true; }
+  }
+  return kept;
+}
+
 function isUpstreamTest(t: any): boolean {
   return t != null && Array.isArray(t.loops);
 }
@@ -93,15 +141,15 @@ export function normalizeExecuteResponse(response: any): NormalizedExecute {
     const structuredMessages: UpstreamMessage[] = Array.isArray(response?.messages)
       ? response.messages.filter((m: any) => m != null && typeof m === 'object')
       : [];
-    const iterations = upstreamTests.flatMap((t) =>
-      (t.loops as UpstreamLoop[]).map((l) =>
-        adaptUpstreamLoop(l, (t.capturedValues ?? []) as CapturedValue[], structuredMessages),
-      ),
-    );
+    const msgGroups = byIteration(structuredMessages);
+    const iterations = upstreamTests.flatMap((t) => {
+      const capGroups = byIteration((t.capturedValues ?? []) as CapturedValue[]);
+      return (t.loops as UpstreamLoop[]).map((l) => adaptGrouped(l, capGroups, msgGroups));
+    });
     const capturedValues = upstreamTests.flatMap((t) =>
       ((t.capturedValues ?? []) as CapturedValue[]).map((cv) => ({
         ...v2ToV1Captured(cv),
-        value: toDisplayValue(cv), // canonical: null vs captureError vs number/bool
+        value: toDisplayValue(shownCapture(cv)), // canonical: null vs captureError vs number/bool
       })),
     );
     const messages = (Array.isArray(response?.messages) ? response.messages : []).map(messageText);

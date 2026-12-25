@@ -1,7 +1,7 @@
 import * as assert from 'assert';
 import * as fs from 'fs';
 import * as path from 'path';
-import { classifyTest, countsLine, failureFrame } from '../../src/runner/testOutcome';
+import { classifyTest, countsLine, failureFrame, timingsLine } from '../../src/runner/testOutcome';
 
 const WIRE = path.resolve(__dirname, '../../../test/fixtures/v3-wire/runtests.ndjson');
 const recorded = fs.readFileSync(WIRE, 'utf8').split('\n').filter(l => l).map(l => JSON.parse(l));
@@ -85,5 +85,39 @@ suite('countsLine', () => {
     assert.strictEqual(
       countsLine({ passed: 5, failed: 0, notRun: 2, skipped: 1, flagged: 3 }),
       '5 passed (3 flagged), 0 failed, 2 not run, 1 skipped');
+  });
+});
+
+suite('timingsLine', () => {
+  test('every part, in seconds with one decimal', () => {
+    assert.strictEqual(
+      timingsLine({ compileMs: 41200, setupMs: 400, engineMs: 250, baselineMs: 300, testsMs: 1900, coverageMs: 100, wallMs: 43900, compile: 'built' }),
+      'Compile 41.2 s (built), setup 0.4 s, engine 0.3 s, baseline 0.3 s, tests 1.9 s, coverage 0.1 s, total 43.9 s');
+  });
+
+  test('missing and zero parts are left out', () => {
+    assert.strictEqual(timingsLine({ setupMs: 0, testsMs: 1900, wallMs: 2040 }), 'Tests 1.9 s, total 2.0 s');
+  });
+
+  test('a part that rounds to 0.0 s is left out', () => {
+    assert.strictEqual(timingsLine({ setupMs: 12, testsMs: 1900 }), 'Tests 1.9 s');
+  });
+
+  test('nothing left gives undefined', () => {
+    assert.strictEqual(timingsLine({ setupMs: 0, compileMs: 0, testsMs: 0, wallMs: 0 }), undefined);
+    assert.strictEqual(timingsLine({}), undefined);
+    assert.strictEqual(timingsLine(undefined), undefined);
+  });
+
+  test('a cached compile with no time says cached', () => {
+    assert.strictEqual(timingsLine({ compileMs: 0, testsMs: 500, compile: 'cached' }), 'Compile cached, tests 0.5 s');
+  });
+
+  test('an incremental compile names itself beside its time', () => {
+    assert.strictEqual(timingsLine({ compileMs: 1500, testsMs: 500, compile: 'incremental' }), 'Compile 1.5 s (incremental), tests 0.5 s');
+  });
+
+  test('a value that is not a finite number is left out', () => {
+    assert.strictEqual(timingsLine({ compileMs: NaN, setupMs: Infinity, testsMs: 500 } as any), 'Tests 0.5 s');
   });
 });

@@ -112,6 +112,15 @@ suite('iteration commands: the loop of the active document', () => {
     assert.deepStrictEqual(iterations(), [0, 0]);
   });
 
+  test('in an inner loop the cursor steps the run of the outer loop\'s current iteration', () => {
+    const inner = (n: number) => loopOf(`in${n}`, 'src/A.al', { loopLine: 11, loopEndLine: 11, parentLoopId: 'a', parentIteration: n });
+    store.load([loopOf('a', 'src/A.al'), inner(1), inner(2), inner(3)], WS);
+    store.setIteration('a', 3);
+    (vscode.window as any).activeTextEditor = editorAt(A, 11);
+    run('iterationNext');
+    assert.deepStrictEqual(['in1', 'in2', 'in3'].map(id => store.getCurrentIteration(id)), [0, 0, 1]);
+  });
+
   test('a loop id from a lens wins over the cursor', () => {
     (vscode.window as any).activeTextEditor = editorAt(A, 11);
     run('iterationNext', 'b');

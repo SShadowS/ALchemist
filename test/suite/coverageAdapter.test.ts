@@ -1,8 +1,51 @@
 import * as vscode from 'vscode';
 import * as assert from 'assert';
 import * as path from 'path';
-import { toVsCodeCoverage, getDetails } from '../../src/execution/coverageAdapter';
+import { toVsCodeCoverage, getDetails, getDetailsForTest } from '../../src/execution/coverageAdapter';
 import { FileCoverage } from '../../src/execution/protocolV2Types';
+
+suite('coverageAdapter: a file in the results of several apps', () => {
+  const file = path.resolve('/tmp/Core/X.al');
+  const st = (line: number, hits: number) => ({ id: line, scope: 'S', line, column: 1, hits });
+
+  test('one FileCoverage per file, with the hits of every app added up', () => {
+    const out = toVsCodeCoverage([
+      { file, statements: [st(1, 2), st(2, 1), st(3, 0)] },
+      { file: path.resolve('/tmp/Other.al'), statements: [st(1, 1)] },
+      { file, statements: [st(1, 0), st(2, 3), st(3, 0)] },
+    ]);
+    assert.deepStrictEqual(out.map(fc => fc.uri.fsPath), [vscode.Uri.file(file).fsPath, vscode.Uri.file(path.resolve('/tmp/Other.al')).fsPath]);
+    assert.strictEqual(out[0].statementCoverage.covered, 2);
+    assert.strictEqual(out[0].statementCoverage.total, 3);
+    assert.deepStrictEqual(getDetails(out[0])!.map(d => d.executed), [2, 4, 0]);
+  });
+
+  test('a statement only one app lists is kept', () => {
+    const out = toVsCodeCoverage([{ file, statements: [st(1, 1)] }, { file, statements: [st(2, 0)] }]);
+    assert.deepStrictEqual(getDetails(out[0])!.map(d => d.executed), [1, 0]);
+  });
+
+  test('the tests of both apps keep their own statements', () => {
+    const a = { id: 'a' } as vscode.TestItem, b = { id: 'b' } as vscode.TestItem;
+    const out = toVsCodeCoverage(
+      [{ file, statements: [st(1, 1), st(2, 0)] }, { file, statements: [st(1, 0), st(2, 1)] }],
+      [{ item: a, coverage: [{ file, statements: [st(1, 1)] }] }, { item: b, coverage: [{ file, statements: [st(2, 1)] }] }],
+    );
+    assert.strictEqual(out.length, 1);
+    assert.strictEqual(getDetailsForTest(out[0], a)!.length, 1);
+    assert.strictEqual(getDetailsForTest(out[0], b)!.length, 1);
+  });
+
+  test('without statement tables the higher counts stand', () => {
+    const out = toVsCodeCoverage([
+      { file, totalStatements: 10, hitStatements: 8 },
+      { file, totalStatements: 10, hitStatements: 1 },
+    ]);
+    assert.strictEqual(out.length, 1);
+    assert.strictEqual(out[0].statementCoverage.covered, 8);
+    assert.strictEqual(out[0].statementCoverage.total, 10);
+  });
+});
 
 suite('coverageAdapter: v3 sends only file and statements', () => {
   test('counts come from the statement table', () => {

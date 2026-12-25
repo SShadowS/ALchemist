@@ -270,7 +270,7 @@ suite('DecorationManager.applyIterationView', () => {
     const painted = calls.length;
     clock.tick(600);
     assert.strictEqual(calls.length, painted, 'the old flash paints nothing over the new view');
-    assert.deepStrictEqual(textsAt('capturedValue', 5), ['total = 1 | 3 | 6']);
+    assert.deepStrictEqual(textsAt('capturedValue', 5), ['total = 6  (last of 3)']);
   });
 
   test('each editor settles its own flash', () => {

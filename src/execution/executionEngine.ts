@@ -19,6 +19,12 @@ export interface RunTestsRequest {
   affectedOnly?: boolean;
   /** Stub what the tests call and the apps do not declare yet, so the tests run. */
   tdd?: boolean;
+  /** After a failure, leave out the later tests of the same codeunit. */
+  stopAfterFirstFailure?: boolean;
+  /** Time limit per test in seconds, of CPU time. Unset: the runner's own. */
+  testTimeoutSecs?: number;
+  /** The seed of an earlier run, a whole number from 0 to 2147483647: the run draws the same Random and Guids. */
+  seed?: number;
   /** Write an instrumentation profile to `path`, which must end in `.alcpuprofile`. */
   profile?: { path: string };
 }

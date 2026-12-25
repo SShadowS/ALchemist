@@ -1,8 +1,9 @@
 import { IterationData } from '../iteration/types';
+import { TestRecordEvents } from '../execution/protocolV2Types';
 
 /** The result of one run, as the editor, the output panel and the Test Explorer read it. */
 
-export interface TestResult {
+export interface TestResult extends TestRecordEvents {
   name: string;
   status: 'passed' | 'failed' | 'errored';
   durationMs: number | undefined;
@@ -53,6 +54,12 @@ export interface ExecutionResult {
   tests: TestResult[];
   messages: string[];
   stderrOutput: string[];
+  /** The runner's warnings of a test run, as it wrote them. */
+  warnings?: string[];
+  /** The dependencies the runner left out of a test run: its result is not complete. */
+  skippedDependencies?: import('../execution/protocolV2Types').SkippedDependency[];
+  /** The runner's order hints of a test run, per test. */
+  orderHints?: import('../execution/protocolV2Types').OrderHint[];
   summary: RunSummary | undefined;
   /** Per line: scratch gutters, dimming and the coverage percentage read this. */
   coverage: CoverageEntry[];
@@ -84,4 +91,22 @@ export interface ExecutionResult {
 
   /** The profile files the runner wrote, as it named them. */
   profileFiles?: string[];
+
+  /** The seed the runner used for a test run. */
+  seed?: number;
+
+  /** How the runner split the time of a test run. */
+  timings?: RunTimings;
+}
+
+/** The runner's own numbers; `compile` says how it compiled: cached, incremental, or its workspace cache word. */
+export interface RunTimings {
+  setupMs?: number;
+  compileMs?: number;
+  engineMs?: number;
+  baselineMs?: number;
+  testsMs?: number;
+  coverageMs?: number;
+  wallMs?: number;
+  compile?: string;
 }

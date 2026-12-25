@@ -229,29 +229,25 @@ suite('TestController streaming (v2)', () => {
     assert.strictEqual(msg.location.uri.fsPath, '/abs/Tests.al');
   });
 
-  test('coverageV2 in final result triggers run.addCoverage per file', async () => {
-    const cov: ProtoFileCoverage[] = [
-      { file: 'src/A.al', lines: [{ line: 1, hits: 1 }], totalStatements: 1, hitStatements: 1 },
-      { file: 'src/B.al', lines: [{ line: 2, hits: 0 }], totalStatements: 1, hitStatements: 0 },
-    ];
-    // Use Run All so each app summary contributes coverage. Test fixture
-    // has 2 apps → both summaries return same coverage shape, but each
-    // call should result in addCoverage per FileCoverage emitted.
+  test('a file in the coverage of two apps goes to run.addCoverage once, with the hits of both', async () => {
+    const st = (line: number, hits: number) => ({ id: line, scope: 'S', line, column: 1, hits });
+    // Run All over the 2 apps of the fixture: both results list the shared file, VS Code keeps one FileCoverage per file.
     const engine = new StubEngine(
       [[], []],
-      [makeEmpty({ coverageV2: cov }), makeEmpty({ coverageV2: cov })],
+      [
+        makeEmpty({ coverageV2: [{ file: 'src/A.al', statements: [st(1, 1), st(2, 0)] }, { file: 'src/B.al', statements: [st(1, 0)] }] }),
+        makeEmpty({ coverageV2: [{ file: 'src/A.al', statements: [st(1, 0), st(2, 0)] }] }),
+      ],
     );
-    const { mockController } = await makeController(engine);
+    const { mockController, controller } = await makeController(engine);
     const tokenSrc = new vscode.CancellationTokenSource();
     await triggerRun(mockController, new vscode.TestRunRequest(), tokenSrc.token);
     const run = mockController.__lastTestRun;
 
-    // Each app contributed two coverage entries.
-    assert.strictEqual(run.coverageCalls.length, 4);
-    // Each entry is a FileCoverage instance with a uri.
-    for (const fc of run.coverageCalls) {
-      assert.ok(fc.uri, 'each addCoverage entry should have a Uri');
-    }
+    assert.deepStrictEqual(run.coverageCalls.map((fc: vscode.FileCoverage) => path.basename(fc.uri.fsPath)), ['A.al', 'B.al']);
+    assert.strictEqual(run.coverageCalls[0].statementCoverage.covered, 1);
+    assert.strictEqual(run.coverageCalls[0].statementCoverage.total, 2);
+    assert.deepStrictEqual(controller.lastCoverage, run.coverageCalls);
   });
 
   test('cancellation: token.cancel() invokes engine.cancel()', async () => {
@@ -371,6 +367,27 @@ suite('TestController streaming (v2)', () => {
     assert.ok(!('tdd' in engine.lastReq!));
   });
 
+  test('stop after the first failure and the test time limit are read at each run, and sent only off their defaults', async () => {
+    let stop = true;
+    let secs = 60;
+    const engine = new StubEngine();
+    const model = new WorkspaceModel([path.join(FIX, 'multi-app')]);
+    await model.scan();
+    const controller = new AlchemistTestController(() => engine, model, {}, { stopAfterFirstFailure: () => stop, testTimeoutSecs: () => secs });
+    await controller.refreshTestsFromModel(model);
+    const run = () => triggerRun((controller as any).controller, new vscode.TestRunRequest(), new vscode.CancellationTokenSource().token);
+    await run();
+    assert.strictEqual(engine.lastReq!.stopAfterFirstFailure, true);
+    assert.strictEqual(engine.lastReq!.testTimeoutSecs, 60);
+    stop = false;
+    for (const off of [0, -1, NaN, '5' as any]) {
+      secs = off;
+      await run();
+      assert.ok(!('stopAfterFirstFailure' in engine.lastReq!));
+      assert.ok(!('testTimeoutSecs' in engine.lastReq!), String(off));
+    }
+  });
+
   test('an unflagged pass writes no output', async () => {
     const run = await runOne({ type: 'test', codeunit: 50100, method: 'ComputeDoubles', name: 'x', status: 'pass' });
     assert.strictEqual(run.outputCalls.length, 0);
@@ -472,7 +489,8 @@ suite('TestController streaming (v2)', () => {
     // Lines are 1-based on input → 0-based positions, now carried as Ranges.
     assert.strictEqual((details[0].location as vscode.Range).start.line, 4);
     assert.strictEqual((details[1].location as vscode.Range).start.line, 5);
-    assert.strictEqual(details[0].executed, 2);
+    // The stub answers both apps of the fixture with this file: 2 hits each.
+    assert.strictEqual(details[0].executed, 4);
     assert.strictEqual(details[1].executed, 0);
   });
 
@@ -863,6 +881,20 @@ suite('TestController: value buckets', () => {
     assert.deepStrictEqual(buckets[1].loops, []);
   });
 
+  test('a bucket carries the record events of its test, as the runner sent them, under the test label', async () => {
+    const recordEvents: TestEvent['recordEvents'] = [{
+      kind: 'load', operation: 'load', seq: 0, found: true, temporary: false, table: { id: 50100, name: 'Item' },
+      key: [{ id: 1, name: 'No.', value: 1 }], file: 'C:/ws/Lib.al', line: 9,
+    }];
+    const { buckets } = await bucketsOf([{ ...doubles, recordEvents, recordLoadsTruncated: true }, zero]);
+    const [records, none] = buckets.map(b => b.records!);
+    assert.strictEqual(records.name, 'ComputeDoubles');
+    assert.strictEqual(records.recordEvents, recordEvents);
+    assert.strictEqual(records.recordLoadsTruncated, true);
+    assert.strictEqual(records.capturedValues, doubles.capturedValues);
+    assert.strictEqual(none.recordEvents, undefined, 'a test line without events');
+  });
+
   test('the Message() calls of a test go to its bucket, its loop steps and its Test Explorer output', async () => {
     const messages = [
       { text: 'in loop', scopeName: 'Compute', statementId: 7, loop: 0, iteration: 1 },
@@ -903,6 +935,12 @@ suite('TestController: value buckets', () => {
   test('a test that was not run is not a failure', async () => {
     const { buckets } = await bucketsOf([{ ...zero, status: 'error', notRun: true, message: 'NotRun: x' }]);
     assert.strictEqual(buckets[0].failed, false);
+  });
+
+  test('a test a stopped run did not run keeps the bucket it had', async () => {
+    const stopped: TestEvent = { ...zero, status: 'error', notRun: true, message: 'NotRun: out-of-scope: cancelled' };
+    const { buckets } = await bucketsOf([doubles, stopped], makeEmpty({ coverageV2: coverage, cancelled: true }));
+    assert.deepStrictEqual(buckets.map(b => b.label), ['ComputeDoubles']);
   });
 
   test('a test that errored is a failure', async () => {
@@ -959,6 +997,18 @@ suite('TestController: value buckets', () => {
     const nothing = makeEmpty({ coverageV2: coverage, summary: { passed: 0, failed: 0, errors: 0, total: 0, affected: { ran: 0, skipped: 2, skippedFailing: 0 } } });
     const { buckets } = await bucketsOf([], nothing);
     assert.deepStrictEqual(buckets, []);
+  });
+
+  test('a bucket carries the test\'s own hits when the runner sent them, and none otherwise', async () => {
+    const own = [{ file: coverage[0].file, statements: [{ id: 7, scope: 'Compute', line: 9, column: 9, hits: 1 }] }];
+    const perTestCoverage = [{ test: 'Codeunit50100.ComputeDoubles', coverage: own }];
+    const { buckets } = await bucketsOf([doubles, zero], makeEmpty({ coverageV2: coverage, perTestCoverage }));
+    assert.deepStrictEqual(buckets.map(b => b.hits?.forFile(LIB_FILE)?.lineRollup().get(9)), [1, undefined]);
+    assert.strictEqual(buckets[0].model.forFile(LIB_FILE)?.lineRollup().get(9), 2, 'the model stays the whole run');
+    assert.ok(buckets[1].hits, 'a test the runner sent no statements for ran none, when the run has per-test coverage');
+
+    const { buckets: without } = await bucketsOf([doubles]);
+    assert.strictEqual(without[0].hits, undefined);
   });
 
   test('a result with no coverage table still hands over its buckets', async () => {
@@ -1585,6 +1635,17 @@ suite('AlchemistTestController: the runner list (AL Runner #10245)', () => {
     assert.strictEqual(controller.getTestItemsById().get(doublesId), before);
   });
 
+  test('a tree that changed tells the sink which tests it still has, so a removed test loses its bucket', async () => {
+    let listed = withHidden;
+    const { controller, model } = await make(async appPath => appPath === testAppPath ? listed : []);
+    await controller.refreshTestsFromModel(model);
+    const kept: Array<[boolean, boolean]> = [];
+    controller.setDecorationManager({ setTestValues: () => {}, keepTests: has => { kept.push([has(hiddenId), has(doublesId)]); } });
+    listed = agreeing;
+    await controller.refreshTestsFromModel(model);
+    assert.deepStrictEqual(kept, [[false, true]]);
+  });
+
   test('an app the runner gives no list for leaves the scan', async () => {
     const { controller, model } = await make(lister(undefined));
     await controller.refreshTestsFromModel(model);
@@ -1638,6 +1699,45 @@ suite('AlchemistTestController: the runner list (AL Runner #10245)', () => {
       answers = false;
       void controller.refreshTestsFromModel(model);
       assert.deepStrictEqual(labels(), ['Added', 'ComputeDoubles', 'ComputeZero', 'Hidden']);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('a scan that changed keeps a codeunit only the runner listed while its file is there', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'alch-tree-'));
+    try {
+      fs.cpSync(path.join(FIX, 'multi-app'), root, { recursive: true });
+      const al = path.join(root, 'MainApp.Test', 'src', 'SomeTest.Codeunit.al');
+      // The scan does not see a [Test] that shares its line.
+      const unseen = path.join(root, 'MainApp.Test', 'src', 'Unseen.Codeunit.al');
+      fs.writeFileSync(unseen, 'codeunit 50101 Unseen\r\n{\r\n    Subtype = Test;\r\n    [Test] // note\r\n    procedure Hidden()\r\n    begin\r\n    end;\r\n}\r\n');
+      const listed: ListedTest[] = [
+        ...agreeing.map(t => ({ ...t, file: al })),
+        { codeunit: 50101, codeunitName: 'Unseen', column: 15, file: unseen, line: 5, method: 'Hidden', name: 'Codeunit50101.Hidden' },
+      ];
+      let answers = true;
+      const model = new WorkspaceModel([root]);
+      await model.scan();
+      const controller = new AlchemistTestController(() => new StubEngine(), model, {}, {
+        listTests: async appPath => !answers ? new Promise<undefined>(() => {}) : appPath.endsWith('MainApp.Test') ? listed : [],
+      });
+      await controller.refreshTestsFromModel(model);
+      const labels = () => [...controller.getTestItemsById().values()].map(i => i.label).sort();
+      assert.deepStrictEqual(labels(), ['ComputeDoubles', 'ComputeZero', 'Hidden']);
+
+      const addTest = (name: string) =>
+        fs.writeFileSync(al, fs.readFileSync(al, 'utf8').replace(/\}\s*$/, `    [Test]\r\n    procedure ${name}()\r\n    begin\r\n    end;\r\n}\r\n`));
+      answers = false;
+      addTest('Added');
+      void controller.refreshTestsFromModel(model);
+      assert.deepStrictEqual(labels(), ['Added', 'ComputeDoubles', 'ComputeZero', 'Hidden']);
+
+      // Its file is gone: so is the codeunit.
+      fs.rmSync(unseen);
+      addTest('Later');
+      void controller.refreshTestsFromModel(model);
+      assert.deepStrictEqual(labels(), ['Added', 'ComputeDoubles', 'ComputeZero', 'Later']);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

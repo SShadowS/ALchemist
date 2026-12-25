@@ -1,4 +1,5 @@
 import * as assert from 'assert';
+import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { DecorationManager, distributeMessages, messagesByLine } from '../../src/editor/decorations';
@@ -83,7 +84,7 @@ suite('Decorations', () => {
       const calls: DecorationCall[] = [];
       const dm = new DecorationManager(__dirname);
       dm.setTestValues(makeBucket(
-        { id: 't', failed: true, message: 'boom', failure: { file: FILE, line: 3 }, captures: [capture('x', '7', 0, 'Run')] },
+        { id: 't', failed: true, message: 'boom', declaration: { file: FILE, procedureLine: 2 }, captures: [capture('x', '7', 0, 'Run')] },
         coverageOf([{ id: 0, scope: 'Run', line: 12, column: 5, hits: 5 }]),
       ));
       dm.setFocusedTest('t');
@@ -114,7 +115,7 @@ suite('Decorations', () => {
         assert.deepStrictEqual(lastTexts(calls, dm.capturedValueDecorationType), ['  x = 7']);
         assert.deepStrictEqual(lastTexts(calls, dm.errorMessageDecorationType), ['  ✗ boom']);
         assert.strictEqual(lastRanges(calls, dm.errorLineDecorationType).length, 1);
-        assert.deepStrictEqual(lastTexts(calls, dm.hitCountDecorationType), ['  ×5']);
+        assert.deepStrictEqual(lastTexts(calls, dm.hitCountDecorationType), ['  ran 5× in all tests']);
       });
     }
 
@@ -123,7 +124,7 @@ suite('Decorations', () => {
       assert.deepStrictEqual(lastRanges(calls, dm.capturedValueDecorationType), []);
       assert.deepStrictEqual(lastRanges(calls, dm.errorMessageDecorationType), []);
       assert.deepStrictEqual(lastRanges(calls, dm.errorLineDecorationType), []);
-      assert.deepStrictEqual(lastTexts(calls, dm.hitCountDecorationType), ['  ×5']);
+      assert.deepStrictEqual(lastTexts(calls, dm.hitCountDecorationType), ['  ran 5× in all tests']);
     });
 
     test('with both on a scratch file gets everything', () => {
@@ -131,7 +132,7 @@ suite('Decorations', () => {
       assert.deepStrictEqual(lastTexts(calls, dm.capturedValueDecorationType), ['  s = 5']);
       assert.deepStrictEqual(lastTexts(calls, dm.messageDecorationType), ['  → hello']);
       assert.deepStrictEqual(lastTexts(calls, dm.errorMessageDecorationType), ['  ✗ div by zero']);
-      assert.deepStrictEqual(lastTexts(calls, dm.hitCountDecorationType), ['  ×3']);
+      assert.deepStrictEqual(lastTexts(calls, dm.hitCountDecorationType), ['  ran 3×']);
       assert.strictEqual(lastRanges(calls, dm.coveredDecorationType).length, 1);
       assert.strictEqual(lastRanges(calls, dm.uncoveredDecorationType).length, 1);
       assert.strictEqual(lastRanges(calls, dm.dimmedDecorationType).length, 1);
@@ -143,7 +144,7 @@ suite('Decorations', () => {
       assert.deepStrictEqual(lastRanges(calls, dm.messageDecorationType), []);
       assert.deepStrictEqual(lastRanges(calls, dm.errorMessageDecorationType), []);
       assert.deepStrictEqual(lastRanges(calls, dm.errorLineDecorationType), []);
-      assert.deepStrictEqual(lastTexts(calls, dm.hitCountDecorationType), ['  ×3']);
+      assert.deepStrictEqual(lastTexts(calls, dm.hitCountDecorationType), ['  ran 3×']);
       assert.strictEqual(lastRanges(calls, dm.coveredDecorationType).length, 1);
       assert.strictEqual(lastRanges(calls, dm.dimmedDecorationType).length, 1);
     });
@@ -156,7 +157,7 @@ suite('Decorations', () => {
       assert.deepStrictEqual(lastTexts(calls, dm.capturedValueDecorationType), ['  s = 5']);
       assert.deepStrictEqual(lastTexts(calls, dm.messageDecorationType), ['  → hello']);
       assert.deepStrictEqual(lastTexts(calls, dm.errorMessageDecorationType), ['  ✗ div by zero']);
-      assert.deepStrictEqual(lastTexts(calls, dm.hitCountDecorationType), ['  ×3']);
+      assert.deepStrictEqual(lastTexts(calls, dm.hitCountDecorationType), ['  ran 3×']);
     });
 
     test('showScratchCoverage=false changes nothing on a test paint', () => {
@@ -175,6 +176,16 @@ suite('Decorations', () => {
       assert.strictEqual(lastRanges(calls, dm.coveredDecorationType).length, 1);
       assert.strictEqual(lastRanges(calls, dm.dimmedDecorationType).length, 1);
     });
+  });
+
+  test('every inline text has the inline background, a colour the manifest declares: code and ALchemist text do not look alike', () => {
+    const dm: any = new DecorationManager(__dirname);
+    const manifest = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../../package.json'), 'utf8'));
+    assert.ok(manifest.contributes.colors.some((c: { id: string }) => c.id === 'alchemist.inlineBackground'));
+    for (const type of [dm.capturedValueDecorationType, dm.messageDecorationType, dm.errorMessageDecorationType, dm.hitCountDecorationType]) {
+      assert.strictEqual(type.options.after.backgroundColor?.id, 'alchemist.inlineBackground');
+    }
+    dm.dispose();
   });
 
   suite('failure marks', () => {
@@ -208,6 +219,16 @@ suite('Decorations', () => {
       assert.deepStrictEqual(gutterLines(), [9]);
     });
 
+    test('a failed test that is no longer in the tree loses its bucket, and its mark with it', () => {
+      dm.setTestValues(makeBucket({ id: 'gone', failed: true, message: 'old', declaration: { file: TESTS, procedureLine: 9 } }));
+      dm.setTestValues(makeBucket({ id: 'kept', failed: true, message: 'new', declaration: { file: TESTS, procedureLine: 21 } }));
+      dm.keepTests(id => id === 'kept');
+      dm.paint(fakeEditor(TESTS, calls));
+      assert.deepStrictEqual(gutterLines(), [21]);
+      assert.deepStrictEqual(lastTexts(calls, text()), ['  ✗ new']);
+      assert.deepStrictEqual(dm.getBuckets().map(b => b.id), ['kept']);
+    });
+
     test('two failed tests in one file both keep the red gutter: one call, two ranges', () => {
       dm.setTestValues(makeBucket({ id: 'f1', failed: true, message: 'one', declaration: { file: TESTS, procedureLine: 9 } }));
       dm.setTestValues(makeBucket({ id: 'f2', failed: true, message: 'two', declaration: { file: TESTS, procedureLine: 21 } }));
@@ -227,7 +248,7 @@ suite('Decorations', () => {
       }));
       dm.paint(fakeEditor(LIB, calls));
       assert.deepStrictEqual(gutterLines(), [13], '1-based line 14');
-      assert.strictEqual(lastRanges(calls, text())[0].range.start.character, 4, '1-based column 5');
+      assert.deepStrictEqual(lastRanges(calls, text()), [], 'VS Code shows the message of a placed failure itself');
 
       calls.length = 0;
       dm.paint(fakeEditor(TESTS, calls));
@@ -235,10 +256,10 @@ suite('Decorations', () => {
       assert.deepStrictEqual(lastRanges(calls, text()), []);
     });
 
-    test('a failure position with no column starts at column 0', () => {
+    test('a failure position with no column still gets its gutter mark, and no second message', () => {
       dm.setTestValues(makeBucket({ id: 'f', failed: true, message: 'boom', failure: { file: TESTS, line: 3 } }));
       dm.paint(fakeEditor(TESTS, calls));
-      assert.strictEqual(lastRanges(calls, text())[0].range.start.character, 0);
+      assert.deepStrictEqual(lastRanges(calls, text()), []);
       assert.deepStrictEqual(gutterLines(), [2]);
     });
 
@@ -308,10 +329,16 @@ suite('Decorations', () => {
     setup(() => {
       dm = new DecorationManager(__dirname);
       calls = [];
-      // A value, a hit count and a failure mark in FILE; a value and a hit count in OTHER.
+      ran();
+      dm.setFocusedTest('t');
+    });
+    teardown(() => dm.dispose());
+
+    /** Test `t` ran: a value, a hit count and a failure mark in FILE; a value and a hit count in OTHER. */
+    function ran(): void {
       dm.setTestValues(makeBucket(
         {
-          id: 't', failed: true, message: 'boom', failure: { file: FILE, line: 5 },
+          id: 't', failed: true, message: 'boom', declaration: { file: FILE, procedureLine: 4 },
           captures: [capture('x', '7', 0), capture('y', '8', 0, 'S', OTHER)],
         },
         [
@@ -319,9 +346,7 @@ suite('Decorations', () => {
           ...coverageOf([{ id: 0, scope: 'S', line: 3, column: 1, hits: 4 }], 'src/Other.al'),
         ],
       ));
-      dm.setFocusedTest('t');
-    });
-    teardown(() => dm.dispose());
+    }
 
     test('nothing is dimmed before an edit', () => {
       assert.deepStrictEqual(colors(FILE), [undefined, undefined, undefined]);
@@ -380,6 +405,13 @@ suite('Decorations', () => {
       assert.deepStrictEqual(colors(FILE), ['disabledForeground', 'disabledForeground', 'disabledForeground']);
     });
 
+    test('a file that had unsaved edits when the run started stays stale: the runner read the file on disk', () => {
+      dm.markStale(FILE);
+      assert.strictEqual(dm.clearStale(dm.stamp(), [WS], [FILE.toUpperCase()]), false);
+      assert.deepStrictEqual(colors(FILE), ['disabledForeground', 'disabledForeground', 'disabledForeground']);
+      assert.strictEqual(dm.clearStale(dm.stamp(), [WS], []), true, 'saved before the next run');
+    });
+
     test('an edit during the run keeps a file stale that was stale before it', () => {
       dm.markStale(FILE);
       const startedAt = dm.stamp();
@@ -409,6 +441,167 @@ suite('Decorations', () => {
       dm.markStale(FILE);
       dm.clearAll();
       assert.strictEqual(dm.markStale(FILE), true);
+    });
+
+    suite('the lines of the last run follow the edits', () => {
+      /** An edit that replaces (sl, sc)-(el, ec) with `text`. Lines and columns are 0-based. */
+      const edit = (sl: number, sc: number, el: number, ec: number, text: string) =>
+        ({ range: { start: { line: sl, character: sc }, end: { line: el, character: ec } }, text });
+      /** The 0-based line of every inline text and gutter mark the last paint of FILE set. */
+      function rows(): number[] {
+        calls.length = 0;
+        dm.paint(fakeEditor(FILE, calls));
+        return calls.flatMap(c => c.ranges).map(r => r.range.start.line);
+      }
+      // The value and the hit count on line 3, the failure text and its gutter mark on line 5: rows 2, 2, 4, 4.
+      const sorted = () => rows().sort((a, b) => a - b);
+
+      test('before an edit they are where the run had them', () => {
+        assert.deepStrictEqual(sorted(), [2, 2, 4, 4]);
+        assert.strictEqual(dm.lineNow(FILE, 3), 3);
+      });
+
+      test('Enter at the end of a line above moves them all down one line', () => {
+        dm.markStale(FILE, [edit(1, 10, 1, 10, '\n    ')]);
+        assert.deepStrictEqual(sorted(), [3, 3, 5, 5]);
+        assert.strictEqual(dm.lineNow(FILE, 3), 4);
+      });
+
+      test('Enter at the end of their own line leaves them, and moves what is below', () => {
+        dm.markStale(FILE, [edit(2, 10, 2, 10, '\n')]);
+        assert.deepStrictEqual(sorted(), [2, 2, 5, 5]);
+      });
+
+      test('Enter at column 0 of their line moves them with the statement', () => {
+        dm.markStale(FILE, [edit(2, 0, 2, 0, '\n')]);
+        assert.deepStrictEqual(sorted(), [3, 3, 5, 5]);
+      });
+
+      test('Enter in the indentation of their line moves them too', () => {
+        dm.markStale(FILE, [edit(2, 4, 2, 4, '\n    ')], () => '    ');
+        assert.deepStrictEqual(sorted(), [3, 3, 5, 5]);
+      });
+
+      test('Enter after text on their line leaves them', () => {
+        dm.markStale(FILE, [edit(2, 4, 2, 4, '\n')], () => 'x :=');
+        assert.deepStrictEqual(sorted(), [2, 2, 5, 5]);
+      });
+
+      test('an edit below them, and typing inside a line, move nothing', () => {
+        dm.markStale(FILE, [edit(8, 0, 8, 0, '\n\n'), edit(2, 3, 2, 3, 'abc')]);
+        assert.deepStrictEqual(sorted(), [2, 2, 4, 4]);
+      });
+
+      test('a deleted line takes its texts with it and pulls up what is below', () => {
+        dm.markStale(FILE, [edit(2, 0, 3, 0, '')]);
+        assert.deepStrictEqual(sorted(), [3, 3]);
+        assert.strictEqual(dm.lineNow(FILE, 3), undefined);
+      });
+
+      test('edits add up, and an undo puts the lines back', () => {
+        dm.markStale(FILE, [edit(0, 0, 0, 0, 'a\nb\n')]);
+        dm.markStale(FILE, [edit(1, 1, 1, 1, '\n')]);
+        assert.deepStrictEqual(sorted(), [5, 5, 7, 7]);
+        dm.markStale(FILE, [edit(1, 1, 2, 0, '')]);
+        dm.markStale(FILE, [edit(0, 0, 2, 0, '')]);
+        assert.deepStrictEqual(sorted(), [2, 2, 4, 4]);
+      });
+
+      test('two edits of one event are both in the positions of the text before it', () => {
+        dm.markStale(FILE, [edit(0, 0, 0, 0, '\n'), edit(3, 0, 3, 0, '\n')]);
+        assert.deepStrictEqual(sorted(), [3, 3, 6, 6]);
+      });
+
+      test('another file keeps its lines', () => {
+        dm.markStale(OTHER, [edit(0, 0, 0, 0, '\n\n')]);
+        assert.deepStrictEqual(sorted(), [2, 2, 4, 4]);
+      });
+
+      test('a run that started after the edits has the lines of the text as it is: the edits are forgotten', () => {
+        dm.markStale(FILE, [edit(0, 0, 0, 0, '\n')]);
+        const startedAt = dm.stamp();
+        ran();
+        dm.clearStale(startedAt, [WS]);
+        assert.deepStrictEqual(sorted(), [2, 2, 4, 4]);
+      });
+
+      test('a run that started between two edits keeps only the later one', () => {
+        dm.markStale(FILE, [edit(0, 0, 0, 0, '\n')]);
+        const startedAt = dm.stamp();
+        dm.markStale(FILE, [edit(0, 0, 0, 0, '\n\n')]);
+        ran();
+        assert.strictEqual(dm.clearStale(startedAt, [WS]), false, 'still stale');
+        assert.deepStrictEqual(sorted(), [4, 4, 6, 6]);
+      });
+
+      test('a stopped run: the test that finished has the lines of the text the run started with', () => {
+        dm.markStale(FILE, [edit(0, 0, 0, 0, '\n')]);
+        dm.stamp();
+        ran();
+        assert.deepStrictEqual(sorted(), [2, 2, 4, 4]);
+        assert.strictEqual(dm.isStale(FILE), true, 'no run completed');
+      });
+
+      /** Test `u`, which is not run again: its failure mark is on line 7 of FILE. */
+      const other = () => dm.setTestValues(makeBucket({ id: 'u', failed: true, message: 'u', declaration: { file: FILE, procedureLine: 6 } }));
+
+      test('a run of some tests: a test that did not run keeps its lines following the edits from before it', () => {
+        other();
+        dm.markStale(FILE, [edit(0, 0, 0, 0, '\n')]);
+        const startedAt = dm.stamp();
+        ran();
+        assert.strictEqual(dm.clearStale(startedAt, [WS]), true);
+        // `t` where the run had it, the mark and text of `u` one row down.
+        assert.deepStrictEqual(sorted(), [2, 2, 4, 4, 7, 7]);
+        assert.strictEqual(dm.lineNow(FILE, 3), 3);
+        assert.strictEqual(dm.lineNow(FILE, 3, 'u'), 4);
+        dm.setFocusedTest('u');
+        assert.strictEqual(dm.lineNow(FILE, 3), 4, 'the focused test is the one a file shows');
+        // The hit count and the failure mark of `t` stay on its own rows.
+        assert.deepStrictEqual(sorted(), [2, 4, 4, 7, 7]);
+        dm.setFocusedTest('t');
+
+        const again = dm.stamp();
+        other();
+        dm.clearStale(again, [WS]);
+        assert.deepStrictEqual(sorted(), [2, 2, 4, 4, 6, 6]);
+      });
+
+      test('a file with unsaved edits when the run started keeps the edits since it last ran saved, and only those', () => {
+        other();
+        dm.markStale(FILE, [edit(0, 0, 0, 0, '\n')]);
+        const first = dm.stamp([FILE]);
+        ran();
+        assert.strictEqual(dm.clearStale(first, [WS], [FILE]), false);
+        assert.deepStrictEqual(sorted(), [3, 3, 5, 5, 7, 7], 'the runner read the file on disk');
+
+        const saved = dm.stamp();
+        ran();
+        dm.clearStale(saved, [WS]);
+        assert.deepStrictEqual(sorted(), [2, 2, 4, 4, 7, 7]);
+
+        dm.markStale(FILE, [edit(0, 0, 0, 0, '\n\n')]);
+        const unsaved = dm.stamp([FILE.toUpperCase()]);
+        ran();
+        dm.clearStale(unsaved, [WS], [FILE]);
+        assert.deepStrictEqual(sorted(), [4, 4, 6, 6, 9, 9], '`u` still follows the first edit too');
+      });
+
+      test('a test that left the tree no longer holds edits back', () => {
+        other();
+        dm.markStale(FILE, [edit(0, 0, 0, 0, '\n')]);
+        dm.keepTests(id => id === 't');
+        assert.strictEqual(dm.lineNow(FILE, 7, 'u'), 8, 'until a run ends');
+        const startedAt = dm.stamp();
+        ran();
+        dm.clearStale(startedAt, [WS]);
+        assert.strictEqual(dm.lineNow(FILE, 7, 'u'), 7);
+      });
+
+      test('a line that no longer fits the document is not painted', () => {
+        dm.markStale(FILE, [edit(0, 0, 0, 0, '\n'.repeat(36))]);
+        assert.deepStrictEqual(sorted(), [38, 38]);
+      });
     });
   });
 

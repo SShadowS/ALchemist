@@ -1,11 +1,14 @@
 import * as path from 'path';
 import { IterationData, IterationStep, LoopInfo, LoopChangeEvent } from './types';
+import { normalizePath, pathsEqual } from './iterationViewSync';
 
 type ChangeListener = (event: LoopChangeEvent) => void;
 
 export class IterationStore {
   private loops = new Map<string, { info: LoopInfo; steps: IterationStep[] }>();
   private listeners: ChangeListener[] = [];
+  /** The loop `setIteration` was last called for. */
+  private lastStepped: string | undefined;
 
   load(iterations: IterationData[], workspacePath: string): void {
     this.loops.clear();
@@ -42,6 +45,46 @@ export class IterationStore {
 
   getLoops(): LoopInfo[] {
     return Array.from(this.loops.values()).map((l) => ({ ...l.info }));
+  }
+
+  /**
+   * One run per loop of the source: what the lenses, the cursor and the editor act on. The runner lists an inner loop
+   * once per time it ran; the run of the outer loop's current iteration counts, and with the outer loop at All its first.
+   */
+  getVisibleLoops(): LoopInfo[] {
+    const parentOf = (info: LoopInfo) => (info.parentLoopId === null ? undefined : this.loops.get(info.parentLoopId)?.info);
+    // Capped at the number of loops: a parent chain that loops back must not hang.
+    const depth = (info: LoopInfo): number => {
+      let d = 0;
+      for (let p = parentOf(info); p && d < this.loops.size; p = parentOf(p)) { d++; }
+      return d;
+    };
+    const taken = new Set<string>();
+    const lines = new Set<string>();
+    const visible: LoopInfo[] = [];
+    // Outer loops first, in the runner's order within a depth.
+    const infos = Array.from(this.loops.values(), l => l.info);
+    const depths = new Map(infos.map(i => [i.loopId, depth(i)]));
+    for (const info of [...infos].sort((a, b) => depths.get(a.loopId)! - depths.get(b.loopId)!)) {
+      const parent = parentOf(info);
+      if (parent && (!taken.has(parent.loopId) || (parent.currentIteration > 0 && parent.currentIteration !== info.parentIteration))) { continue; }
+      // ponytail: a loop that ran twice in one outer iteration (or twice outside any loop) shows its first run only; the table reaches the others.
+      const line = `${normalizePath(info.sourceFile)}:${info.loopLine}`;
+      if (lines.has(line)) { continue; }
+      lines.add(line);
+      taken.add(info.loopId);
+      visible.push({ ...info });
+    }
+    // Back in the runner's order.
+    const order = new Map(infos.map((i, n) => [i.loopId, n]));
+    return visible.sort((a, b) => order.get(a.loopId)! - order.get(b.loopId)!);
+  }
+
+  /** The stepped loop of a file that the editor and the hover show: the one stepped last, also a run only the table reaches. */
+  steppedLoop(file: string): LoopInfo | undefined {
+    const inFile = (l: LoopInfo) => l.currentIteration > 0 && pathsEqual(l.sourceFile, file);
+    const last = this.lastStepped === undefined ? undefined : this.loops.get(this.lastStepped)?.info;
+    return last && inFile(last) ? { ...last } : this.getVisibleLoops().find(inFile);
   }
 
   getLoop(loopId: string): LoopInfo {
@@ -84,6 +127,7 @@ export class IterationStore {
     if (entry.steps.length === 0) return undefined;
     const clamped = Math.max(1, Math.min(n, entry.info.iterationCount));
     entry.info.currentIteration = clamped;
+    this.lastStepped = loopId;
     this.fire({ loopId, kind: 'iteration-changed' });
     return this.getStep(loopId, clamped);
   }
@@ -112,6 +156,26 @@ export class IterationStore {
     if (!entry) throw new Error(`Unknown loopId: ${loopId}`);
     entry.info.currentIteration = 0;
     this.fire({ loopId, kind: 'show-all' });
+  }
+
+  /** Shows a loop at iteration `n` (0: All) with the loops around it at the iterations it ran in. Fires only for what changes. */
+  showIteration(loopId: string, n: number): void {
+    const chain: Array<{ id: string; n: number }> = [];
+    let id: string | null = loopId, at = n;
+    // A parent chain that loops back must not hang.
+    while (id !== null && !chain.some(c => c.id === id)) {
+      const info: LoopInfo | undefined = this.loops.get(id)?.info;
+      if (!info) { break; }
+      chain.unshift({ id, n: at });
+      at = info.parentIteration ?? 0;
+      id = info.parentLoopId;
+    }
+    for (const c of chain) {
+      // The loop itself must also be the one stepped last: that one is painted.
+      const shown = this.getCurrentIteration(c.id) === c.n && (c.id !== loopId || c.n === 0 || this.lastStepped === c.id);
+      if (shown) { continue; }
+      if (c.n === 0) { this.showAll(c.id); } else { this.setIteration(c.id, c.n); }
+    }
   }
 
   isShowingAll(loopId: string): boolean {

@@ -246,6 +246,154 @@ suite('IterationStore — nested loops', () => {
   });
 });
 
+suite('IterationStore: showIteration', () => {
+  let store: IterationStore;
+  let events: string[];
+  const now = (id: string) => store.getLoop(id).currentIteration;
+  setup(() => {
+    store = new IterationStore();
+    store.load(makeNestedLoops(), '/ws');
+    events = [];
+    store.onDidChange(e => { events.push(`${e.kind} ${e.loopId}`); });
+  });
+
+  test('it steps the loop to the iteration', () => {
+    store.showIteration('L0', 2);
+    assert.strictEqual(now('L0'), 2);
+  });
+
+  test('it steps the outer loop to the iteration the inner loop ran in, and the inner one is the one shown', () => {
+    store.setIteration('L0', 1);
+    store.showIteration('L1-i2', 1);
+    assert.deepStrictEqual([now('L0'), now('L1-i2')], [2, 1]);
+    assert.deepStrictEqual(store.getVisibleLoops().map(l => l.loopId), ['L0', 'L1-i2']);
+    assert.strictEqual(store.steppedLoop(path.resolve('/ws', 'src/Test.al'))?.loopId, 'L1-i2');
+  });
+
+  test('iteration 0, before the first, is All, inside the right outer iteration', () => {
+    store.setIteration('L1-i2', 2);
+    store.showIteration('L1-i2', 0);
+    assert.deepStrictEqual([now('L0'), now('L1-i2')], [2, 0]);
+  });
+
+  test('the iteration already shown fires nothing', () => {
+    store.showIteration('L1-i1', 2);
+    events.length = 0;
+    store.showIteration('L1-i1', 2);
+    assert.deepStrictEqual(events, []);
+    store.showIteration('L1-i1', 0);
+    events.length = 0;
+    store.showIteration('L1-i1', 0);
+    assert.deepStrictEqual(events, []);
+  });
+
+  test('back in the outer loop, the outer loop is the one shown again', () => {
+    store.showIteration('L1-i1', 2);
+    store.showIteration('L0', 1);
+    assert.strictEqual(store.steppedLoop(path.resolve('/ws', 'src/Test.al'))?.loopId, 'L0');
+  });
+
+  test('a loop that is not loaded, or has no iterations, is left alone', () => {
+    store.showIteration('nope', 1);
+    assert.deepStrictEqual(events, []);
+    store.load([{ ...makeSingleLoop()[0], iterationCount: 0, steps: [] }], '/ws');
+    store.showIteration('L0', 1);
+    assert.strictEqual(now('L0'), 0);
+  });
+
+  test('a parent chain that loops back does not hang', () => {
+    const [outer, inner] = makeNestedLoops();
+    store.load([{ ...outer, parentLoopId: 'L1-i1', parentIteration: 1 }, inner], '/ws');
+    store.showIteration('L1-i1', 2);
+    assert.strictEqual(now('L1-i1'), 2);
+  });
+});
+
+suite('IterationStore: one loop per loop of the source', () => {
+  const ids = (store: IterationStore) => store.getVisibleLoops().map(l => l.loopId);
+  const nested = () => {
+    const store = new IterationStore();
+    store.load(makeNestedLoops(), '/ws');
+    return store;
+  };
+  const copy = (loopId: string, over: Partial<IterationData>): IterationData => ({ ...makeNestedLoops()[1], loopId, ...over });
+
+  test('an inner loop is the run of the outer loop\'s current iteration', () => {
+    const store = nested();
+    store.setIteration('L0', 2);
+    assert.deepStrictEqual(ids(store), ['L0', 'L1-i2']);
+    store.setIteration('L0', 1);
+    assert.deepStrictEqual(ids(store), ['L0', 'L1-i1']);
+  });
+
+  test('with the outer loop at All it is the first run', () => {
+    assert.deepStrictEqual(ids(nested()), ['L0', 'L1-i1']);
+  });
+
+  test('an outer iteration that did not reach the inner loop has none', () => {
+    const store = nested();
+    store.setIteration('L0', 3);
+    assert.deepStrictEqual(ids(store), ['L0']);
+  });
+
+  test('a loop three deep follows the run of its own outer loop, whatever the order the runner listed them in', () => {
+    const store = new IterationStore();
+    const deep = (loopId: string, parentLoopId: string) => copy(loopId, { loopLine: 7, loopEndLine: 7, parentLoopId, parentIteration: 1 });
+    store.load([deep('D-of-i2', 'L1-i2'), deep('D-of-i1', 'L1-i1'), ...makeNestedLoops()], '/ws');
+    assert.deepStrictEqual(ids(store).sort(), ['D-of-i1', 'L0', 'L1-i1']);
+    store.setIteration('L0', 2);
+    assert.deepStrictEqual(ids(store).sort(), ['D-of-i2', 'L0', 'L1-i2']);
+  });
+
+  test('a loop that ran twice outside any loop, or twice in one outer iteration, is its first run', () => {
+    const store = new IterationStore();
+    store.load([...makeNestedLoops(), copy('L1-i1-again', {}), { ...makeNestedLoops()[0], loopId: 'L0-again' }], '/ws');
+    assert.deepStrictEqual(ids(store), ['L0', 'L1-i1']);
+  });
+
+  test('the same line in two files is two loops', () => {
+    const store = new IterationStore();
+    store.load([makeNestedLoops()[0], { ...makeNestedLoops()[0], loopId: 'B', sourceFile: 'src/B.al' }], '/ws');
+    assert.deepStrictEqual(ids(store), ['L0', 'B']);
+  });
+
+  test('steppedLoop: a run the table stepped is shown, though the outer loop at All counts its first run', () => {
+    const store = nested();
+    store.setIteration('L1-i2', 2);
+    const stepped = store.steppedLoop(path.resolve('/ws', 'src/Test.al'));
+    assert.strictEqual(stepped?.loopId, 'L1-i2');
+    assert.strictEqual(stepped?.currentIteration, 2);
+    assert.strictEqual(store.steppedLoop(path.resolve('/ws', 'src/Other.al')), undefined);
+    store.setIteration('L0', 1);
+    store.setIteration('L1-i2', 1);
+    assert.strictEqual(store.steppedLoop(path.resolve('/ws', 'src/Test.al'))?.loopId, 'L1-i2', 'also with the outer loop on another iteration');
+    store.showAll('L1-i2');
+    assert.strictEqual(store.steppedLoop(path.resolve('/ws', 'src/Test.al'))?.loopId, 'L0');
+  });
+
+  test('steppedLoop: the loop of the file stepped last, among those that count', () => {
+    const store = nested();
+    const stepped = () => store.steppedLoop(path.resolve('/ws', 'src/Test.al'))?.loopId;
+    assert.strictEqual(stepped(), undefined);
+    store.setIteration('L1-i1', 2);
+    store.setIteration('L0', 1);
+    assert.strictEqual(stepped(), 'L0');
+    store.setIteration('L1-i1', 1);
+    assert.strictEqual(stepped(), 'L1-i1');
+    assert.strictEqual(store.steppedLoop(path.resolve('/ws', 'src/Other.al')), undefined);
+    store.showAll('L1-i1');
+    assert.strictEqual(stepped(), 'L0');
+    // The run of iteration 1 is still at 1, but the outer loop is at 2 now: it does not count.
+    store.setIteration('L1-i1', 1);
+    store.setIteration('L0', 2);
+    store.showAll('L0');
+    assert.strictEqual(stepped(), 'L1-i1', 'at All the first run counts again');
+    store.setIteration('L0', 2);
+    store.showAll('L1-i2');
+    assert.strictEqual(stepped(), 'L0');
+  });
+});
+
 suite('IterationStore — changed values', () => {
   test('getChangedValues returns changed variable names', () => {
     const store = new IterationStore();

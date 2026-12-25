@@ -2,23 +2,23 @@
 import * as vscode from 'vscode';
 
 type Start = (token: vscode.CancellationToken) => Promise<void>;
-interface Waiting { start: Start; replaceable: boolean; resolve: () => void; reject: (err: unknown) => void; }
+interface Waiting { start: Start; replaceable: boolean; kind: string; resolve: () => void; reject: (err: unknown) => void; }
 
 export class LatestRun {
-  private current?: { cts: vscode.CancellationTokenSource; replaceable: boolean };
+  private current?: { cts: vscode.CancellationTokenSource; replaceable: boolean; kind: string };
   private waiting: Waiting[] = [];
 
   /**
-   * Runs `start` when nothing else runs. A replaceable request cancels a running replaceable run and
+   * Runs `start` when nothing else runs. A replaceable request cancels a running replaceable run of its `kind` and
    * replaces a waiting one. Settles as `start` does, or resolves unstarted when a newer request replaced it.
    */
-  request(start: Start, replaceable: boolean): Promise<void> {
+  request(start: Start, replaceable: boolean, kind = 'tests'): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       if (replaceable) {
-        this.dropReplaceable();
-        if (this.current?.replaceable) { this.current.cts.cancel(); }
+        this.dropReplaceable(kind);
+        if (this.current?.replaceable && this.current.kind === kind) { this.current.cts.cancel(); }
       }
-      this.waiting.push({ start, replaceable, resolve, reject });
+      this.waiting.push({ start, replaceable, kind, resolve, reject });
       if (!this.current) { this.next(); }
     });
   }
@@ -29,10 +29,12 @@ export class LatestRun {
     this.current?.cts.cancel();
   }
 
-  private dropReplaceable(): void {
+  /** Drops the waiting replaceable requests: of one kind, or all. */
+  private dropReplaceable(kind?: string): void {
     this.waiting = this.waiting.filter(w => {
-      if (w.replaceable) { w.resolve(); }
-      return !w.replaceable;
+      const drop = w.replaceable && (kind === undefined || w.kind === kind);
+      if (drop) { w.resolve(); }
+      return !drop;
     });
   }
 
@@ -40,7 +42,7 @@ export class LatestRun {
     const entry = this.waiting.shift();
     if (!entry) { return; }
     const cts = new vscode.CancellationTokenSource();
-    this.current = { cts, replaceable: entry.replaceable };
+    this.current = { cts, replaceable: entry.replaceable, kind: entry.kind };
     const ended = () => { cts.dispose(); this.current = undefined; this.next(); };
     (async () => entry.start(cts.token))().then(
       () => { ended(); entry.resolve(); },

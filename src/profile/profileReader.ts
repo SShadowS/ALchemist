@@ -12,6 +12,13 @@ export interface RoutineOps {
   total: number;
 }
 
+/** A path without the runner's `\\?\` prefix, as an editor has it: `\\?\UNC\server\share` is `\\server\share`. */
+function plainPath(p: string): string {
+  const m = /^[\\/]{2}\?[\\/](UNC[\\/])?/i.exec(p);
+  if (!m) { return p; }
+  return (m[1] ? p.slice(0, 2) : '') + p.slice(m[0].length);
+}
+
 /** The path of a `file:` url, the runner's `file:////%3F/C:/...` form included; undefined for any other url. */
 export function profileFilePath(url: string): string | undefined {
   let p: string;
@@ -20,7 +27,8 @@ export function profileFilePath(url: string): string | undefined {
     if (u.protocol !== 'file:') { return undefined; }
     p = decodeURIComponent(u.pathname);
   } catch { return undefined; }
-  if (p.startsWith('//?/')) { return p.slice(4); }
+  const plain = plainPath(p);
+  if (plain !== p) { return plain; }
   return /^\/[A-Za-z]:/.test(p) ? p.slice(1) : p;
 }
 
@@ -94,6 +102,41 @@ function addProfile(routines: Map<string, RoutineOps>, json: unknown): void {
     if (existing) { existing.count += count; } else { r.ops.push({ name: op.callFrame.functionName, count }); }
     r.total += count;
   }
+}
+
+/** One statement line of a workspace file and the record operations it made. `line` is 0-based. */
+export interface LineOps {
+  file: string;
+  line: number;
+  ops: { name: string; count: number }[];
+  total: number;
+}
+
+/**
+ * The record operations per line, from `alRunner.recordOperations` of the files of one run (runners that list them).
+ * Entries that differ only in filters, key or test are one operation. An entry without a file is skipped.
+ */
+export function readLineOps(jsons: unknown[]): LineOps[] {
+  const lines = new Map<string, LineOps>();
+  for (const json of jsons) {
+    const raw = (json as { alRunner?: { recordOperations?: unknown } | null } | null | undefined)?.alRunner?.recordOperations;
+    for (const e of Array.isArray(raw) ? raw as Array<Record<string, unknown> | null> : []) {
+      if (typeof e?.file !== 'string' || !Number.isInteger(e.line) || (e.line as number) < 0 || !Number.isInteger(e.count)
+        || typeof e.operation !== 'string' || typeof e.tableName !== 'string' || typeof e.temporary !== 'boolean') { continue; }
+      const file = plainPath(e.file);
+      const line = e.line as number;
+      const key = JSON.stringify([file, line]);
+      let l = lines.get(key);
+      if (!l) { l = { file, line, ops: [], total: 0 }; lines.set(key, l); }
+      const name = `${e.operation} "${e.tableName}"${e.temporary ? ' (temporary)' : ''}`;
+      const existing = l.ops.find(o => o.name === name);
+      if (existing) { existing.count += e.count as number; } else { l.ops.push({ name, count: e.count as number }); }
+      l.total += e.count as number;
+    }
+  }
+  const list = [...lines.values()];
+  for (const l of list) { l.ops.sort(byCount); }
+  return list.sort((a, b) => b.total - a.total || (a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line));
 }
 
 /** Total largest first; a tie goes by routine name. */

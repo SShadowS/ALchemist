@@ -64,6 +64,14 @@ suite('CoverageHoverProvider: a stepped loop', () => {
   }
   const text = (line: number, file = FILE): string | undefined => hover(line, file)?.contents?.[0]?.value;
 
+  test('after an edit that added a line above the loop, the hover is on the line the statement is on now', () => {
+    store.setIteration('L0', 2);
+    dm.markStale(FILE, [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } }, text: '\n' }]);
+    assert.ok(text(12)!.includes('i = 2  (was 1)'), text(12));
+    assert.ok(text(13)!.includes('last = same'), 'the last line of the loop moved too');
+    assert.ok(!text(11)?.includes('i = 2'), 'not on the line it was on in the run');
+  });
+
   test('lists the values of that iteration for the statements on the hovered line, with what they were', () => {
     store.setIteration('L0', 2);
     const t = text(11)!;
@@ -113,18 +121,40 @@ suite('CoverageHoverProvider: a stepped loop', () => {
     assert.strictEqual(hover(10), undefined, 'the loop line itself has no navigation hover');
   });
 
-  test('the innermost stepped loop decides', () => {
-    store.load([loopOf(), loopOf({
-      loopId: 'inner', loopLine: 11, loopEndLine: 11, parentLoopId: 'L0', parentIteration: 1, iterationCount: 2,
-      steps: [1, 2].map(iteration => ({
-        iteration, capturedValues: [{ variableName: 'j', value: `j${iteration}`, scopeName: 'S', statementId: 1 }],
-        messages: [], linesExecuted: [11],
-      })),
-    })], WS);
+  /** An inner loop on line 11, once per outer iteration, with values that name the outer iteration. */
+  const withInner = () => store.load([loopOf(), ...[1, 2, 3].map(outer => loopOf({
+    loopId: `inner${outer}`, loopLine: 11, loopEndLine: 11, parentLoopId: 'L0', parentIteration: outer, iterationCount: 2,
+    steps: [1, 2].map(iteration => ({
+      iteration, capturedValues: [{ variableName: 'j', value: `j${outer}.${iteration}`, scopeName: 'S', statementId: 1 }],
+      messages: [], linesExecuted: [11],
+    })),
+  }))], WS);
+
+  test('of an outer and an inner loop the one stepped last decides, as it does for the inline text', () => {
+    withInner();
     store.setIteration('L0', 3);
-    store.setIteration('inner', 2);
+    store.setIteration('inner3', 2);
     const t = text(11)!;
-    assert.ok(t.includes('**Iteration 2 of 2**') && t.includes('j = j2  (was j1)'), t);
+    assert.ok(t.includes('**Iteration 2 of 2**') && t.includes('j = j3.2  (was j3.1)'), t);
+    store.setIteration('L0', 3);
+    assert.ok(text(11)!.includes('**Iteration 3 of 3**'), text(11));
+  });
+
+  test('a stepped run of the inner loop does not count once the outer loop is on another iteration', () => {
+    withInner();
+    store.setIteration('inner1', 2);
+    store.setIteration('L0', 2);
+    store.setIteration('inner2', 1);
+    assert.ok(text(11)!.includes('j = j2.1'), text(11));
+    store.showAll('inner2');
+    assert.ok(text(11)!.includes('**Iteration 2 of 3**'), 'the outer loop, not the run of iteration 1');
+  });
+
+  test('a line of the outer loop outside the inner loop that was stepped last shows the All view, as the editor does', () => {
+    withInner();
+    store.setIteration('L0', 2);
+    store.setIteration('inner2', 1);
+    assert.ok(!text(12)?.includes('Iteration'), text(12));
   });
 
   test('with no statement table for the file there is no iteration hover', () => {

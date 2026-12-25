@@ -37,6 +37,9 @@ interface PendingRequest {
   streamed: boolean;
 }
 
+/** The error of a run that a cancel dropped before it was sent. */
+export const CANCELLED_UNSENT = 'The run was cancelled before it reached AL Runner.';
+
 export class ServerProcess {
   private proc: cp.ChildProcessWithoutNullStreams | undefined;
   private ready = false;
@@ -50,6 +53,10 @@ export class ServerProcess {
   /** True while dispatchWhenReady is awaiting readyPromise (prevents duplicate dispatchers). */
   private dispatching = false;
   private caps: Promise<ReadonlySet<string>> | undefined;
+  /** How many processes in a row ended before `ready`. */
+  private earlyExits = 0;
+  /** The end of what the current process wrote to stderr, shown when it ends before `ready`. */
+  private stderrTail = '';
 
   constructor(private readonly opts: ServerProcessOptions) {}
 
@@ -88,6 +95,11 @@ export class ServerProcess {
    * loop starts processing it).
    */
   async cancel(): Promise<void> {
+    // A run still in the queue never reaches the runner: its cancel would be answered before it starts.
+    const isRun = (r: PendingRequest) => ['runtests', 'execute'].includes((r.payload as { command?: string }).command ?? '');
+    const unsent = this.queue.filter(isRun);
+    this.queue = this.queue.filter(r => !isRun(r));
+    for (const r of unsent) { r.reject(new Error(CANCELLED_UNSENT)); }
     if (this.disposed || !this.proc) { return; }
     try {
       this.proc.stdin.write(JSON.stringify({ command: 'cancel' }) + '\n');
@@ -146,8 +158,14 @@ export class ServerProcess {
     this.readyPromise = new Promise<void>((res) => {
       this.readyResolve = res;
     });
+    // The stream decodes, so a character split across two chunks arrives whole.
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
     // Attach listeners synchronously so they're in place before any setImmediate/setTimeout fires.
     child.stdout.on('data', (chunk) => this.handleStdout(chunk));
+    // Unread, the stderr pipe fills up and the runner blocks on its next write.
+    this.stderrTail = '';
+    child.stderr.on('data', (chunk) => { this.stderrTail = (this.stderrTail + chunk).slice(-2000); });
     child.on('exit', (code) => this.handleExit(code));
     child.on('error', (err) => this.handleProcError(err));
   }
@@ -182,8 +200,8 @@ export class ServerProcess {
     }
   }
 
-  private handleStdout(chunk: Buffer | string): void {
-    this.buffer += typeof chunk === 'string' ? chunk : chunk.toString();
+  private handleStdout(chunk: string): void {
+    this.buffer += chunk;
     let idx;
     while ((idx = this.buffer.indexOf('\n')) >= 0) {
       const line = this.buffer.slice(0, idx).trim();
@@ -198,6 +216,7 @@ export class ServerProcess {
       if (!this.ready) {
         if (obj && obj.ready === true) {
           this.ready = true;
+          this.earlyExits = 0;
           this.readyResolve?.();
         }
         continue;
@@ -241,10 +260,18 @@ export class ServerProcess {
     this.pump();
   }
 
-  private handleExit(_code: number | null): void {
+  /** Rejects every request that was not sent yet. */
+  private failWaiting(err: Error): void {
+    const waiting = this.queue;
+    this.queue = [];
+    for (const req of waiting) { req.reject(err); }
+  }
+
+  private handleExit(code: number | null): void {
     if (this.disposed) { return; }
 
     const wasInFlight = this.inFlight;
+    const wasReady = this.ready;
     this.proc = undefined;
     this.ready = false;
 
@@ -252,6 +279,13 @@ export class ServerProcess {
     this.readyResolve?.();
     this.readyPromise = undefined;
     this.readyResolve = undefined;
+
+    if (!wasReady && ++this.earlyExits >= 2) {
+      // It ended before `ready` twice in a row: the waiting requests fail, and none starts it again.
+      const stderr = this.stderrTail.trim();
+      this.failWaiting(new Error(`AL Runner ended before it was ready (exit code ${code ?? 'none'}).${stderr && `\n${stderr}`}`));
+      return;
+    }
 
     if (wasInFlight && !wasInFlight.retried && !wasInFlight.streamed) {
       // In-flight request that hasn't streamed any events yet: re-queue with
@@ -294,6 +328,13 @@ export class ServerProcess {
         ? new Error('AL Runner crashed mid-stream after partial test events were delivered')
         : err;
       req.reject(surfaced);
+    } else if (!this.ready) {
+      // The runner did not start (no such file): every waiting request fails, and none starts it again.
+      this.proc = undefined;
+      this.failWaiting(err);
+      this.readyResolve?.();
+      this.readyPromise = undefined;
+      this.readyResolve = undefined;
     }
   }
 

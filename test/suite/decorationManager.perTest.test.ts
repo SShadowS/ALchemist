@@ -176,7 +176,7 @@ suite('DecorationManager: the scratch result', () => {
     const d = dm as any;
     assert.deepStrictEqual(lastTexts(calls, d.capturedValueDecorationType), ['  s = 5']);
     assert.deepStrictEqual(lastTexts(calls, d.messageDecorationType), ['  \u2192 hello']);
-    assert.deepStrictEqual(lastTexts(calls, d.hitCountDecorationType), ['  \u00D73']);
+    assert.deepStrictEqual(lastTexts(calls, d.hitCountDecorationType), ['  ran 3\u00D7']);
     assert.strictEqual(lastRanges(calls, d.coveredDecorationType).length, 1);
     assert.strictEqual(lastRanges(calls, d.uncoveredDecorationType).length, 1);
     assert.strictEqual(lastRanges(calls, d.dimmedDecorationType).length, 1, 'the line that did not run is dimmed');
@@ -232,12 +232,16 @@ suite('DecorationManager: how values render', () => {
     assert.deepStrictEqual(textsFor(['1']), ['  myInt = 1']);
   });
 
-  test('two values are joined by a pipe', () => {
-    assert.deepStrictEqual(textsFor(['2', '5']), ['  myInt = 2 | 5']);
+  test('two values render as the last and how many there were', () => {
+    assert.deepStrictEqual(textsFor(['2', '5']), ['  myInt = 5  (last of 2)']);
   });
 
-  test('a loop renders as first, last and the count', () => {
-    assert.deepStrictEqual(textsFor(['2', '3', '4', '5', '6', '7', '8', '9', '10', '56']), ['  myInt = 2 \u2025 56  (\u00D710)']);
+  test('a loop renders the same way', () => {
+    assert.deepStrictEqual(textsFor(['2', '3', '4', '5', '6', '7', '8', '9', '10', '56']), ['  myInt = 56  (last of 10)']);
+  });
+
+  test('an empty value is written out', () => {
+    assert.deepStrictEqual(textsFor(['']), ['  myInt = (empty)']);
   });
 
   test('captures of one statement that differ only in the case of the name are one group', () => {
@@ -246,7 +250,7 @@ suite('DecorationManager: how values render', () => {
     dm.setTestValues(makeBucket({ id: A, captures: [capture('myint', '1', 0), capture('myInt', '2', 0)] }, stmtOn(1)));
     dm.setFocusedTest(A);
     dm.paint(fakeEditor(FILE, calls));
-    assert.deepStrictEqual(lastTexts(calls, (dm as any).capturedValueDecorationType), ['  myint = 1 | 2']);
+    assert.deepStrictEqual(lastTexts(calls, (dm as any).capturedValueDecorationType), ['  myint = 2  (last of 2)']);
     dm.dispose();
   });
 
@@ -274,15 +278,13 @@ suite('formatCaptureGroup', () => {
     assert.strictEqual(formatCaptureGroup(['42']), '42');
   });
 
-  test('two values joined by pipe', () => {
-    assert.strictEqual(formatCaptureGroup(['1', '2']), '1 | 2');
+  test('two or more values: the last, and how many', () => {
+    assert.strictEqual(formatCaptureGroup(['1', '2']), '2  (last of 2)');
+    assert.strictEqual(formatCaptureGroup(['2', '3', '4', '56']), '56  (last of 4)');
   });
 
-  test('three values joined by pipe', () => {
-    assert.strictEqual(formatCaptureGroup(['a', 'b', 'c']), 'a | b | c');
-  });
-
-  test('four or more values use compact form', () => {
-    assert.strictEqual(formatCaptureGroup(['2', '3', '4', '56']), '2 \u2025 56  (\u00D74)');
+  test('an empty value is written out, alone or as the last', () => {
+    assert.strictEqual(formatCaptureGroup(['']), '(empty)');
+    assert.strictEqual(formatCaptureGroup(['a', '']), '(empty)  (last of 2)');
   });
 });

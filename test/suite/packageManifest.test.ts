@@ -15,6 +15,14 @@ const paletteWhen = (command: string) => palette.find(p => p.command === command
 const binding = (command: string) => keybindings.find(k => k.command === command);
 
 suite('package.json', () => {
+  test('every colour default is hex: VS Code drops an rgba() default without a word', () => {
+    for (const c of contributes.colors as Array<{ id: string; defaults: Record<string, string> }>) {
+      for (const [theme, value] of Object.entries(c.defaults)) {
+        assert.match(value, /^#([0-9a-f]{6}|[0-9a-f]{8})$/i, `${c.id} ${theme}`);
+      }
+    }
+  });
+
   test('the settings are exactly the five of the spec', () => {
     assert.deepStrictEqual(Object.keys(contributes.configuration.properties).sort(), [
       'alchemist.alRunnerPath',
@@ -23,8 +31,20 @@ suite('package.json', () => {
       'alchemist.showHitCounts',
       'alchemist.showInlineValues',
       'alchemist.showScratchCoverage',
+      'alchemist.stopAfterFirstFailure',
       'alchemist.tddMode',
+      'alchemist.testTimeoutSecs',
     ]);
+  });
+
+  test('stop after the first failure is off, and the test time limit is 0 (the runner\'s own) by default', () => {
+    const stop = contributes.configuration.properties['alchemist.stopAfterFirstFailure'];
+    assert.strictEqual(stop.type, 'boolean');
+    assert.strictEqual(stop.default, false);
+    const limit = contributes.configuration.properties['alchemist.testTimeoutSecs'];
+    assert.strictEqual(limit.type, 'number');
+    assert.strictEqual(limit.default, 0);
+    assert.strictEqual(limit.minimum, 0);
   });
 
   test('runOnSave is affected, all or off, and affected by default', () => {
@@ -62,7 +82,10 @@ suite('package.json', () => {
     assert.strictEqual(title('alchemist.runNow'), 'Run Now');
     assert.strictEqual(title('alchemist.stopRun'), 'Stop Run');
     assert.strictEqual(title('alchemist.profileTest'), 'Profile Test at Cursor');
+    assert.strictEqual(title('alchemist.rerunWithSeed'), 'Run Again with Same Seed');
+    assert.strictEqual(binding('alchemist.rerunWithSeed'), undefined);
     assert.strictEqual(title('alchemist.showRecordOperations'), 'Show Record Operations');
+    assert.strictEqual(title('alchemist.showRecordTimeline'), 'Show Record Timeline');
     assert.ok(!commandIds.includes('alchemist.runWiderScope'));
     assert.ok(!commandIds.includes('alchemist.showOutput'));
   });
@@ -79,6 +102,7 @@ suite('package.json', () => {
       'alchemist.newScratchFile',
       'alchemist.openScratchFile',
       'alchemist.profileTest',
+      'alchemist.rerunWithSeed',
       'alchemist.runAll',
       'alchemist.runNow',
       'alchemist.saveScratchAs',
@@ -86,6 +110,7 @@ suite('package.json', () => {
       'alchemist.showLog',
       'alchemist.showMenu',
       'alchemist.showRecordOperations',
+      'alchemist.showRecordTimeline',
       'alchemist.stopRun',
     ]);
   });
@@ -117,7 +142,9 @@ suite('package.json', () => {
       'alchemist.runNow': 'editorLangId == al',
       'alchemist.runAll': 'editorLangId == al',
       'alchemist.profileTest': 'editorLangId == al',
+      'alchemist.rerunWithSeed': 'alchemist.hasSeed',
       'alchemist.showRecordOperations': 'alchemist.hasProfile',
+      'alchemist.showRecordTimeline': 'alchemist.hasResults',
       'alchemist.stopRun': 'alchemist.running',
       'alchemist.focusTest': 'alchemist.hasResults',
       'alchemist.clearDecorations': 'alchemist.hasResults',
@@ -142,7 +169,7 @@ suite('package.json', () => {
   });
 
   test('the palette has an entry for every command of the spec that carries a when, and no other', () => {
-    assert.strictEqual(palette.length, 15);
+    assert.strictEqual(palette.length, 17);
   });
 
   test('every palette entry and every keybinding names a contributed command, once', () => {
@@ -201,6 +228,17 @@ suite('package.json', () => {
         assert.ok(commandIds.includes(event.slice('onCommand:'.length)), event);
       }
     }
+  });
+
+  test('a workspace with AL files activates the extension, so the Test Explorer has tests before an AL file is opened', () => {
+    assert.ok((manifest.activationEvents as string[]).includes('workspaceContains:**/*.al'));
+  });
+
+  test('a restored iteration table activates the extension: VS Code derives no event for a panel serializer', () => {
+    const source = fs.readFileSync(path.join(ROOT, 'src/extension.ts'), 'utf8');
+    const viewType = /registerWebviewPanelSerializer\('([^']+)'/.exec(source)?.[1];
+    assert.ok(viewType, 'the serializer is registered');
+    assert.ok((manifest.activationEvents as string[]).includes(`onWebviewPanel:${viewType}`));
   });
 
   test('no text says AL.Runner or has an em dash', () => {

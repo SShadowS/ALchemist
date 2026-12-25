@@ -2,7 +2,8 @@ import * as assert from 'assert';
 import * as vscode from 'vscode';
 import { DecorationManager } from '../../src/editor/decorations';
 import { FileCoverage } from '../../src/execution/protocolV2Types';
-import { FILE, DecorationCall, fakeEditor, callsFor, lastRanges, lastTexts, makeBucket } from '../helpers/decorationFakes';
+import { CoverageModel } from '../../src/execution/coverageModel';
+import { FILE, WS, DecorationCall, capture, fakeEditor, callsFor, lastRanges, lastTexts, makeBucket } from '../helpers/decorationFakes';
 
 /** A statement table for Foo.al whose one statement on line 12 ran `hits` times. */
 const ran = (hits: number): FileCoverage[] => [{
@@ -32,7 +33,48 @@ suite('hit-count decorations', () => {
     const ranges = lastRanges(calls, hitType());
     assert.strictEqual(ranges.length, 1);
     assert.strictEqual(ranges[0].range.start.line, 11);
-    assert.strictEqual(ranges[0].renderOptions.after.contentText.trim(), '×10');
+    assert.strictEqual(ranges[0].renderOptions.after.contentText.trim(), 'ran 10× in all tests');
+  });
+
+  test('a focused test with its own hits shows those, and does not say "in all tests"', () => {
+    dm.setTestValues(makeBucket({ id: 't', hits: CoverageModel.fromFileCoverage(ran(4), WS) }, ran(28)));
+    dm.setFocusedTest('t');
+    dm.paint(fakeEditor(FILE, calls));
+    assert.deepStrictEqual(lastTexts(calls, hitType()), ['  ran 4×']);
+  });
+
+  test('a focused test whose own hits do not know the file shows no count: it did not run it', () => {
+    dm.setTestValues(makeBucket({ id: 't', hits: CoverageModel.fromFileCoverage([], WS) }, ran(28)));
+    dm.setFocusedTest('t');
+    dm.paint(fakeEditor(FILE, calls));
+    assert.deepStrictEqual(lastRanges(calls, hitType()), []);
+  });
+
+  test('a line whose value text stands for as many values as the line ran shows no count; any other line keeps it', () => {
+    const st = (id: number, line: number, hits: number) => ({ id, scope: 'S', line, column: 5, hits });
+    // Line 12: 2 values, ran 2 times. Line 14: no value. Line 16: 1 value, ran 3 times.
+    const cov = [{ file: 'src/Foo.al', statements: [st(0, 12, 2), st(1, 14, 2), st(2, 16, 3)] }];
+    const captures = [capture('x', '1', 0), capture('x', '2', 0), capture('y', '9', 2)];
+    dm.setTestValues(makeBucket({ id: 't', captures, hits: CoverageModel.fromFileCoverage(cov, WS) }, cov));
+    dm.setFocusedTest('t');
+    dm.paint(fakeEditor(FILE, calls));
+    assert.deepStrictEqual(lastRanges(calls, hitType()).map(r => [r.range.start.line, r.renderOptions.after.contentText]),
+      [[13, '  ran 2×'], [15, '  ran 3×']]);
+  });
+
+  test('with showInlineValues=false the line of a value keeps its count', () => {
+    const originalGetConfiguration = vscode.workspace.getConfiguration;
+    (vscode.workspace as any).getConfiguration = () => ({
+      get: (key: string, defaultValue: any) => (key === 'showInlineValues' ? false : defaultValue),
+    });
+    try {
+      dm.setTestValues(makeBucket({ id: 't', captures: [capture('x', '1', 0)], hits: CoverageModel.fromFileCoverage(ran(10), WS) }, ran(10)));
+      dm.setFocusedTest('t');
+      dm.paint(fakeEditor(FILE, calls));
+      assert.deepStrictEqual(lastTexts(calls, hitType()), ['  ran 10×']);
+    } finally {
+      (vscode.workspace as any).getConfiguration = originalGetConfiguration;
+    }
   });
 
   test('single-execution lines get no ×N (noise control)', () => {
@@ -53,7 +95,7 @@ suite('hit-count decorations', () => {
         { id: 1, scope: 'S', line: 4, column: 22, hits: 1 },
       ],
     }]);
-    assert.deepStrictEqual(lastTexts(calls, hitType()), ['  ×3']);
+    assert.deepStrictEqual(lastTexts(calls, hitType()), ['  ran 3× in all tests']);
   });
 
   test('lines past the end of the document are skipped', () => {
@@ -71,7 +113,7 @@ suite('hit-count decorations', () => {
     dm.setTestValues(makeBucket({ id: 'b' }, ran(7)));
     dm.setFocusedTest('a');
     dm.paint(fakeEditor(FILE, calls));
-    assert.deepStrictEqual(lastTexts(calls, hitType()), ['  ×3']);
+    assert.deepStrictEqual(lastTexts(calls, hitType()), ['  ran 3× in all tests']);
   });
 
   test('with no focused test the counts come from the newest model that knows the file', () => {
@@ -80,7 +122,7 @@ suite('hit-count decorations', () => {
     // Newest of all, and it does not know Foo.al.
     dm.setTestValues(makeBucket({ id: 'c' }, [{ file: 'src/Other.al', statements: [{ id: 0, scope: 'S', line: 12, column: 1, hits: 99 }] }]));
     dm.paint(fakeEditor(FILE, calls));
-    assert.deepStrictEqual(lastTexts(calls, hitType()), ['  ×7']);
+    assert.deepStrictEqual(lastTexts(calls, hitType()), ['  ran 7× in all tests']);
   });
 
   test('a test that ran again is the newest', () => {
@@ -88,7 +130,7 @@ suite('hit-count decorations', () => {
     dm.setTestValues(makeBucket({ id: 'b' }, ran(7)));
     dm.setTestValues(makeBucket({ id: 'a' }, ran(9)));
     dm.paint(fakeEditor(FILE, calls));
-    assert.deepStrictEqual(lastTexts(calls, hitType()), ['  ×9']);
+    assert.deepStrictEqual(lastTexts(calls, hitType()), ['  ran 9× in all tests']);
   });
 
   test('a focused test whose model does not know the file falls back to the newest that does', () => {
@@ -96,7 +138,7 @@ suite('hit-count decorations', () => {
     dm.setTestValues(makeBucket({ id: 'other' }, [{ file: 'src/Other.al', statements: [] }]));
     dm.setFocusedTest('other');
     dm.paint(fakeEditor(FILE, calls));
-    assert.deepStrictEqual(lastTexts(calls, hitType()), ['  ×3']);
+    assert.deepStrictEqual(lastTexts(calls, hitType()), ['  ran 3× in all tests']);
   });
 
   test('none when no model knows the file', () => {
@@ -130,7 +172,7 @@ suite('hit-count decorations', () => {
     });
     try {
       paintFocused(ran(10));
-      assert.deepStrictEqual(lastTexts(calls, hitType()), ['  ×10']);
+      assert.deepStrictEqual(lastTexts(calls, hitType()), ['  ran 10× in all tests']);
     } finally {
       (vscode.workspace as any).getConfiguration = originalGetConfiguration;
     }

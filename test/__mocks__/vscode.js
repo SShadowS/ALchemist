@@ -194,9 +194,17 @@ module.exports = {
         html: '',
         options,
         __post: () => {},
+        // What the extension sent to the page.
+        __sent: [],
+        postMessage: async (msg) => { webview.__sent.push(msg); return true; },
         onDidReceiveMessage: (cb) => { webview.__post = cb; return { dispose() {} }; },
       };
-      return { viewType, title, webview, onDidDispose: () => ({ dispose() {} }), reveal() {}, dispose() {} };
+      const closed = [];
+      return {
+        viewType, title, webview, reveal() {},
+        onDidDispose: (cb) => { closed.push(cb); return { dispose() {} }; },
+        dispose() { closed.splice(0).forEach(cb => cb()); },
+      };
     },
   },
   ViewColumn: { Beside: -2 },
@@ -225,6 +233,7 @@ module.exports = {
       this.profile = profile;
     }
   },
+  ProgressLocation: { SourceControl: 1, Window: 10, Notification: 15 },
   CancellationTokenSource: class CancellationTokenSource {
     constructor() {
       this._listeners = [];

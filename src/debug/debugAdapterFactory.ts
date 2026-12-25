@@ -21,8 +21,8 @@ interface RunnerResolver {
 interface DebugLaunchConfig {
   bundleDir?: string;
   sourcePaths?: string[];
-  /** The one test to run: a method name or `Codeunit<id>.<method>`, matched exactly. */
-  testFilter?: string;
+  /** The test to run: a method name or `Codeunit<id>.<method>`, matched exactly. The Test Explorer sends a list for several. */
+  testFilter?: string | string[];
 }
 
 /**
@@ -59,7 +59,7 @@ export function resolveSourcePaths(config: DebugLaunchConfig, workspaceFolder: s
   return [resolveSingleBundleDir(config, workspaceFolder)];
 }
 
-/** Starts `al-runner debug --stdio [--test-exact NAME] APP...` and speaks DAP over its stdin and stdout. */
+/** Starts `al-runner debug --stdio [--test-exact NAME]... APP...`and speaks DAP over its stdin and stdout. */
 export class AlchemistDebugAdapterFactory implements vscode.DebugAdapterDescriptorFactory {
   constructor(private readonly runnerManager: RunnerResolver) {}
 
@@ -79,10 +79,10 @@ export class AlchemistDebugAdapterFactory implements vscode.DebugAdapterDescript
       session.workspaceFolder?.uri.fsPath,
     );
 
-    const testFilter = (session.configuration as DebugLaunchConfig).testFilter;
+    const testFilter = [(session.configuration as DebugLaunchConfig).testFilter ?? []].flat().filter(Boolean);
     return new vscode.DebugAdapterExecutable(runnerPath, [
       'debug', '--stdio',
-      ...(testFilter ? ['--test-exact', testFilter] : []),
+      ...testFilter.flatMap(t => ['--test-exact', t]),
       ...sourcePaths,
     ]);
   }

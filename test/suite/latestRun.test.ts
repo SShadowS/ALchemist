@@ -124,6 +124,26 @@ suite('LatestRun', () => {
     await late;
   });
 
+  test('a replaceable request of another kind neither cancels the running run nor drops a waiting one', async () => {
+    const [runAll, save, scratch] = ['runAll', 'save', 'scratch'].map(n => job(log, n));
+    const first = gate.request(runAll.start, true);
+    const second = gate.request(scratch.start, true, 'scratch');
+    assert.strictEqual(runAll.cancelled(), false, 'typing in a scratch file never cancels a test run');
+    const third = gate.request(save.start, true);
+    assert.strictEqual(runAll.cancelled(), true, 'a newer test run still does');
+    runAll.end();
+    await first;
+    await tick();
+    assert.deepStrictEqual(log, ['runAll', 'scratch'], 'the waiting scratch run was not dropped');
+    assert.strictEqual(scratch.cancelled(), false);
+    scratch.end();
+    await second;
+    await tick();
+    assert.deepStrictEqual(log, ['runAll', 'scratch', 'save']);
+    save.end();
+    await third;
+  });
+
   test('a start that rejects does not block the next request', async () => {
     const a = job(log, 'a');
     const b = job(log, 'b');

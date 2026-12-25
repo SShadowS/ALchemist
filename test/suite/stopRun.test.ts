@@ -1,5 +1,5 @@
 import * as assert from 'assert';
-import { stopRun, startRunner, runScratchGated } from '../../src/extension';
+import { stopRun, startRunner, runScratchGated, runStatus, settingsChanged, changeRunner } from '../../src/extension';
 import { ExecutionEngine } from '../../src/execution/executionEngine';
 import { LatestRun } from '../../src/testing/latestRun';
 
@@ -46,6 +46,19 @@ suite('stopRun', () => {
   });
 });
 
+suite('runStatus', () => {
+  test('a run of any kind sets the status bar and the alchemist.running context, so Stop Run is offered', () => {
+    const calls: string[] = [];
+    const status = runStatus(
+      { setRunning: mode => { calls.push(`running ${mode}`); }, clearRunning: () => { calls.push('clear'); } },
+      (key, value) => { calls.push(`${key}=${value}`); },
+    );
+    status.setRunning('scratch-standalone');
+    status.clearRunning();
+    assert.deepStrictEqual(calls, ['alchemist.running=true', 'running scratch-standalone', 'alchemist.running=false', 'clear']);
+  });
+});
+
 suite('runScratchGated', () => {
   const tick = () => new Promise(resolve => setImmediate(resolve));
   const engine = {} as ExecutionEngine;
@@ -86,6 +99,26 @@ suite('runScratchGated', () => {
     const tests = deps.gate.request(() => new Promise<void>(resolve => { endTests = resolve; }), false);
     const done = scratch('a');
     await tick();
+    assert.deepStrictEqual(calls, []);
+    endTests();
+    await tests;
+    await tick();
+    assert.deepStrictEqual(calls, ['running scratch-standalone', 'run a']);
+    ends[0]();
+    await done;
+  });
+
+  test('during a save run or Run All Tests it waits too, and does not cancel it', async () => {
+    const { calls, ends, deps, scratch } = harness();
+    let endTests!: () => void;
+    let cancelled = false;
+    const tests = deps.gate.request(token => {
+      token.onCancellationRequested(() => { cancelled = true; });
+      return new Promise<void>(resolve => { endTests = resolve; });
+    }, true);
+    const done = scratch('a');
+    await tick();
+    assert.strictEqual(cancelled, false);
     assert.deepStrictEqual(calls, []);
     endTests();
     await tests;
@@ -146,6 +179,66 @@ suite('runScratchGated', () => {
     let ran = false;
     await deps.gate.request(async () => { ran = true; }, true);
     assert.strictEqual(ran, true);
+  });
+});
+
+suite('settingsChanged', () => {
+  /** What a change of the given settings did. */
+  function changed(...keys: string[]): string[] {
+    const calls: string[] = [];
+    settingsChanged(
+      { affectsConfiguration: (section: string) => keys.some(k => k === section || k.startsWith(`${section}.`)) },
+      { changeRunner: () => { calls.push('changeRunner'); }, repaint: () => { calls.push('repaint'); } },
+    );
+    return calls;
+  }
+
+  test('a new runner path finds the runner again', () => {
+    assert.deepStrictEqual(changed('alchemist.alRunnerPath'), ['changeRunner']);
+  });
+
+  test('a display setting repaints, and leaves the runner alone', () => {
+    for (const key of ['showInlineValues', 'showHitCounts', 'showScratchCoverage']) {
+      assert.deepStrictEqual(changed(`alchemist.${key}`), ['repaint'], key);
+    }
+  });
+
+  test('a setting that is read when it is used, or one of another extension, does nothing', () => {
+    assert.deepStrictEqual(changed('alchemist.runOnSave'), []);
+    assert.deepStrictEqual(changed('editor.fontSize'), []);
+  });
+});
+
+suite('changeRunner', () => {
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+
+  test('waits for the running run, then drops the old runner and finds the new one', async () => {
+    const calls: string[] = [];
+    const gate = new LatestRun();
+    let endRun!: () => void;
+    let cancelled = false;
+    const run = gate.request(token => {
+      token.onCancellationRequested(() => { cancelled = true; });
+      return new Promise<void>(resolve => { endRun = resolve; });
+    }, true);
+    const done = changeRunner({
+      gate,
+      engine: () => ({ dispose: async () => { calls.push('dispose'); } }) as unknown as ExecutionEngine,
+      find: async () => { calls.push('find'); },
+    });
+    await tick();
+    assert.deepStrictEqual(calls, [], 'the run keeps its runner');
+    assert.strictEqual(cancelled, false);
+    endRun();
+    await run;
+    await done;
+    assert.deepStrictEqual(calls, ['dispose', 'find']);
+  });
+
+  test('with no runner it only looks for one', async () => {
+    const calls: string[] = [];
+    await changeRunner({ gate: new LatestRun(), engine: () => undefined, find: async () => { calls.push('find'); } });
+    assert.deepStrictEqual(calls, ['find']);
   });
 });
 

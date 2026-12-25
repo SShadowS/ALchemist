@@ -7,8 +7,10 @@ import * as vscode from 'vscode';
 import { ProfileStore } from '../../src/profile/recordOps';
 import {
   refocus, paintVisibleEditors, paintLoop, RefocusDeps, ResultDeps,
-  focusOn, focusTestCommand, clearResults, documentEdited, handleTestResult,
+  focusOn, focusTestCommand, clearResults, documentEdited, handleTestResult, showScratchLoops, unsavedAlFiles,
+  recordsBucket, showRecords, RecordsHost, followRecordStep,
 } from '../../src/extension';
+import { RecordStep } from '../../src/records/recordReplay';
 import { ExecutionResult } from '../../src/runner/outputParser';
 import { DecorationManager } from '../../src/editor/decorations';
 import { IterationStore } from '../../src/iteration/iterationStore';
@@ -219,6 +221,49 @@ suite('refocus', () => {
     assert.strictEqual(paints(), 1);
   });
 
+  suite('a scratch run takes the one loop store', () => {
+    const SCRATCH = path.resolve('/scratch/scratch1.al');
+    const scratchLoop = loopOf({ loopId: 's', sourceFile: 'scratch1.al', iterationCount: 5 });
+
+    test('its loops load, relative to its folder, and arm the iteration keys', () => {
+      window.visibleTextEditors = [editorAt(SCRATCH, 0)];
+      showScratchLoops(deps, [scratchLoop], SCRATCH);
+      assert.deepStrictEqual(store.getLoops().map(l => l.sourceFile), [SCRATCH]);
+      assert.strictEqual(paints(), 1);
+      assert.deepStrictEqual(contexts, [['alchemist.hasIterationData', true]]);
+    });
+
+    test('back in the focused test its loops are loaded again, though the focus did not change', () => {
+      window.activeTextEditor = editorAt(TESTS, 6);
+      window.visibleTextEditors = [window.activeTextEditor];
+      refocus(deps);
+      showScratchLoops(deps, [], SCRATCH);
+      assert.deepStrictEqual(store.getLoops(), []);
+      contexts.length = 0;
+
+      refocus(deps);
+
+      assert.deepStrictEqual(store.getLoops().map(l => l.sourceFile), [FILE]);
+      assert.deepStrictEqual(contexts, [['alchemist.hasIterationData', true]]);
+      calls.length = 0;
+      refocus(deps);
+      assert.strictEqual(calls.length, 0, 'once only');
+    });
+
+    test('a cursor move in the scratch file keeps the scratch loops', () => {
+      window.activeTextEditor = editorAt(TESTS, 6);
+      refocus(deps);
+      window.activeTextEditor = editorAt(SCRATCH, 0);
+      window.visibleTextEditors = [window.activeTextEditor];
+      showScratchLoops(deps, [scratchLoop], SCRATCH);
+
+      window.activeTextEditor.selection.active.line = 3;
+      refocus(deps);
+
+      assert.deepStrictEqual(store.getLoops().map(l => l.loopId), ['s']);
+    });
+  });
+
   suite('the status bar names the focused test', () => {
     test('a new focus sends its label; a cursor move inside the test sends nothing', () => {
       dm.setTestValues(makeBucket({ id: 'a', label: 'TestA', captures: [capture('x', '1', 0)] }, coverage));
@@ -400,6 +445,18 @@ suite('refocus', () => {
       assert.deepStrictEqual(dm.getBuckets(), []);
     });
 
+    test('an open record timeline shows no test any more', async () => {
+      const updates: unknown[] = [];
+      const host: RecordsHost = {
+        deps, capable: async () => true, shown: 'a',
+        panel: { isOpen: true, show: () => {}, update: test => { updates.push(test); } },
+      };
+      clearResults(deps, host);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepStrictEqual(updates, [undefined]);
+      assert.strictEqual(host.shown, undefined);
+    });
+
     test('it ends a hand-picked focus', () => {
       window.activeTextEditor = editorAt(TESTS, 6);
       refocus(deps);
@@ -407,6 +464,42 @@ suite('refocus', () => {
       clearResults(deps);
       refocus(deps);
       assert.strictEqual(dm.getFocusedTest(), 'a', 'the cursor test again');
+    });
+  });
+
+  suite('followRecordStep', () => {
+    const inLoop = (loop: number | undefined, iteration: number | undefined): RecordStep =>
+      ({ seq: 1, assign: { seq: 1, scopeName: 'S', variableName: 'x', value: '', statementId: 0, loop, iteration } });
+    const now = () => store.getLoop('0').currentIteration;
+    setup(() => {
+      window.activeTextEditor = editorAt(TESTS, 6);
+      refocus(deps);
+      store.setIteration('0', 3);
+    });
+
+    test('a step in a loop steps the loop of the editor to the same iteration', () => {
+      followRecordStep(deps, 'a', inLoop(0, 1));
+      assert.strictEqual(now(), 1);
+      const load: RecordStep = { seq: 2, event: { seq: 2, kind: 'load', operation: 'load', found: true, table: { id: 1, name: 'T' }, temporary: false, loop: 0, iteration: 2 } };
+      followRecordStep(deps, 'a', load);
+      assert.strictEqual(now(), 2);
+    });
+
+    test('a step outside every loop leaves the loops as they are', () => {
+      followRecordStep(deps, 'a', inLoop(undefined, undefined));
+      assert.strictEqual(now(), 3);
+    });
+
+    test('the timeline of another test than the focused one leaves them too: the loops are not of that test', () => {
+      followRecordStep(deps, 'b', inLoop(0, 1));
+      followRecordStep(deps, undefined, inLoop(0, 1));
+      assert.strictEqual(now(), 3);
+    });
+
+    test('so do the loops of a scratch run', () => {
+      deps.scratchLoops = FILE;
+      followRecordStep(deps, 'a', inLoop(0, 1));
+      assert.strictEqual(now(), 3);
     });
   });
 
@@ -423,6 +516,18 @@ suite('refocus', () => {
 
       assert.strictEqual(paints(), 2, 'both editors of the file, not the test file');
       assert.deepStrictEqual(colors(), Array(4).fill('disabledForeground'), 'a value and a hit count in each');
+    });
+
+    test('the first edit added a line above: the repaint puts each text on the line its statement is on now', () => {
+      window.activeTextEditor = editorAt(FILE, 0);
+      window.visibleTextEditors = [window.activeTextEditor];
+      refocus(deps);
+      calls.length = 0;
+
+      documentEdited(deps, FILE, [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } }, text: '\n' }]);
+
+      // The value and the hit count of line 3 of the run.
+      assert.deepStrictEqual(calls.flatMap(c => c.ranges).map(r => r.range.start.line), [3, 3]);
     });
 
     test('a second edit while stale repaints nothing', () => {
@@ -561,6 +666,18 @@ suite('refocus', () => {
       assert.deepStrictEqual(colors(), ['disabledForeground', 'disabledForeground']);
     });
 
+    test('a result of a run that started while the file had unsaved edits does not', () => {
+      editedFile();
+      handleTestResult(deps, testResult(), mainApp, dm.stamp(), [FILE]);
+      assert.deepStrictEqual(colors(), ['disabledForeground', 'disabledForeground']);
+      assert.strictEqual(isStale(), true);
+    });
+
+    test('unsavedAlFiles: the AL documents with unsaved edits', () => {
+      const doc = (fsPath: string, isDirty: boolean, languageId = 'al') => ({ uri: { fsPath }, isDirty, languageId });
+      assert.deepStrictEqual(unsavedAlFiles([doc('a.al', true), doc('b.al', false), doc('c.json', true, 'json')]), ['a.al']);
+    });
+
     suite('nothing affected', () => {
       let flashes: Array<[string, number]>;
       const original = vscode.window.setStatusBarMessage;
@@ -657,10 +774,18 @@ suite('painting a stepped loop', () => {
 
   test('of two stepped loops in one file the one just stepped is painted', () => {
     deps.window.visibleTextEditors = [editor(FILE)];
-    store.setIteration('0', 2);
+    store.setIteration('0', 1);
     store.setIteration('inner', 3);
     paintLoop(deps, 'inner');
     assert.deepStrictEqual(painted, [['step', FILE, 3, ['x'], { start: 4, end: 4 }]]);
+  });
+
+  test('a repaint keeps the loop stepped last, not the first of the file', () => {
+    deps.window.visibleTextEditors = [editor(FILE)];
+    store.setIteration('0', 1);
+    store.setIteration('inner', 3);
+    paintVisibleEditors(deps);
+    assert.deepStrictEqual(painted, [['step', FILE, 3, [], { start: 4, end: 4 }]]);
   });
 
   test('a loop back at All leaves another stepped loop of the file painted', () => {
@@ -679,5 +804,102 @@ suite('painting a stepped loop', () => {
   test('an unknown loop throws nothing', () => {
     assert.doesNotThrow(() => paintLoop(deps, 'gone'));
     assert.deepStrictEqual(painted, []);
+  });
+});
+
+suite('Show Record Timeline', () => {
+  let dm: DecorationManager;
+  let window: { activeTextEditor: any; visibleTextEditors: any[] };
+  let shows: Array<[string, string | undefined, boolean]>;
+  let host: RecordsHost;
+  const records = (name: string) => ({ name, recordEvents: [] });
+  /** An AL editor on the tests file with the cursor on a 0-based line. */
+  const cursorAt = (line: number) => {
+    const editor = fakeEditor(TESTS, []);
+    editor.selection = { active: { line, character: 0 } };
+    return editor;
+  };
+
+  setup(() => {
+    dm = new DecorationManager(__dirname);
+    window = { activeTextEditor: undefined, visibleTextEditors: [] };
+    shows = [];
+    host = {
+      deps: { manager: dm, tests: () => [{ id: 'a', file: TESTS, line: 4 }, { id: 'b', file: TESTS, line: 12 }, { id: 'c', file: TESTS, line: 20 }], window },
+      panel: {
+        isOpen: true,
+        show: (test, capable) => { shows.push(['show', test?.name, capable]); },
+        update: (test, capable) => { shows.push(['update', test?.name, capable]); },
+      },
+      capable: async () => true,
+    };
+    dm.setTestValues(makeBucket({ id: 'a', records: records('A') }));
+    dm.setTestValues(makeBucket({ id: 'b', records: records('B'), failed: true }));
+  });
+  teardown(() => dm.dispose());
+
+  test('the test the cursor is in', () => {
+    window.activeTextEditor = cursorAt(6);
+    assert.strictEqual(recordsBucket(host.deps)?.id, 'a');
+  });
+
+  test('else the first failing test: with the cursor in no test, in a test that did not run, or with no AL editor', () => {
+    assert.strictEqual(recordsBucket(host.deps)?.id, 'b');
+    window.activeTextEditor = cursorAt(1);
+    assert.strictEqual(recordsBucket(host.deps)?.id, 'b');
+    window.activeTextEditor = cursorAt(22);
+    assert.strictEqual(recordsBucket(host.deps)?.id, 'b');
+  });
+
+  test('else the focused test, and none with no results', () => {
+    dm.setTestValues(makeBucket({ id: 'b', records: records('B') }));
+    assert.strictEqual(recordsBucket(host.deps), undefined);
+    dm.setFocusedTest('a');
+    assert.strictEqual(recordsBucket(host.deps)?.id, 'a');
+    dm.clearAll();
+    assert.strictEqual(recordsBucket(host.deps), undefined);
+  });
+
+  test('the command shows the picked test and says whether the runner has record events', async () => {
+    window.activeTextEditor = cursorAt(6);
+    await showRecords(host);
+    host.capable = async () => false;
+    await showRecords(host);
+    assert.deepStrictEqual(shows, [['show', 'A', true], ['show', 'A', false]]);
+  });
+
+  test('with no results the command opens the panel on no test', async () => {
+    dm.clearAll();
+    await showRecords(host);
+    assert.deepStrictEqual(shows, [['show', undefined, true]]);
+  });
+
+  test('a new run updates the open panel with the test it shows, wherever the cursor is now', async () => {
+    window.activeTextEditor = cursorAt(6);
+    await showRecords(host);
+    window.activeTextEditor = cursorAt(14);
+    dm.setTestValues(makeBucket({ id: 'a', records: records('A again') }));
+    await showRecords(host, true);
+    assert.deepStrictEqual(shows[1], ['update', 'A again', true]);
+  });
+
+  test('a new run picks a test when the panel shows none or its test is gone', async () => {
+    dm.clearAll();
+    await showRecords(host);
+    dm.setTestValues(makeBucket({ id: 'b', records: records('B'), failed: true }));
+    await showRecords(host, true);
+    assert.deepStrictEqual(shows[1], ['update', 'B', true]);
+    dm.clearAll();
+    dm.setTestValues(makeBucket({ id: 'a', records: records('A') }));
+    dm.setFocusedTest('a');
+    await showRecords(host, true);
+    assert.deepStrictEqual(shows[2], ['update', 'A', true]);
+  });
+
+  test('a new run with the panel closed does nothing, and does not ask the runner', async () => {
+    (host.panel as any).isOpen = false;
+    host.capable = async () => { throw new Error('asked'); };
+    await showRecords(host, true);
+    assert.deepStrictEqual(shows, []);
   });
 });

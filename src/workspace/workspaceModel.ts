@@ -70,6 +70,12 @@ export class WorkspaceModel {
     }
   }
 
+  /** The workspace folders changed: scans the new list. */
+  setFolders(workspaceFolders: string[]): Promise<void> {
+    this.workspaceFolders = workspaceFolders;
+    return this.triggerRescan();
+  }
+
   private computeSignature(): string {
     return this.apps
       .slice()
@@ -278,20 +284,34 @@ export function bindWorkspaceModelToVsCode(
   model: WorkspaceModel,
   vscodeApi: typeof vscode,
 ): { dispose(): void } {
-  const watcher = vscodeApi.workspace.createFileSystemWatcher('**/app.json');
   let timer: NodeJS.Timeout | undefined;
-  const schedule = () => {
+  const watch = watchFiles(vscodeApi, '**/app.json', () => {
     if (timer) clearTimeout(timer);
     timer = setTimeout(() => { timer = undefined; void model.triggerRescan(); }, FILE_WATCH_DEBOUNCE_MS);
-  };
-  const subs = [
-    watcher.onDidCreate(schedule),
-    watcher.onDidChange(schedule),
-    watcher.onDidDelete(schedule),
-  ];
+  });
+  // Add Folder to Workspace and Remove Folder do not restart the extension.
+  const folders = vscodeApi.workspace.onDidChangeWorkspaceFolders(() => {
+    void model.setFolders((vscodeApi.workspace.workspaceFolders ?? []).map(f => f.uri.fsPath));
+  });
   return {
     dispose() {
       if (timer) clearTimeout(timer);
+      watch.dispose();
+      folders.dispose();
+    },
+  };
+}
+
+/** Calls `onEvent` for every file of the workspace folders that matches `glob` and is created, changed or deleted, by an editor or not. */
+export function watchFiles(vscodeApi: typeof vscode, glob: string, onEvent: () => void): { dispose(): void } {
+  const watcher = vscodeApi.workspace.createFileSystemWatcher(glob);
+  const subs = [
+    watcher.onDidCreate(onEvent),
+    watcher.onDidChange(onEvent),
+    watcher.onDidDelete(onEvent),
+  ];
+  return {
+    dispose() {
       for (const s of subs) s.dispose();
       watcher.dispose();
     },

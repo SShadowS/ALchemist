@@ -1,7 +1,7 @@
 import * as assert from 'assert';
 import * as sinon from 'sinon';
 import * as vscode from 'vscode';
-import { StatusBarManager, statusText, COMPILE_TEXT_AFTER_MS } from '../../src/output/statusBar';
+import { StatusBarManager, statusText, COMPILE_TEXT_AFTER_MS, NO_TEST_EXIT } from '../../src/output/statusBar';
 import { ExecutionResult } from '../../src/runner/outputParser';
 import { TestEvent } from '../../src/execution/protocolV2Types';
 
@@ -204,6 +204,32 @@ suite('StatusBarManager', () => {
     assert.strictEqual(text(), '$(sync~spin) Stopping after the current test');
   });
 
+  test('a setup phase of 3 s says that a first run can download, until the next phase', () => {
+    sb.setRunning('test');
+    sb.setPhase('setup');
+    clock.tick(COMPILE_TEXT_AFTER_MS - 1);
+    assert.strictEqual(text(), '$(sync~spin) Running $(debug-stop)', 'a warm setup says nothing');
+    clock.tick(1);
+    assert.strictEqual(text(), '$(sync~spin) Preparing, a first run can download 520 MB $(debug-stop)');
+    assert.match(String(itemOf(sb).tooltip), /520 MB/);
+    sb.setPhase('compile');
+    assert.strictEqual(text(), COMPILING);
+    sb.setPhase('tests');
+    assert.strictEqual(text(), '$(sync~spin) Running $(debug-stop)');
+  });
+
+  test('a short setup never says it, and neither does a run that ended', () => {
+    sb.setRunning('test');
+    sb.setPhase('setup');
+    sb.setPhase('engine');
+    clock.tick(COMPILE_TEXT_AFTER_MS * 2);
+    assert.strictEqual(text(), '$(sync~spin) Running $(debug-stop)');
+    sb.setPhase('setup');
+    sb.clearRunning();
+    clock.tick(COMPILE_TEXT_AFTER_MS * 2);
+    assert.strictEqual(text(), '$(beaker) ALchemist');
+  });
+
   test('a compile phase shows the compile text at once, the tests phase Running', () => {
     sb.setRunning('test');
     sb.setPhase('compile');
@@ -331,6 +357,15 @@ suite('StatusBarManager', () => {
     assert.strictEqual(text(), '$(error) Run failed');
   });
 
+  test('an app with no test (exit 6) is not a run failure: the other apps keep their counts', () => {
+    sb.setRunning('test');
+    sb.setResult(makeResult({ exitCode: NO_TEST_EXIT }));
+    sb.setResult(testResult(3));
+    sb.clearRunning();
+    assert.strictEqual(text(), '$(check) 3/3');
+    assert.ok(!isRed());
+  });
+
   test('a non-zero exit code with tests is a test result, not a run failure', () => {
     sb.setRunning('test');
     sb.setResult(testResult(1, [line('F', { status: 'fail' })], { exitCode: 1 }));
@@ -407,6 +442,42 @@ suite('StatusBarManager', () => {
     sb.setRunnerMissing(undefined);
     sb.setRunnerNote(undefined);
     assert.strictEqual(itemOf(sb).tooltip, 'ALchemist: 1 of 1 passed, 0 failed');
+  });
+
+  test('the tooltip of a test result says where the time went, until Clear Results', () => {
+    sb.setResult(testResult(1, [], { timings: { compileMs: 1500, testsMs: 500, compile: 'incremental' } }));
+    sb.setFocus('TestA');
+    assert.strictEqual(itemOf(sb).tooltip,
+      'ALchemist: 1 of 1 passed, 0 failed\nCompile 1.5 s (incremental), tests 0.5 s\nInline values: TestA');
+    sb.clearResult();
+    assert.strictEqual(itemOf(sb).tooltip, 'ALchemist: ready');
+    sb.setRunning('test');
+    sb.setResult(testResult(1));
+    sb.clearRunning();
+    assert.strictEqual(itemOf(sb).tooltip, 'ALchemist: 1 of 1 passed, 0 failed', 'a result without timings has no such line');
+  });
+
+  test('the tooltip of a test result says how many dependencies were left out, each counted once in a run', () => {
+    const dep = (name: string) => ({ name, publisher: 'P', version: '1.0.0.0', reason: 'no source' });
+    sb.setRunning('test');
+    sb.setResult(testResult(1, [], { skippedDependencies: [dep('A')] }));
+    assert.strictEqual(itemOf(sb).tooltip, 'ALchemist: running tests');
+    sb.setResult(testResult(1, [], { skippedDependencies: [dep('A'), dep('B')] }));
+    sb.setResult(testResult(1));
+    sb.clearRunning();
+    assert.strictEqual(itemOf(sb).tooltip, 'ALchemist: 3 of 3 passed, 0 failed\n2 dependencies left out, see the log');
+    assert.strictEqual(itemOf(sb).text, '$(check) 3/3', 'no new icon');
+    assert.strictEqual(itemOf(sb).backgroundColor, undefined, 'no new colour');
+
+    sb.setRunning('test');
+    sb.setResult(testResult(1, [], { skippedDependencies: [dep('A')] }));
+    sb.clearRunning();
+    assert.strictEqual(itemOf(sb).tooltip, 'ALchemist: 1 of 1 passed, 0 failed\n1 dependency left out, see the log');
+
+    sb.setRunning('test');
+    sb.setResult(testResult(1, [], { skippedDependencies: [] }));
+    sb.clearRunning();
+    assert.strictEqual(itemOf(sb).tooltip, 'ALchemist: 1 of 1 passed, 0 failed', 'the next run starts at none');
   });
 
   test('clearResult goes back to idle and drops the focus', () => {

@@ -2,7 +2,7 @@
   "name": "al-chemist",
   "displayName": "ALchemist - AL Live Runner",
   "description": "Quokka-style live execution and inline feedback for AL (Business Central)",
-  "version": "0.6.1",
+  "version": "1.0.0",
   "publisher": "SShadowSdk",
   "license": "MIT",
   "icon": "resources/icon.png",
@@ -34,6 +34,8 @@
   ],
   "activationEvents": [
     "onLanguage:al",
+    "workspaceContains:**/*.al",
+    "onWebviewPanel:alchemistIterationTable",
     "onCommand:alchemist.newScratchFile",
     "onCommand:alchemist.runNow",
     "onDebugResolve:alchemist"
@@ -45,10 +47,10 @@
         "id": "alchemist.capturedValueForeground",
         "description": "Color for captured variable values shown inline after assignments.",
         "defaults": {
-          "dark": "#9cdcfe",
-          "light": "#0451a5",
-          "highContrast": "#9cdcfe",
-          "highContrastLight": "#0451a5"
+          "dark": "#7fd88f",
+          "light": "#1a7f37",
+          "highContrast": "#7fd88f",
+          "highContrastLight": "#116329"
         }
       },
       {
@@ -82,13 +84,23 @@
         }
       },
       {
+        "id": "alchemist.inlineBackground",
+        "description": "Background of every text ALchemist shows inline, to set it apart from the code.",
+        "defaults": {
+          "dark": "#8080802e",
+          "light": "#80808024",
+          "highContrast": "#8080804d",
+          "highContrastLight": "#80808033"
+        }
+      },
+      {
         "id": "alchemist.changedValueBackground",
         "description": "Background highlight for values that changed between iterations.",
         "defaults": {
-          "dark": "rgba(86, 156, 214, 0.15)",
-          "light": "rgba(0, 122, 204, 0.1)",
-          "highContrast": "rgba(86, 156, 214, 0.25)",
-          "highContrastLight": "rgba(0, 122, 204, 0.15)"
+          "dark": "#569cd626",
+          "light": "#007acc1a",
+          "highContrast": "#569cd640",
+          "highContrastLight": "#007acc26"
         }
       }
     ],
@@ -109,8 +121,18 @@
         "category": "ALchemist"
       },
       {
+        "command": "alchemist.rerunWithSeed",
+        "title": "Run Again with Same Seed",
+        "category": "ALchemist"
+      },
+      {
         "command": "alchemist.showRecordOperations",
         "title": "Show Record Operations",
+        "category": "ALchemist"
+      },
+      {
+        "command": "alchemist.showRecordTimeline",
+        "title": "Show Record Timeline",
         "category": "ALchemist"
       },
       {
@@ -199,8 +221,16 @@
           "when": "editorLangId == al"
         },
         {
+          "command": "alchemist.rerunWithSeed",
+          "when": "alchemist.hasSeed"
+        },
+        {
           "command": "alchemist.showRecordOperations",
           "when": "alchemist.hasProfile"
+        },
+        {
+          "command": "alchemist.showRecordTimeline",
+          "when": "alchemist.hasResults"
         },
         {
           "command": "alchemist.stopRun",
@@ -368,7 +398,7 @@
           "type": "string",
           "default": "",
           "scope": "machine",
-          "description": "Path to the AL Runner 3 binary (al-runner). Leave empty to use the first AL Runner 3 on PATH."
+          "description": "Path to the AL Runner 3 binary (al-runner). Leave empty to use the one ALchemist downloaded, else the first AL Runner 3 on PATH."
         },
         "alchemist.runOnSave": {
           "type": "string",
@@ -395,6 +425,17 @@
           "default": false,
           "description": "Run tests against stubs for what they call and the app does not declare yet, so a test can fail before its code exists. A misspelled name then becomes a stub too, not a compile error. Changing this makes the next run compile again."
         },
+        "alchemist.stopAfterFirstFailure": {
+          "type": "boolean",
+          "default": false,
+          "description": "After a test fails, do not run the later tests of the same codeunit. Other codeunits still run. The tests left out show as not run."
+        },
+        "alchemist.testTimeoutSecs": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "description": "Time limit per test in seconds. 0 leaves the runner's own limit (20 seconds). The runner counts the CPU time of the test, not the wall clock."
+        },
         "alchemist.showInlineValues": {
           "type": "boolean",
           "default": true,
@@ -403,7 +444,7 @@
         "alchemist.showHitCounts": {
           "type": "boolean",
           "default": true,
-          "description": "Show execution counts (×N) after lines that ran more than once."
+          "description": "Show execution counts (ran N×) after lines that ran more than once."
         },
         "alchemist.showScratchCoverage": {
           "type": "boolean",

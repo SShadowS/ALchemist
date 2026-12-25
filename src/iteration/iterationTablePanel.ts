@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { IterationStore } from './iterationStore';
 import { IterationStep, LoopInfo } from './types';
+import { escapeHtml, getNonce } from '../webviewHtml';
 
 const DEFAULT_RENDER_LIMIT = 200;
 
@@ -397,17 +398,4 @@ export class IterationTablePanel {
     this.panel?.dispose();
     for (const d of this.disposables) d.dispose();
   }
-}
-
-function getNonce(): string {
-  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-  let result = '';
-  for (let i = 0; i < 32; i++) {
-    result += chars.charAt(Math.floor(Math.random() * chars.length));
-  }
-  return result;
-}
-
-function escapeHtml(text: string): string {
-  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }

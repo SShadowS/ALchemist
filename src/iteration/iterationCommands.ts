@@ -32,7 +32,7 @@ export function targetLoopId(
   if (explicitLoopId) return store.isNavigable(explicitLoopId) ? explicitLoopId : null;
   if (!editor) return null;
   const file = editor.document.uri.fsPath;
-  const loops = store.getLoops().filter((l) => store.isNavigable(l.loopId) && pathsEqual(l.sourceFile, file));
+  const loops = store.getVisibleLoops().filter((l) => store.isNavigable(l.loopId) && pathsEqual(l.sourceFile, file));
   return findLoopAtCursor(loops, editor.selection.active.line + 1);
 }
 

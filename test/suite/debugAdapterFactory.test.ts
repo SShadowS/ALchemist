@@ -39,6 +39,13 @@ suite('AlchemistDebugAdapterFactory', () => {
     assert.deepStrictEqual(descriptor.args, ['debug', '--stdio', '--test-exact', 'Codeunit50100.Space Step', WS]);
   });
 
+  test('a list of tests becomes one --test-exact each', async () => {
+    const factory = factoryWith(RUNNER);
+    const session: any = { configuration: { bundleDir: WS, testFilter: ['Codeunit50100.A', 'Codeunit50100.B'] }, workspaceFolder: undefined };
+    const descriptor: any = await factory.createDebugAdapterDescriptor(session);
+    assert.deepStrictEqual(descriptor.args, ['debug', '--stdio', '--test-exact', 'Codeunit50100.A', '--test-exact', 'Codeunit50100.B', WS]);
+  });
+
   test('an empty testFilter adds no option', async () => {
     const factory = factoryWith(RUNNER);
     const session: any = { configuration: { bundleDir: WS, testFilter: '' }, workspaceFolder: undefined };

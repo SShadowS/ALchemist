@@ -3,6 +3,7 @@ import { DecorationManager } from './decorations';
 import { IterationStore } from '../iteration/iterationStore';
 import { pathsEqual } from '../iteration/iterationViewSync';
 import { CaptureRecord, LoopInfo } from '../iteration/types';
+import { FileStatementIndex } from '../execution/coverageModel';
 
 /** A loop can capture thousands of values; a hover that long is unusable. */
 const HOVER_CAPTURE_LIMIT = 50;
@@ -40,12 +41,23 @@ export class CoverageHoverProvider implements vscode.HoverProvider {
     return this.buildAggregateHover(filePath, hoveredWord, lineNumber);
   }
 
-  /** The innermost loop of this file that is being stepped and holds the line. */
+  /** The stepped loop the editor paints in this file, when it holds the line. */
   private steppedLoopAt(filePath: string, lineNumber: number): LoopInfo | undefined {
-    return this.iterationStore?.getLoops()
-      .filter(l => l.currentIteration > 0 && pathsEqual(l.sourceFile, filePath))
-      .filter(l => lineNumber >= l.loopLine && lineNumber <= l.loopEndLine)
-      .sort((a, b) => (a.loopEndLine - a.loopLine) - (b.loopEndLine - b.loopLine))[0];
+    const now = (line: number) => this.decorationManager.lineNow(filePath, line);
+    const l = this.iterationStore?.steppedLoop(filePath);
+    return l && lineNumber >= (now(l.loopLine) ?? Infinity) && lineNumber <= (now(l.loopEndLine) ?? 0) ? l : undefined;
+  }
+
+  /** True when the statement of a value is on the hovered line, as the file is now. */
+  private onLine(filePath: string, index: FileStatementIndex, r: CaptureRecord, lineNumber: number): boolean {
+    if (r.scopeName === undefined || r.statementId === undefined) { return false; }
+    const line = index.lookup(r.scopeName, r.statementId)?.line;
+    return line !== undefined && this.decorationManager.lineNow(filePath, line) === lineNumber;
+  }
+
+  /** Says that the values are of the text before the edits; empty for a file not edited since its run. */
+  private staleNote(filePath: string): string {
+    return this.decorationManager.isStale(filePath) ? '\n_From before the last edit of this file._\n' : '';
   }
 
   /** The values of the loop's current iteration for the statements on the hovered line, with what they were one iteration before. */
@@ -54,8 +66,7 @@ export class CoverageHoverProvider implements vscode.HoverProvider {
     if (!index) return undefined;
 
     const store = this.iterationStore!;
-    const values = store.getStep(loop.loopId, loop.currentIteration).captureRecords.filter(r =>
-      r.scopeName !== undefined && r.statementId !== undefined && index.lookup(r.scopeName, r.statementId)?.line === lineNumber);
+    const values = store.getStep(loop.loopId, loop.currentIteration).captureRecords.filter(r => this.onLine(filePath, index, r, lineNumber));
     if (values.length === 0) return undefined;
 
     const before = loop.currentIteration > 1 ? store.getStep(loop.loopId, loop.currentIteration - 1).captureRecords : [];
@@ -70,6 +81,7 @@ export class CoverageHoverProvider implements vscode.HoverProvider {
     const markdown = new vscode.MarkdownString();
     markdown.appendMarkdown(`**Iteration ${loop.currentIteration} of ${loop.iterationCount}**\n\n`);
     markdown.appendCodeblock(lines.join('\n'), 'al');
+    markdown.appendMarkdown(this.staleNote(filePath));
     return new vscode.Hover(markdown);
   }
 
@@ -83,8 +95,7 @@ export class CoverageHoverProvider implements vscode.HoverProvider {
     const index = source?.model.forFile(filePath);
     if (!source || !index) return undefined;
 
-    const onLine = source.captures.filter(cv =>
-      pathsEqual(cv.sourceFile, filePath) && index.lookup(cv.scopeName, cv.statementId)?.line === lineNumber);
+    const onLine = source.captures.filter(cv => pathsEqual(cv.sourceFile, filePath) && this.onLine(filePath, index, cv, lineNumber));
     // Narrowed to the hovered word when it names one of them.
     const named = onLine.filter(cv => cv.variableName.toLowerCase() === hoveredWord.toLowerCase());
     const values = named.length > 0 ? named : onLine;
@@ -98,6 +109,7 @@ export class CoverageHoverProvider implements vscode.HoverProvider {
       const capped = values.length > HOVER_CAPTURE_LIMIT ? `, first ${HOVER_CAPTURE_LIMIT} shown` : '';
       markdown.appendMarkdown(`\n_${values.length} values${capped}_\n`);
     }
+    markdown.appendMarkdown(this.staleNote(filePath));
     return new vscode.Hover(markdown);
   }
 }

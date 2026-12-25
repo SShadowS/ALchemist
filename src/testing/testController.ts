@@ -1,16 +1,17 @@
 import * as vscode from 'vscode';
+import * as fs from 'fs';
 import * as path from 'path';
 import { discoverTestsInWorkspaceSync, DiscoveredTestCodeunit, ListedTest, codeunitsFromList } from './testDiscovery';
 import { classifyTest, failureFrame } from '../runner/testOutcome';
 import { ExecutionEngine, RunTestsRequest } from '../execution/executionEngine';
 import { ExecutionResult } from '../runner/outputParser';
-import { TestEvent, TestFrame } from '../execution/protocolV2Types';
+import { FileCoverage, TestEvent, TestFrame } from '../execution/protocolV2Types';
 import { WorkspaceModel } from '../workspace/workspaceModel';
 import { AlApp } from '../workspace/types';
 import { toVsCodeCoverage, getDetails, getDetailsForTest, TestItemCoverage } from '../execution/coverageAdapter';
 import { CoverageModel } from '../execution/coverageModel';
 import { v2ToV1Captured } from '../execution/captureValueAdapter';
-import { adaptUpstreamLoop } from '../execution/upstreamExecuteNormalizer';
+import { adaptUpstreamLoops } from '../execution/upstreamExecuteNormalizer';
 import { TestBucket } from '../editor/decorations';
 import { buildDebugConfiguration } from '../debug/debugLaunch';
 import { LatestRun } from './latestRun';
@@ -67,15 +68,19 @@ function treeKey(tree: TestTreeAppNode[]): string {
 /**
  * `scan` plus the tests only the last runner list has: the next list waits behind the save's run,
  * and their result lines need items.
- * ponytail: a listed-only test that was just deleted stays until the next list answers.
+ * ponytail: a listed-only test or codeunit that was just deleted from a file that stays is shown until the next list answers.
  */
 function withListedOnly(scan: TestTreeAppNode[], listed: TestTreeAppNode[]): TestTreeAppNode[] {
   return scan.map(node => {
     const codeunits = node.codeunits.map(cu => ({ ...cu, tests: [...cu.tests] }));
     for (const old of listed.find(l => l.app.id === node.app.id)?.codeunits ?? []) {
       const mine = codeunits.find(cu => cu.codeunitId === old.codeunitId && cu.fileName === old.fileName);
-      // A codeunit the scan no longer finds is gone: its file was deleted or renamed.
-      mine?.tests.push(...old.tests.filter(t => !mine.tests.some(m => m.name === t.name)));
+      if (mine) {
+        mine.tests.push(...old.tests.filter(t => !mine.tests.some(m => m.name === t.name)));
+      } else if (fs.existsSync(path.join(node.app.path, old.fileName))) {
+        // The scan sees none of its tests. Without its file it is gone: deleted or renamed.
+        codeunits.push(old);
+      }
     }
     return { app: node.app, codeunits };
   });
@@ -108,7 +113,12 @@ export function groupTestItemsByApp(items: readonly { id: string }[]): Map<strin
 /** Takes the value bucket of each test when its app result lands. */
 export interface TestControllerDecorationSink {
   setTestValues(bucket: TestBucket): void;
+  /** The tree was rebuilt: `has` says whether it still has a test item id. */
+  keepTests?(has: (id: string) => boolean): void;
 }
+
+/** The coverage of one run, as the apps' results came in. */
+interface RunCoverage { files: FileCoverage[]; perTest: TestItemCoverage[] }
 
 /** Told about every run, whatever started it. */
 export interface RunListener {
@@ -144,6 +154,10 @@ export class AlchemistTestController {
   private refreshes = 0;
   /** The last tree the runner listed. */
   private listed: TestTreeAppNode[] | undefined;
+  /** A run got a result line of a test the tree has no item for. */
+  private treeBehind = false;
+  /** The last run that was not a profile run, and the seed the runner used per app id (the folder without a model). */
+  private lastRun?: { request: vscode.TestRunRequest; seeds: Map<string, number> };
 
   /** The item of a v3 test line: codeunit id and method, in the app that ran it. */
   private resolveTestItem(event: TestEvent, appId: string | undefined): vscode.TestItem | undefined {
@@ -164,8 +178,9 @@ export class AlchemistTestController {
     /**
      * `tdd`: whether TDD mode is on, read at each run. `listTests`: the runner's list of an app's tests, undefined when it has none.
      * `profileDir`: an emptied folder for the files of a profile run; without it a profile run is an ordinary run.
+     * `stopAfterFirstFailure`, `testTimeoutSecs`: the two settings, read at each run.
      */
-    private readonly options: { tdd?: () => boolean; listTests?: (appPath: string) => Promise<ListedTest[] | undefined>; profileDir?: () => string } = {},
+    private readonly options: { tdd?: () => boolean; stopAfterFirstFailure?: () => boolean; testTimeoutSecs?: () => number; listTests?: (appPath: string) => Promise<ListedTest[] | undefined>; profileDir?: () => string } = {},
   ) {
     this.controller = vscode.tests.createTestController('alchemist', 'ALchemist');
 
@@ -205,10 +220,24 @@ export class AlchemistTestController {
     return this.gate.request(gateToken => this.runTests(new vscode.TestRunRequest([...items]), [gateToken], { profile: true }), false);
   }
 
-  /**
-   * Start a debug session for the selected test (or the whole suite when
-   * the request carries no specific item).
-   */
+  /** Whether the runner named a seed for the last run. */
+  get hasSeed(): boolean {
+    return !!this.lastRun?.seeds.size;
+  }
+
+  /** Clear Results: nothing to run again. */
+  forgetSeeds(): void {
+    this.lastRun = undefined;
+  }
+
+  /** The last run again, each app with the seed the runner used for it. Waits its turn, as a Test Explorer run does. */
+  async rerunWithSeed(): Promise<void> {
+    const last = this.lastRun;
+    if (!last?.seeds.size) { return; }
+    await this.gate.request(gateToken => this.runTests(last.request, [gateToken], { seeds: last.seeds }), false);
+  }
+
+  /** One debug session for the tests the request selects: the included ones without the excluded, every test when none is included. */
   private async debugTests(
     request: vscode.TestRunRequest,
     _token: vscode.CancellationToken,
@@ -219,35 +248,42 @@ export class AlchemistTestController {
       return;
     }
 
-    const selected = request.include?.[0];
+    const include = request.include ?? [];
+    const excluded = testIdsUnder(request.exclude ?? []);
+    const selected = [...(include.length > 0 ? testIdsUnder(include) : this.testItemsById.keys())].filter(id => !excluded.has(id));
+    if (include.length > 0 && selected.length === 0) { return; }
+    const apps = this.debugApps(include);
+    // Every test of the session's apps needs no filter, which keeps the command line short.
+    // ponytail: one --test-exact per test; a Windows command line holds about 32,000 characters, so a codeunit option if a selection outgrows that
+    const all = apps && [...this.testItemsById.keys()].filter(id => apps.some(a => id.startsWith(`test-${a.id}-`)));
+    const names = selected.length === all?.length
+      ? []
+      : selected.map(id => exactTestName({ id })).filter((n): n is string => n !== undefined);
     const config = buildDebugConfiguration({
       bundleDir: folder.uri.fsPath,
-      sourcePaths: this.resolveDebugSourcePaths(selected),
-      testName: selected?.label,
-      testFilter: exactTestName(selected),
+      sourcePaths: apps?.map(a => a.path),
+      testName: include.length === 1 ? include[0].label : names.length > 0 ? `${names.length} tests` : undefined,
+      testFilter: names.length === 1 ? names[0] : names,
     });
     await vscode.debug.startDebugging(folder, config);
   }
 
   /**
-   * Same multi-app derivation `runTests` uses for ordinary runs (the
-   * selected test's app plus its transitive dependency source paths — a
-   * declared app dependency does not auto-resolve from a sibling folder).
-   * Only meaningful when exactly one item is selected and the model
-   * resolves its owning app; otherwise undefined, and
-   * `buildDebugConfiguration` falls back to `bundleDir` alone rather than
-   * emitting an empty list.
+   * The apps of a debug session, as `runTests` takes them: the app of each selected item and the apps it depends on
+   * (a declared dependency does not resolve from a sibling folder). Undefined without a model or when an item's app
+   * is not in it: the session then gets `bundleDir` alone.
    */
-  private resolveDebugSourcePaths(selected: vscode.TestItem | undefined): string[] | undefined {
+  private debugApps(include: readonly vscode.TestItem[]): AlApp[] | undefined {
     if (!this.model) { return undefined; }
     // Nothing selected: every app. v3 takes app folders only, so the workspace folder will not do.
-    if (!selected) { return this.model.getApps().map(a => a.path); }
-    const [appId] = groupTestItemsByApp([selected]).keys();
-    if (!appId) { return undefined; }
-    const app = this.model.getApps().find(a => a.id === appId);
-    if (!app) { return undefined; }
-    const depPaths = this.model.getDependencies(app.id).map(a => a.path);
-    return depPaths.length > 0 ? depPaths : [app.path];
+    if (include.length === 0) { return this.model.getApps(); }
+    const apps = new Map<string, AlApp>();
+    for (const appId of groupTestItemsByApp(include).keys()) {
+      const app = this.model.getApps().find(a => a.id === appId);
+      if (!app) { return undefined; }
+      for (const a of [...this.model.getDependencies(app.id), app]) { apps.set(a.id, a); }
+    }
+    return [...apps.values()];
   }
 
   /** Where the value buckets of each app result go. */
@@ -309,7 +345,7 @@ export class AlchemistTestController {
   private async runTests(
     request: vscode.TestRunRequest,
     tokens: readonly vscode.CancellationToken[],
-    opts: { affectedOnly?: boolean; profile?: boolean } = {},
+    opts: { affectedOnly?: boolean; profile?: boolean; seeds?: Map<string, number> } = {},
   ): Promise<void> {
     // Waits for the runner lookup. With no runner the status bar already says so.
     const engine = await this.getEngine();
@@ -318,14 +354,22 @@ export class AlchemistTestController {
     // A profile run measures and paints nothing: no values, loops or coverage, so the times are not inflated.
     const profileDir = opts.profile ? this.options.profileDir?.() : undefined;
     const profileFiles: string[] = [];
-    const requestFor = (sourcePaths: string[], selection: Partial<RunTestsRequest>, profileName: string): RunTestsRequest => ({
+    const timeoutSecs = this.options.testTimeoutSecs?.();
+    // A rerun keeps its seeds: the runner answers the one it was sent.
+    const seeds = opts.seeds ?? new Map<string, number>();
+    if (profileDir === undefined) { this.lastRun = { request, seeds }; }
+    const requestFor = (sourcePaths: string[], selection: Partial<RunTestsRequest>, profileName: string, seed?: number): RunTestsRequest => ({
       sourcePaths,
+      ...(seed !== undefined && { seed }),
       ...(profileDir === undefined
         ? { captureValues: true, iterationTracking: true, coverage: true, perTestCoverage: true }
         : { captureValues: false }),
       ...selection,
       ...(profileDir !== undefined && { profile: { path: path.join(profileDir, profileName) } }),
       ...(this.options.tdd?.() && { tdd: true }),
+      ...(this.options.stopAfterFirstFailure?.() && { stopAfterFirstFailure: true }),
+      // The runner takes whole seconds only.
+      ...(typeof timeoutSecs === 'number' && timeoutSecs >= 1 && { testTimeoutSecs: Math.floor(timeoutSecs) }),
     });
     /** Hands one app result on; a profile result only collects its files. */
     const finish = (result: ExecutionResult, app: AlApp | undefined, appPath: string) => {
@@ -334,13 +378,22 @@ export class AlchemistTestController {
         this.listener.onResult?.(result, app, true);
         return;
       }
+      if (result.seed !== undefined) { seeds.set(app?.id ?? appPath, result.seed); }
       // Nothing was affected: the coverage of this run is all zero, so the last one and every bucket stay.
-      if (result.summary?.affected?.ran !== 0) { this.applyFinalResult(run, result, app?.id, appPath); }
+      if (result.summary?.affected?.ran !== 0) { this.applyFinalResult(coverage, result, app?.id, appPath); }
+      // An order hint goes by `Codeunit<id>.<method>`, as its test line does; one with no item is in the log only.
+      for (const hint of result.orderHints ?? []) {
+        const event = result.testEvents?.find(e => e.name === hint.name);
+        const item = event && this.resolveTestItem(event, app?.id);
+        if (item) { run.appendOutput(`Order hint: ${hint.orderHint}\r\n`, undefined, item); }
+      }
       this.listener.onResult?.(result, app);
     };
 
     this.listener.onRunStart?.();
     this.lastCoverage = [];
+    // The coverage of every app of this run: handed over once at the end, as a file of a shared dependency is in several.
+    const coverage: RunCoverage = { files: [], perTest: [] };
     const run = this.controller.createTestRun(request);
     const allTokens = [...tokens, run.token];
     const cancelled = () => allTokens.some(t => t.isCancellationRequested);
@@ -366,7 +419,7 @@ export class AlchemistTestController {
         if (!wsf) { return; }
         if (cancelled()) { return; }
         const result = await engine.runTests(
-          requestFor([wsf.uri.fsPath], {}, profileFileName(1, undefined)),
+          requestFor([wsf.uri.fsPath], {}, profileFileName(1, undefined), opts.seeds?.get(wsf.uri.fsPath)),
           (event) => this.report(run, event, undefined, reported),
           phase => this.listener.onPhase?.(phase),
         );
@@ -391,7 +444,7 @@ export class AlchemistTestController {
         const selection = opts.affectedOnly && profileDir === undefined ? { affectedOnly: true } : this.selectionFor(app, request);
         if (!selection) { continue; }
         const result = await engine.runTests(
-          requestFor(sourcePaths, selection, profileFileName(i + 1, app.name)),
+          requestFor(sourcePaths, selection, profileFileName(i + 1, app.name), opts.seeds?.get(app.id)),
           // A test line resolves within the app that ran it: two apps may share a codeunit id and method.
           (event) => this.report(run, event, app.id, reported),
           phase => this.listener.onPhase?.(phase),
@@ -406,6 +459,11 @@ export class AlchemistTestController {
       cancelSubs.forEach(s => s.dispose());
       const wasCancelled = cancelled();
       if (profileDir !== undefined && !wasCancelled) { this.listener.onProfiles?.(profileFiles); }
+      // Each FileCoverage goes straight to VS Code's own coverage view.
+      if (typeof (run as unknown as { addCoverage?: unknown }).addCoverage === 'function') {
+        this.lastCoverage = toVsCodeCoverage(coverage.files, coverage.perTest);
+        for (const fc of this.lastCoverage) { run.addCoverage(fc); }
+      }
       if (wasCancelled) {
         // C1: per spec §471, items that didn't get a passed/failed/
         // errored event during a cancelled run should be reported as
@@ -421,6 +479,10 @@ export class AlchemistTestController {
         }
       }
       run.end();
+      if (this.treeBehind && this.model) {
+        this.treeBehind = false;
+        void this.refreshTestsFromModel(this.model);
+      }
       this.listener.onRunEnd?.(wasCancelled);
     }
   }
@@ -445,11 +507,11 @@ export class AlchemistTestController {
     return result;
   }
 
-  /** Reports one test line on the run. A line the tree has no item for is dropped: the tree is stale. */
+  /** Reports one test line on the run. A line the tree has no item for is dropped: the tree is behind the files, and is refreshed when the run ends. */
   private report(run: vscode.TestRun, event: TestEvent, appId: string | undefined, reported: Set<string>): void {
     if (event.type !== 'test') { return; }
     const item = this.resolveTestItem(event, appId);
-    if (!item) { return; }
+    if (!item) { this.treeBehind = true; return; }
     // Before dispatching, so cancel cleanup does not also mark it skipped.
     reported.add(item.id);
     this.listener.onProgress?.(reported.size);
@@ -504,20 +566,15 @@ export class AlchemistTestController {
     return message;
   }
 
-  /** One app's result: its coverage to the run, and a value bucket per test to the decoration sink. */
-  private applyFinalResult(run: vscode.TestRun, result: ExecutionResult, appId: string | undefined, appPath: string): void {
-    // Each FileCoverage goes straight to VS Code's own coverage view.
-    if (result.coverageV2 && typeof (run as unknown as { addCoverage?: (fc: vscode.FileCoverage) => void }).addCoverage === 'function') {
+  /** One app's result: its coverage to that of the run, and a value bucket per test to the decoration sink. */
+  private applyFinalResult(coverage: RunCoverage, result: ExecutionResult, appId: string | undefined, appPath: string): void {
+    if (result.coverageV2) {
       // A test's coverage goes by `Codeunit<id>.<method>`, as its test line does.
       const items = new Map((result.testEvents ?? []).map(e => [e.name, this.resolveTestItem(e, appId)]));
-      const perTest = (result.perTestCoverage ?? [])
+      coverage.files.push(...result.coverageV2);
+      coverage.perTest.push(...(result.perTestCoverage ?? [])
         .map(t => ({ item: items.get(t.test), coverage: t.coverage }))
-        .filter((t): t is TestItemCoverage => t.item !== undefined);
-      const fcs = toVsCodeCoverage(result.coverageV2, perTest);
-      this.lastCoverage.push(...fcs);
-      for (const fc of fcs) {
-        run.addCoverage(fc);
-      }
+        .filter((t): t is TestItemCoverage => t.item !== undefined));
     }
 
     // Buckets go out here, not per test line: values and messages are placed through
@@ -525,12 +582,15 @@ export class AlchemistTestController {
     // ponytail: a capture carries file and line now (AL Runner #9986), so a bucket could paint as its test ends. Do that if long runs need it.
     if (!this.decorationManager) { return; }
     const model = CoverageModel.fromFileCoverage(result.coverageV2 ?? [], appPath);
+    const ownCoverage = result.perTestCoverage && new Map(result.perTestCoverage.map(t => [t.test, t.coverage]));
     const absolute = (file: string) => path.resolve(appPath, file);
     for (const event of result.testEvents ?? []) {
       const item = this.resolveTestItem(event, appId);
       if (!item?.uri) { continue; }
       const captured = event.capturedValues ?? [];
       const state = classifyTest(event).state;
+      // A stopped run did not run it: its last values and failure mark stay.
+      if (result.cancelled && state === 'notRun') { continue; }
       const failure = failureFrame(event.frames);
       this.decorationManager.setTestValues({
         id: item.id,
@@ -547,9 +607,12 @@ export class AlchemistTestController {
           return { ...v1, sourceFile: v1.sourceFile && absolute(v1.sourceFile) };
         }),
         messages: event.messages ?? [],
-        loops: (event.loops ?? []).map(l => adaptUpstreamLoop(l, captured, event.messages ?? [])),
+        loops: adaptUpstreamLoops(event.loops ?? [], captured, event.messages ?? []),
+        records: { ...event, name: item.label },
         appPath,
         model,
+        // A test the runner lists no statements for ran none.
+        hits: ownCoverage && CoverageModel.fromFileCoverage(ownCoverage.get(event.name) ?? [], appPath),
       });
     }
   }
@@ -566,18 +629,24 @@ export class AlchemistTestController {
   async refreshTestsFromModel(model: WorkspaceModel): Promise<void> {
     const refresh = ++this.refreshes;
     // The scan shows first: a listing waits behind a running request, and a new test needs its item before its result line.
-    const scan = buildTestTree(model);
-    const scanKey = treeKey(scan);
-    if (scanKey !== this.scanKey) {
-      this.scanKey = scanKey;
-      this.showTree(this.listed ? withListedOnly(scan, this.listed) : scan);
-    }
+    const scan = this.rescanTests(model);
     const listTests = this.options.listTests;
     if (!listTests) { return; }
     const lists = await Promise.all(scan.map(node => listTests(node.app.path)));
     if (refresh !== this.refreshes || lists.some(l => !l)) { return; }
     this.listed = scan.map((node, i) => ({ app: node.app, codeunits: codeunitsFromList(node.app.path, lists[i]!) }));
     this.showTree(this.listed);
+  }
+
+  /** Scans the files of every app and shows the tree when the scan changed. The items are in place when it returns. */
+  rescanTests(model: WorkspaceModel): TestTreeAppNode[] {
+    const scan = buildTestTree(model);
+    const scanKey = treeKey(scan);
+    if (scanKey !== this.scanKey) {
+      this.scanKey = scanKey;
+      this.showTree(this.listed ? withListedOnly(scan, this.listed) : scan);
+    }
+    return scan;
   }
 
   /** Builds the items of `tree`; nothing when it equals the tree shown. */
@@ -616,6 +685,7 @@ export class AlchemistTestController {
       }
       this.controller.items.add(appItem);
     }
+    this.decorationManager?.keepTests?.(id => this.testItemsById.has(id));
   }
 
   dispose(): void {

@@ -78,6 +78,11 @@ suite('captureValueAdapter', () => {
     }
   });
 
+  test('a value the runner could not render shows its capture error, never null', () => {
+    const result = v2ToV1Captured(captured({ variableName: 'MyList', value: null, captureError: 'a List is not rendered yet' }));
+    assert.strictEqual(result.value, '<capture error: a List is not rendered yet>');
+  });
+
   test('does not mutate the v2 capture', () => {
     const input = captured({
       alSourceFile: 'src/Input.al',
@@ -88,5 +93,34 @@ suite('captureValueAdapter', () => {
     v2ToV1Captured(input);
 
     assert.strictEqual(JSON.stringify(input), snapshot);
+  });
+
+  suite('a field assignment (runners with capturedAssignedField)', () => {
+    const assigned = (name: string, fieldValue: unknown, more: Partial<CapturedValue> = {}) =>
+      v2ToV1Captured(captured({ variableName: 'L', value: 'H1, 2', field: { id: 3, name }, fieldValue, ...more }));
+
+    test('is shown as the field and the value it got, not as the record and its key', () => {
+      const r = assigned('Amount', 20.0);
+      assert.deepStrictEqual([r.variableName, r.value], ['L.Amount', '20']);
+      assert.deepStrictEqual([assigned('Category', 'EVEN').value, assigned('Blocked', true).value], ['EVEN', 'true']);
+    });
+
+    test('a field name that is no plain identifier is quoted, as AL writes it', () => {
+      assert.strictEqual(assigned('Line No.', 2).variableName, 'L."Line No."');
+      assert.strictEqual(assigned('No_2', 2).variableName, 'L.No_2');
+      assert.strictEqual(assigned('2nd', 2).variableName, 'L."2nd"');
+    });
+
+    test('a field the runner could not read (Blob, Media) stays the record and its key', () => {
+      const r = assigned('Picture', null, { fieldCaptureError: 'Blob' });
+      assert.deepStrictEqual([r.variableName, r.value], ['L', 'H1, 2']);
+    });
+
+    test('a field of a shape it does not know stays the record and its key', () => {
+      for (const field of [null, 'Amount', { id: 3 }, { name: 7 }]) {
+        const r = v2ToV1Captured(captured({ variableName: 'L', value: 'H1, 2', field: field as never, fieldValue: 20 }));
+        assert.deepStrictEqual([r.variableName, r.value], ['L', 'H1, 2']);
+      }
+    });
   });
 });

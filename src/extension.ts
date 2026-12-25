@@ -1,10 +1,14 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
-import { RunnerLocator, INSTALL_GUIDE_URL, untestedNote } from './runner/runnerLocator';
+import { RunnerLocator, findRunners, INSTALL_GUIDE_URL, untestedNote } from './runner/runnerLocator';
+import { downloadRunner, releaseAsset, runnerDir } from './runner/runnerDownload';
+import { RunnerOffer } from './runner/runnerOffer';
 import { ServerProcess } from './execution/serverProcess';
-import { ServerExecutionEngine } from './execution/serverExecutionEngine';
+import { ServerExecutionEngine, RECORD_CAPABILITIES } from './execution/serverExecutionEngine';
 import { ExecutionEngine } from './execution/executionEngine';
-import { DecorationManager } from './editor/decorations';
+import { DecorationManager, TestBucket, TextChange } from './editor/decorations';
+import { RecordStep } from './records/recordReplay';
+import { RecordTimelinePanel } from './records/recordTimelinePanel';
 import { CoverageHoverProvider } from './editor/hoverProvider';
 import { AlchemistDebugAdapterFactory, ALCHEMIST_DEBUG_TYPE } from './debug/debugAdapterFactory';
 import { AlchemistOutputChannel } from './output/outputChannel';
@@ -18,11 +22,12 @@ import { ScratchAppLens } from './scratch/scratchAppLens';
 import { AlchemistTestController } from './testing/testController';
 import { testAtCursor, pickFocusedTest, focusChoices, DeclaredTest } from './editor/focus';
 import { IterationStore } from './iteration/iterationStore';
+import { IterationData } from './iteration/types';
 import { IterationCodeLensProvider } from './iteration/iterationCodeLensProvider';
 import { registerIterationCommands, targetLoopId } from './iteration/iterationCommands';
 import { IterationTablePanel } from './iteration/iterationTablePanel';
 import { findEditorsForLoopSourceFile, pathsEqual } from './iteration/iterationViewSync';
-import { WorkspaceModel, bindWorkspaceModelToVsCode, FILE_WATCH_DEBOUNCE_MS } from './workspace/workspaceModel';
+import { WorkspaceModel, bindWorkspaceModelToVsCode, watchFiles, FILE_WATCH_DEBOUNCE_MS } from './workspace/workspaceModel';
 import { planRun, RunPlan, SaveScope, saveScope } from './testing/saveRouting';
 import { openProfiles, resetProfileDir } from './profile/profileFiles';
 import { ProfileStore, RecordOpsCodeLensProvider, RecordOpsHoverProvider, recordOpItems } from './profile/recordOps';
@@ -55,12 +60,22 @@ export function nothingAffectedNote(result: ExecutionResult): string | undefined
   return `No test is affected by this change: ${affected.skipped} not run again${failing}.`;
 }
 
+type RunStatus = { setRunning(mode: RunMode): void; clearRunning(): void };
+
+/** `status` plus the `alchemist.running` context, which the `Stop Run` palette entry and key need. */
+export function runStatus(status: RunStatus, setContext: (key: string, value: boolean) => void): RunStatus {
+  return {
+    setRunning: mode => { setContext('alchemist.running', true); status.setRunning(mode); },
+    clearRunning: () => { setContext('alchemist.running', false); status.clearRunning(); },
+  };
+}
+
 /** One scratch run through the run gate. The status bar says running only while the run owns the gate. */
 export function runScratchGated(
   deps: {
     gate: Pick<LatestRun, 'request'>;
     engine: () => Promise<ExecutionEngine | undefined>;
-    status: { setRunning(mode: RunMode): void; clearRunning(): void };
+    status: RunStatus;
   },
   mode: RunMode,
   run: (engine: ExecutionEngine, token: vscode.CancellationToken) => Promise<void>,
@@ -72,7 +87,8 @@ export function runScratchGated(
     // A newer scratch run or Stop: the runner ends a running `execute` at once.
     const sub = token.onCancellationRequested(() => { void engine.cancel().catch(() => {}); });
     try { await run(engine, token); } finally { sub.dispose(); deps.status.clearRunning(); }
-  }, true);
+    // Its own kind: a scratch run replaces a scratch run, never a test run.
+  }, true, 'scratch');
 }
 
 /** How long a stopped run may take to end before the runner is killed. */
@@ -117,6 +133,27 @@ export async function startRunner(host: {
   }
 }
 
+/** A new runner path: once the running run has ended, the old runner goes and the new one is looked up. */
+export function changeRunner(deps: {
+  gate: Pick<LatestRun, 'request'>;
+  engine: () => ExecutionEngine | undefined;
+  find: () => Promise<void>;
+}): Promise<void> {
+  return deps.gate.request(async () => { await deps.engine()?.dispose(); await deps.find(); }, false);
+}
+
+/** The display settings: a paint reads them. */
+const DISPLAY_SETTINGS = ['showInlineValues', 'showHitCounts', 'showScratchCoverage'];
+
+/** Settings changed: a new runner path changes the runner, a display setting repaints. The others are read when they are used. */
+export function settingsChanged(
+  e: Pick<vscode.ConfigurationChangeEvent, 'affectsConfiguration'>,
+  host: { changeRunner: () => void; repaint: () => void },
+): void {
+  if (e.affectsConfiguration('alchemist.alRunnerPath')) { host.changeRunner(); }
+  if (DISPLAY_SETTINGS.some(key => e.affectsConfiguration(`alchemist.${key}`))) { host.repaint(); }
+}
+
 /** What `refocus` reads and drives. */
 export interface RefocusDeps {
   manager: Pick<DecorationManager,
@@ -131,6 +168,8 @@ export interface RefocusDeps {
   held?: { cursorTestId: string | undefined };
   /** The record operations of the last profile run. */
   profileStore?: Pick<ProfileStore, 'clear' | 'dropFile'>;
+  /** The scratch file whose run took the loop store from the focused test. */
+  scratchLoops?: string;
 }
 
 /** What a test result needs on top of that. */
@@ -146,9 +185,8 @@ type PaintDeps = Pick<RefocusDeps, 'manager' | 'window' | 'iterationStore' | 'pr
 /** Paints one editor: the stepped loop of its file when there is one, else the All view. `steppedId` is the loop that was just stepped: it wins, and its changed values flash. */
 function paintEditor(deps: PaintDeps, editor: vscode.TextEditor, steppedId?: string): void {
   const store = deps.iterationStore;
-  // ponytail: one stepped loop per file is painted. With two stepped in one file the other reads as All until it is stepped again; compose both when nested stepping matters.
-  const stepped = store.getLoops().filter(l => l.currentIteration > 0 && pathsEqual(l.sourceFile, editor.document.uri.fsPath));
-  const loop = stepped.find(l => l.loopId === steppedId) ?? stepped[0];
+  // ponytail: one stepped loop per file is painted, the one stepped last. With two stepped in one file the other reads as All until it is stepped again; compose both when nested stepping matters.
+  const loop = store.steppedLoop(editor.document.uri.fsPath);
   if (!loop) { deps.manager.paint(editor); return; }
   deps.manager.applyIterationView(
     editor,
@@ -175,7 +213,7 @@ export function paintLoop(deps: PaintDeps, loopId: string): void {
 }
 
 /** The active editor when it shows AL, and the test its cursor is in. */
-function cursorTest(deps: RefocusDeps): { al: vscode.TextEditor | undefined; id: string | undefined } {
+function cursorTest(deps: Pick<RefocusDeps, 'tests' | 'window'>): { al: vscode.TextEditor | undefined; id: string | undefined } {
   const editor = deps.window.activeTextEditor;
   const al = editor?.document.languageId === 'al' ? editor : undefined;
   return { al, id: al && testAtCursor(deps.tests(), al.document.uri.fsPath, al.selection.active.line)?.id };
@@ -193,7 +231,19 @@ export function refocus(deps: RefocusDeps, force = false): void {
     buckets: manager.getBuckets(),
     activeFile: al.document.uri.fsPath,
   }) : manager.getFocusedTest();
-  setFocus(deps, next, force);
+  // Another file than the scratch file whose run took the loop store: the focused test gets its loops back.
+  const reload = al !== undefined && deps.scratchLoops !== undefined && !pathsEqual(deps.scratchLoops, al.document.uri.fsPath);
+  setFocus(deps, next, force || reload);
+}
+
+/** The loops of a scratch run, or none, replace those in the one loop store. */
+export function showScratchLoops(deps: RefocusDeps, loops: IterationData[], filePath: string): void {
+  const { iterationStore } = deps;
+  // The loops first: the paint reads them.
+  if (loops.length > 0) { iterationStore.load(loops, path.dirname(filePath)); } else { iterationStore.clear(); }
+  deps.scratchLoops = filePath;
+  paintVisibleEditors(deps);
+  deps.setContext('alchemist.hasIterationData', iterationStore.getLoops().some(l => iterationStore.isNavigable(l.loopId)));
 }
 
 /** `Focus Test...` picked a test. The cursor rule wins again once the cursor enters another test. */
@@ -208,7 +258,8 @@ function setFocus(deps: RefocusDeps, next: string | undefined, force: boolean): 
   if (!manager.setFocusedTest(next) && !force) { return; }
 
   // The loops first: the paint reads them, and a new focus starts at All.
-  // ponytail: one loop store, so a focus change drops the loops of a scratch run until it runs again.
+  // ponytail: one loop store, so this drops the loops of a scratch run until it runs again.
+  deps.scratchLoops = undefined;
   const bucket = manager.getBuckets().find(b => b.id === next);
   if (bucket?.loops.length) { iterationStore.load(bucket.loops, bucket.appPath); } else { iterationStore.clear(); }
   paintVisibleEditors(deps);
@@ -230,34 +281,81 @@ export async function focusTestCommand(deps: RefocusDeps): Promise<void> {
   if (pick) { focusOn(deps, pick.id); }
 }
 
-/** Clear Results: no values, no loops and no focus until the next run. */
-export function clearResults(deps: RefocusDeps): void {
+/** The test of the record timeline: the one the cursor is in, else the first failing one, else the focused one. */
+export function recordsBucket(deps: Pick<RefocusDeps, 'tests' | 'window'> & { manager: Pick<DecorationManager, 'getBuckets' | 'getFocusedTest'> }): TestBucket | undefined {
+  const buckets = deps.manager.getBuckets();
+  const byId = (id: string | undefined) => buckets.find(b => b.id === id);
+  return byId(cursorTest(deps).id) ?? buckets.find(b => b.failed) ?? byId(deps.manager.getFocusedTest());
+}
+
+/** What the record timeline reads and drives. */
+export interface RecordsHost {
+  deps: Parameters<typeof recordsBucket>[0];
+  panel: Pick<RecordTimelinePanel, 'show' | 'update' | 'isOpen'>;
+  /** Whether the runner reports record events. */
+  capable: () => Promise<boolean>;
+  /** The test the panel shows. */
+  shown?: string;
+}
+
+/** Show Record Timeline. With `follow` (a new result landed): the open panel gets the test it shows again, else a picked one. */
+export async function showRecords(host: RecordsHost, follow = false): Promise<void> {
+  if (follow && !host.panel.isOpen) { return; }
+  const bucket = (follow ? host.deps.manager.getBuckets().find(b => b.id === host.shown) : undefined) ?? recordsBucket(host.deps);
+  host.shown = bucket?.id;
+  const capable = await host.capable();
+  if (follow) { host.panel.update(bucket?.records, capable); } else { host.panel.show(bucket?.records, capable); }
+}
+
+/** A step of the record timeline of test `shown`: its loop goes to the same iteration in the editor, when the loops there are of that test. */
+export function followRecordStep(deps: Pick<RefocusDeps, 'iterationStore' | 'scratchLoops'> & { manager: Pick<DecorationManager, 'getFocusedTest'> }, shown: string | undefined, step: RecordStep): void {
+  const { loop, iteration } = 'assign' in step ? step.assign : step.event;
+  if (loop === undefined || iteration === undefined) { return; }
+  if (shown === undefined || shown !== deps.manager.getFocusedTest() || deps.scratchLoops !== undefined) { return; }
+  deps.iterationStore.showIteration(String(loop), iteration);
+}
+
+/** Clear Results: no values, no loops and no focus until the next run. An open record timeline of `records` shows no test. */
+export function clearResults(deps: RefocusDeps, records?: RecordsHost): void {
   deps.manager.clearAll();
   deps.iterationStore.clear();
   deps.profileStore?.clear();
   deps.held = undefined;
+  deps.scratchLoops = undefined;
   deps.setContext('alchemist.hasResults', false);
   deps.setContext('alchemist.hasIterationData', false);
   deps.status.clearResult();
+  if (records) { void showRecords(records, true); }
 }
 
-/** A document was edited: its profile routines go, and on the first edit since its last run its inline text is repainted dimmed. */
-export function documentEdited(deps: PaintDeps, filePath: string): void {
+/**
+ * A document was edited: its profile routines go, and on the first edit since its last run its inline text is repainted dimmed.
+ * `changes` and `lineText` (a line of the text as it is now) let that text stay with its statements.
+ */
+export function documentEdited(deps: PaintDeps, filePath: string, changes: readonly TextChange[] = [], lineText?: (line: number) => string): void {
   deps.profileStore?.dropFile(filePath);
-  if (!deps.manager.markStale(filePath)) { return; }
+  if (!deps.manager.markStale(filePath, changes, lineText)) { return; }
   for (const editor of findEditorsForLoopSourceFile(deps.window.visibleTextEditors, filePath)) {
     paintEditor(deps, editor);
   }
 }
 
-/** One app's test result of a run that started at `startedAt`. The controller has already handed its value buckets to the decoration manager. */
-export function handleTestResult(deps: ResultDeps, result: ExecutionResult, app: AlApp | undefined, startedAt: number): void {
+/** The AL documents with unsaved edits: a test run reads their files on disk, without those edits. */
+export function unsavedAlFiles(documents: readonly { uri: { fsPath: string }; isDirty: boolean; languageId: string }[]): string[] {
+  return documents.filter(d => d.isDirty && d.languageId === 'al').map(d => d.uri.fsPath);
+}
+
+/**
+ * One app's test result of a run that started at `startedAt`, when the files in `unsaved` had unsaved edits.
+ * The controller has already handed its value buckets to the decoration manager.
+ */
+export function handleTestResult(deps: ResultDeps, result: ExecutionResult, app: AlApp | undefined, startedAt: number, unsaved: readonly string[] = []): void {
   // The run compiled the app and the apps it depends on, so an edit in any of them from before the run is in it.
   const folders = app ? [app.path, ...deps.model.getDependencies(app.id).map(a => a.path)] : [];
   // A run that failed before any test ran left the old values in place: they stay stale.
   if (result.compileErrors && deps.problems) { showCompileErrors(deps.problems, result.compileErrors); }
   // So did a run that did not compile.
-  const fresh = !result.cancelled && !result.compileErrors && result.summary !== undefined && deps.manager.clearStale(startedAt, folders);
+  const fresh = !result.cancelled && !result.compileErrors && result.summary !== undefined && deps.manager.clearStale(startedAt, folders, unsaved);
   const note = nothingAffectedNote(result);
   if (note) {
     // The last results stay on screen: this run has no values and no coverage to show.
@@ -280,6 +378,28 @@ export function handleProfileResult(deps: Pick<ResultDeps, 'status' | 'log' | 'p
   deps.log.displayResult(result, app?.name ?? 'tests');
 }
 
+/** Profile Test at Cursor: the test at the cursor, else every test of the file. */
+export async function profileAtCursor(host: {
+  editor: Pick<vscode.TextEditor, 'document' | 'selection'> | undefined;
+  /** Reads the test lines of the saved files again. */
+  rescan: () => void;
+  testsAt: (file: string, line: number) => vscode.TestItem[];
+  profile: (items: vscode.TestItem[]) => Promise<void>;
+}): Promise<void> {
+  const editor = host.editor?.document.languageId === 'al' ? host.editor : undefined;
+  if (editor?.document.isDirty) {
+    // A profile of unsaved text would not match the file. Saved first: the test is picked by the lines of the saved text.
+    if (!(await editor.document.save())) { return; }
+    host.rescan();
+  }
+  const items = editor ? host.testsAt(editor.document.uri.fsPath, editor.selection.active.line) : [];
+  if (items.length === 0) {
+    vscode.window.showInformationMessage('Put the cursor in a test, or use Profile Tests in the Test Explorer.');
+    return;
+  }
+  await host.profile(items);
+}
+
 let runnerManager: RunnerLocator;
 let serverProcess: ServerProcess | undefined;
 let executionEngine: ExecutionEngine | undefined;
@@ -287,12 +407,15 @@ let executionEngineReady: Promise<void> = Promise.resolve();
 let decorationManager: DecorationManager;
 let outputChannel: AlchemistOutputChannel;
 let statusBar: StatusBarManager;
+/** The status bar plus the running context, for every kind of run. */
+let running: RunStatus;
 let problems: vscode.DiagnosticCollection;
 let scratchManager: ScratchManager;
 let testController: AlchemistTestController;
 let iterationStore: IterationStore;
 let iterationTablePanel: IterationTablePanel;
 let profileStore: ProfileStore;
+let recordsHost: RecordsHost & { panel: RecordTimelinePanel };
 let workspaceModel: WorkspaceModel;
 let modelBinding: { dispose(): void } | undefined;
 let treeRefreshTimer: NodeJS.Timeout | undefined;
@@ -303,14 +426,17 @@ let modelChangeUnsub: (() => void) | undefined;
 
 /** Why there is no engine, as the runner lookup put it. */
 let runnerMissingReason: string | undefined;
+let runnerOffer: RunnerOffer | undefined;
 /** The stamp of the test run that is on: edits after it are not in its results. */
 let runStartedAt = 0;
+/** The files that had unsaved edits when that run started. */
+let unsavedAtRunStart: string[] = [];
 
 /** The engine once the runner lookup has ended. With no runner: undefined, and the reason is shown unless `quiet`. */
 async function readyEngine(quiet = false): Promise<ExecutionEngine | undefined> {
   await executionEngineReady;
   if (!executionEngine && !quiet) {
-    vscode.window.showErrorMessage(runnerMissingReason ?? 'ALchemist: AL Runner is not available.');
+    void runnerOffer?.show(runnerMissingReason ?? 'ALchemist: AL Runner is not available.');
   }
   return executionEngine;
 }
@@ -341,15 +467,26 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
 
   try {
     // Initialize runtime infra first
-    runnerManager = new RunnerLocator(() =>
+    const configuredRunner = () =>
       vscode.workspace.getConfiguration('alchemist').get<string>('alRunnerPath', '')
       || process.env.ALCHEMIST_RUNNER_PATH
-      || '');
+      || '';
+    const downloads = path.join(context.globalStorageUri.fsPath, 'runner');
+    runnerManager = new RunnerLocator(configuredRunner, undefined, () => findRunners(runnerDir(downloads)));
+    const asset = releaseAsset();
+    runnerOffer = new RunnerOffer({
+      asset,
+      configuredPath: configuredRunner,
+      download: (signal, onPercent) => downloadRunner(downloads, asset!, signal, onPercent),
+      find: async () => { await findRunner(); return runnerMissingReason === undefined; },
+      openGuide: openInstallGuide,
+    });
     decorationManager = new DecorationManager(context.extensionPath);
     const extVersion = (context.extension?.packageJSON?.version as string | undefined) ?? 'unknown';
     outputChannel = new AlchemistOutputChannel(extVersion);
     console.log(`ALchemist v${extVersion} activating from ${context.extensionPath}`);
     statusBar = new StatusBarManager();
+    running = runStatus(statusBar, (key, value) => { void vscode.commands.executeCommand('setContext', key, value); });
     problems = vscode.languages.createDiagnosticCollection('alchemist');
     context.subscriptions.push(problems);
     scratchManager = new ScratchManager(context.globalStorageUri.fsPath, context.globalState);
@@ -366,16 +503,19 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
     // testController uses a lazy getter so it can be constructed before the engine is ready
     testController = new AlchemistTestController(() => readyEngine(true), workspaceModel, {
       onRunStart: () => {
-        void vscode.commands.executeCommand('setContext', 'alchemist.running', true);
-        runStartedAt = decorationManager.stamp();
+        unsavedAtRunStart = unsavedAlFiles(vscode.workspace.textDocuments);
+        runStartedAt = decorationManager.stamp(unsavedAtRunStart);
         problems.clear();
-        statusBar.setRunning('test');
+        running.setRunning('test');
       },
       onProgress: done => statusBar.setProgress(done),
       onPhase: phase => statusBar.setPhase(phase),
-      onResult: (result, app, profiled) => profiled
-        ? handleProfileResult(refocusDeps, result, app)
-        : handleTestResult(refocusDeps, result, app, runStartedAt),
+      onResult: (result, app, profiled) => {
+        if (profiled) { handleProfileResult(refocusDeps, result, app); return; }
+        handleTestResult(refocusDeps, result, app, runStartedAt, unsavedAtRunStart);
+        // An open record timeline follows the run.
+        void showRecords(recordsHost, true);
+      },
       // The files of the last profile run, opened as they are, and their record operations read.
       onProfiles: files => {
         profileStore.load(files);
@@ -386,16 +526,18 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
         }, files);
       },
       onRunEnd: () => {
-        void vscode.commands.executeCommand('setContext', 'alchemist.running', false);
-        statusBar.clearRunning();
+        running.clearRunning();
+        void vscode.commands.executeCommand('setContext', 'alchemist.hasSeed', testController.hasSeed);
       },
     }, {
       tdd: () => vscode.workspace.getConfiguration('alchemist').get<boolean>('tddMode', false),
+      stopAfterFirstFailure: () => vscode.workspace.getConfiguration('alchemist').get<boolean>('stopAfterFirstFailure', false),
+      testTimeoutSecs: () => vscode.workspace.getConfiguration('alchemist').get<number>('testTimeoutSecs', 0),
       // No wait for the runner lookup: with no engine yet the scan is the tree.
       listTests: appPath => executionEngine?.listTests([appPath]) ?? Promise.resolve(undefined),
       // Per workspace, so two windows do not empty each other's folder.
       // The old files go, so the routines read from them go too.
-      profileDir: () => { profileStore.clear(); return resetProfileDir(path.join((context.storageUri ?? context.globalStorageUri).fsPath, 'profiles')); },
+      profileDir: () => { profileStore.begin(); return resetProfileDir(path.join((context.storageUri ?? context.globalStorageUri).fsPath, 'profiles')); },
     });
     testController.setDecorationManager(decorationManager);
   } catch (err: any) {
@@ -404,7 +546,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
     return;
   }
 
-  const openInstallGuide = () => { void vscode.env.openExternal(vscode.Uri.parse(INSTALL_GUIDE_URL)); };
+  function openInstallGuide(): void { void vscode.env.openExternal(vscode.Uri.parse(INSTALL_GUIDE_URL)); }
 
   /** Finds the runner and builds its engine: at activation, after a kill, and from `Find AL Runner Again`. Runs wait for it. */
   function findRunner(): Promise<void> {
@@ -415,9 +557,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
         executionEngine = serverProcess && new ServerExecutionEngine(serverProcess);
       },
       status: statusBar,
-      notify: (reason) => {
-        void vscode.window.showErrorMessage(reason, 'Open install guide').then((action) => { if (action) { openInstallGuide(); } });
-      },
+      notify: (reason) => { void runnerOffer?.show(reason); },
     }).then((reason) => {
       runnerMissingReason = reason;
       // A runner newer than the tested one: said once in the log and in the tooltip, never in a dialog.
@@ -470,7 +610,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
   async function runScratch(filePath: string, quiet = false, text?: string): Promise<void> {
     const app = scratchAppFor(workspaceModel.getApps(), scratchManager.getAppId(filePath));
     await runScratchGated(
-      { gate: testController.gate, engine: () => readyEngine(quiet), status: statusBar },
+      { gate: testController.gate, engine: () => readyEngine(quiet), status: running },
       app ? 'scratch-project' : 'scratch-standalone',
       async (eng, token) => {
         // The app and the apps it depends on, as a test run of it passes them.
@@ -501,6 +641,19 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
     problems,
     profileStore,
   };
+  recordsHost = {
+    deps: refocusDeps,
+    // The lines of the test the panel shows, where they are after the edits since its run.
+    panel: new RecordTimelinePanel(
+      (file, line) => decorationManager.lineNow(file, line, recordsHost.shown),
+      step => followRecordStep(refocusDeps, recordsHost.shown, step),
+    ),
+    capable: async () => {
+      const caps = await (serverProcess?.capabilities() ?? new Set<string>());
+      return RECORD_CAPABILITIES.some(c => caps.has(c));
+    },
+  };
+  context.subscriptions.push(recordsHost.panel);
   context.subscriptions.push(profileStore.onDidChange(() => setContext('alchemist.hasProfile', profileStore.routines().length > 0)));
 
   /** The test item at `line` of `file`, else every test item of the file. */
@@ -522,10 +675,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
     decorationManager.setScratchResult(result, filePath, wsPath);
     // Its own run ends the dimming of a scratch file.
     decorationManager.clearStale(startedAt, [filePath]);
-    // The loops first: the paint reads them.
-    if (result.iterations.length > 0) { iterationStore.load(result.iterations, wsPath); } else { iterationStore.clear(); }
-    paintVisibleEditors(refocusDeps);
-    setContext('alchemist.hasIterationData', iterationStore.getLoops().some(l => iterationStore.isNavigable(l.loopId)));
+    showScratchLoops(refocusDeps, result.iterations, filePath);
     setContext('alchemist.hasResults', true);
   }
 
@@ -541,7 +691,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
     vscode.workspace.onDidChangeTextDocument((e) => {
       if (e.document.languageId !== 'al' || e.contentChanges.length === 0) { return; }
       const filePath = e.document.uri.fsPath;
-      documentEdited(refocusDeps, filePath);
+      documentEdited(refocusDeps, filePath, e.contentChanges, line => (line < e.document.lineCount ? e.document.lineAt(line).text : ''));
       // A scratch file runs as you type: the buffer, once the typing pauses.
       if (!isScratchFile(filePath, scratchManager.getScratchDir())) { return; }
       clearTimeout(typedRunTimer);
@@ -558,6 +708,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
     vscode.window.onDidChangeActiveTextEditor(() => { syncScratchContext(); refocus(refocusDeps); }),
     // An editor that just became visible has no decorations yet. A stepped loop stays stepped.
     vscode.window.onDidChangeVisibleTextEditors(() => paintVisibleEditors(refocusDeps)),
+    vscode.workspace.onDidChangeConfiguration(e => settingsChanged(e, {
+      changeRunner: () => { void changeRunner({ gate: testController.gate, engine: () => executionEngine, find: findRunner }); },
+      repaint: () => paintVisibleEditors(refocusDeps),
+    })),
     // A step from a lens, a key or the table.
     iterationStore.onDidChange((event) => {
       if (event.kind !== 'iteration-changed' && event.kind !== 'show-all') { return; }
@@ -594,15 +748,17 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
   );
 
   // Debounced tree refresh when any .al file is saved (catches new test procs added)
+  const refreshTreeSoon = () => {
+    if (treeRefreshTimer) clearTimeout(treeRefreshTimer);
+    treeRefreshTimer = setTimeout(() => {
+      treeRefreshTimer = undefined;
+      void testController.refreshTestsFromModel(workspaceModel);
+    }, FILE_WATCH_DEBOUNCE_MS);
+  };
   context.subscriptions.push(
-    vscode.workspace.onDidSaveTextDocument((doc) => {
-      if (doc.languageId !== 'al') return;
-      if (treeRefreshTimer) clearTimeout(treeRefreshTimer);
-      treeRefreshTimer = setTimeout(() => {
-        treeRefreshTimer = undefined;
-        void testController.refreshTestsFromModel(workspaceModel);
-      }, FILE_WATCH_DEBOUNCE_MS);
-    }),
+    vscode.workspace.onDidSaveTextDocument((doc) => { if (doc.languageId === 'al') { refreshTreeSoon(); } }),
+    // Outside the editor too: a git pull, a branch switch, a delete in the Explorer.
+    watchFiles(vscode, '**/*.al', refreshTreeSoon),
   );
 
   // --- Commands ---
@@ -653,16 +809,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
     // The test at the cursor, else every test of the active file.
     vscode.commands.registerCommand('alchemist.profileTest', async () => {
       if (!(await readyEngine())) { return; }
-      const editor = vscode.window.activeTextEditor;
-      const doc = editor?.document;
-      const items = editor ? testsToProfile(editor.document.uri.fsPath, editor.selection.active.line) : [];
-      if (items.length === 0) {
-        vscode.window.showInformationMessage('Put the cursor in a test, or use Profile Tests in the Test Explorer.');
-        return;
-      }
-      // A profile of unsaved text would not match the file.
-      if (doc!.isDirty && !(await doc!.save())) { return; }
-      await testController.profileTests(items);
+      await profileAtCursor({
+        editor: vscode.window.activeTextEditor,
+        rescan: () => { testController.rescanTests(workspaceModel); },
+        testsAt: testsToProfile,
+        profile: items => testController.profileTests(items),
+      });
     }),
     vscode.commands.registerCommand('alchemist.stopRun', () => stopRun({
       gate: testController.gate,
@@ -672,7 +824,19 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
       notify: message => { void vscode.window.showWarningMessage(message); },
       status: statusBar,
     })),
-    vscode.commands.registerCommand('alchemist.clearDecorations', () => clearResults(refocusDeps)),
+    // The last test run again, with the seed the runner used for each app.
+    vscode.commands.registerCommand('alchemist.rerunWithSeed', async () => {
+      if (!testController.hasSeed) {
+        vscode.window.showInformationMessage('No seed yet. Run tests first.');
+        return;
+      }
+      if (await readyEngine()) { await testController.rerunWithSeed(); }
+    }),
+    vscode.commands.registerCommand('alchemist.clearDecorations', () => {
+      clearResults(refocusDeps, recordsHost);
+      testController.forgetSeeds();
+      setContext('alchemist.hasSeed', false);
+    }),
     vscode.commands.registerCommand('alchemist.showRecordOperations', async () => {
       const items = recordOpItems(profileStore);
       if (items.length === 0) {
@@ -689,18 +853,20 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
       }
     }),
     vscode.commands.registerCommand('alchemist.focusTest', () => focusTestCommand(refocusDeps)),
+    vscode.commands.registerCommand('alchemist.showRecordTimeline', () => showRecords(recordsHost)),
     // The click on the status bar item.
     vscode.commands.registerCommand('alchemist.showMenu', async () => {
       const pick = await vscode.window.showQuickPick(
         menuItems({
           running: statusBar.running, runnerMissing: !!runnerMissingReason,
-          hasResults: decorationManager.hasResults(), hasProfile: profileStore.routines().length > 0,
+          hasResults: decorationManager.hasResults(), hasProfile: profileStore.routines().length > 0, hasSeed: testController.hasSeed,
         }),
         { placeHolder: 'ALchemist' },
       );
       if (pick) { await vscode.commands.executeCommand(pick.command); }
     }),
     // Menu-only: shown while there is no runner.
+    vscode.commands.registerCommand('alchemist.downloadRunner', () => runnerOffer?.download()),
     vscode.commands.registerCommand('alchemist.openInstallGuide', openInstallGuide),
     vscode.commands.registerCommand('alchemist.findRunner', findRunner),
     vscode.commands.registerCommand('alchemist.showLog', () => {
@@ -745,7 +911,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<TestHo
   );
 
   // The stepper: a lens on every loop that ran twice or more, in scratch files too.
-  const codeLensProvider = new IterationCodeLensProvider(iterationStore);
+  const codeLensProvider = new IterationCodeLensProvider(iterationStore, (file, line) => decorationManager.lineNow(file, line));
   context.subscriptions.push(
     vscode.languages.registerCodeLensProvider({ language: 'al' }, codeLensProvider),
     codeLensProvider,

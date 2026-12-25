@@ -1,7 +1,7 @@
 import * as assert from 'assert';
 import { menuItems } from '../../src/output/statusBar';
 
-const idle = { running: false, runnerMissing: false, hasResults: false, hasProfile: false };
+const idle = { running: false, runnerMissing: false, hasResults: false, hasProfile: false, hasSeed: false };
 const labels = (state: Partial<typeof idle>) => menuItems({ ...idle, ...state }).map(i => i.label);
 const commands = (state: Partial<typeof idle>) => menuItems({ ...idle, ...state }).map(i => i.command);
 
@@ -28,17 +28,18 @@ suite('menuItems: the status bar menu', () => {
   test('Focus Test and Clear Results only with results', () => {
     assert.deepStrictEqual(
       labels({ hasResults: true }),
-      ['Run Now', 'Run All Tests', 'Profile Test at Cursor', 'Focus Test...', 'Clear Results', 'Open Scratch File...', 'Show Log'],
+      ['Run Now', 'Run All Tests', 'Profile Test at Cursor', 'Focus Test...', 'Show Record Timeline', 'Clear Results', 'Open Scratch File...', 'Show Log'],
     );
     assert.deepStrictEqual(
       labels({ running: true, hasResults: true }),
-      ['Stop', 'Run Now', 'Run All Tests', 'Profile Test at Cursor', 'Focus Test...', 'Clear Results', 'Open Scratch File...', 'Show Log'],
+      ['Stop', 'Run Now', 'Run All Tests', 'Profile Test at Cursor', 'Focus Test...', 'Show Record Timeline', 'Clear Results', 'Open Scratch File...', 'Show Log'],
     );
   });
 
-  test('with no runner: the two runner actions and no run action', () => {
-    assert.deepStrictEqual(labels({ runnerMissing: true }), ['Open Install Guide', 'Find AL Runner Again']);
-    assert.deepStrictEqual(labels({ runnerMissing: true, running: true, hasResults: true }), ['Open Install Guide', 'Find AL Runner Again']);
+  test('with no runner: the three runner actions, the download first, and no run action', () => {
+    const runner = ['Download AL Runner', 'Open Install Guide', 'Find AL Runner Again'];
+    assert.deepStrictEqual(labels({ runnerMissing: true }), runner);
+    assert.deepStrictEqual(labels({ runnerMissing: true, running: true, hasResults: true }), runner);
   });
 
   test('Profile Test at Cursor follows Run All Tests, and is not there without a runner', () => {
@@ -56,11 +57,28 @@ suite('menuItems: the status bar menu', () => {
     assert.ok(!labels({ hasProfile: true, runnerMissing: true }).includes('Show Record Operations'));
   });
 
+  test('Show Record Timeline follows Focus Test, only with results', () => {
+    assert.ok(!labels({}).includes('Show Record Timeline'));
+    const l = labels({ hasResults: true });
+    assert.strictEqual(l[l.indexOf('Focus Test...') + 1], 'Show Record Timeline');
+    assert.ok(commands({ hasResults: true }).includes('alchemist.showRecordTimeline'));
+  });
+
+  test('Run Again with Same Seed is there only with a seed, before Focus Test', () => {
+    assert.ok(!labels({}).includes('Run Again with Same Seed'));
+    assert.ok(!labels({ hasResults: true }).includes('Run Again with Same Seed'));
+    const l = labels({ hasSeed: true, hasResults: true });
+    assert.strictEqual(l[l.indexOf('Run Again with Same Seed') + 1], 'Focus Test...');
+    // A run with no values to show still has a seed.
+    assert.ok(commands({ hasSeed: true }).includes('alchemist.rerunWithSeed'));
+    assert.ok(!labels({ hasSeed: true, runnerMissing: true }).includes('Run Again with Same Seed'));
+  });
+
   test('every item runs a command', () => {
     assert.deepStrictEqual(commands({ running: true, hasResults: true }), [
       'alchemist.stopRun', 'alchemist.runNow', 'alchemist.runAll', 'alchemist.profileTest',
-      'alchemist.focusTest', 'alchemist.clearDecorations', 'alchemist.openScratchFile', 'alchemist.showLog',
+      'alchemist.focusTest', 'alchemist.showRecordTimeline', 'alchemist.clearDecorations', 'alchemist.openScratchFile', 'alchemist.showLog',
     ]);
-    assert.deepStrictEqual(commands({ runnerMissing: true }), ['alchemist.openInstallGuide', 'alchemist.findRunner']);
+    assert.deepStrictEqual(commands({ runnerMissing: true }), ['alchemist.downloadRunner', 'alchemist.openInstallGuide', 'alchemist.findRunner']);
   });
 });

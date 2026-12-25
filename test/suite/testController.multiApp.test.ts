@@ -1,6 +1,7 @@
 import * as assert from 'assert';
 import * as path from 'path';
-import { buildTestTree, groupTestItemsByApp, testItemId } from '../../src/testing/testController';
+import * as vscode from 'vscode';
+import { AlchemistTestController, buildTestTree, groupTestItemsByApp, testItemId } from '../../src/testing/testController';
 import { WorkspaceModel } from '../../src/workspace/workspaceModel';
 
 const FIX = path.resolve(__dirname, '../../../test/fixtures');
@@ -84,6 +85,115 @@ suite('TestController — multi-app id uniqueness', () => {
     } finally {
       fsp.rmSync(tmp, { recursive: true, force: true });
     }
+  });
+});
+
+suite('TestController — a tree behind the files', () => {
+  const os = require('os');
+  const fsp = require('fs');
+  const T = 'codeunit 50000 ATest\n{\n  Subtype = Test;\n  [Test]\n  procedure A()\n  begin\n  end;\n}';
+  let tmp: string;
+  let model: WorkspaceModel;
+
+  setup(async () => {
+    tmp = fsp.mkdtempSync(path.join(os.tmpdir(), 'alchemist-stale-tree-'));
+    fsp.mkdirSync(path.join(tmp, 'src'));
+    fsp.writeFileSync(path.join(tmp, 'app.json'), JSON.stringify({ id: 'aaa', name: 'AppA', publisher: 'p', version: '1.0.0.0' }));
+    fsp.writeFileSync(path.join(tmp, 'src/T.al'), T);
+    model = new WorkspaceModel([tmp]);
+    await model.scan();
+  });
+  teardown(() => fsp.rmSync(tmp, { recursive: true, force: true }));
+
+  test('rescanTests shows the test lines of the files as they are now, before it returns', async () => {
+    const controller = new AlchemistTestController(() => undefined, model);
+    await controller.refreshTestsFromModel(model);
+    const id = testItemId('aaa', 50000, 'A');
+    assert.strictEqual(controller.getTestItemsById().get(id)!.range!.start.line, 3);
+
+    fsp.writeFileSync(path.join(tmp, 'src/T.al'), `// one\n// two\n${T}`);
+    controller.rescanTests(model);
+
+    assert.strictEqual(controller.getTestItemsById().get(id)!.range!.start.line, 5);
+    controller.dispose();
+  });
+
+  test('a result line of a test the tree does not have refreshes the tree when the run ends', async () => {
+    const added = { type: 'test', codeunit: 50001, method: 'B', name: 'Codeunit50001.B', status: 'fail', message: 'boom' };
+    const engine = {
+      runTests: async (_req: unknown, onTest: (e: unknown) => void) => {
+        onTest(added);
+        return { mode: 'test', tests: [], messages: [], stderrOutput: [], coverage: [], exitCode: 1, durationMs: 1, capturedValues: [], cached: false, iterations: [], testEvents: [added] };
+      },
+      cancel: async () => {},
+    };
+    const controller = new AlchemistTestController(() => engine as any, model);
+    await controller.refreshTestsFromModel(model);
+    // A git pull: the file is new on disk and no editor saved it.
+    fsp.writeFileSync(path.join(tmp, 'src/New.al'), T.replace('50000 ATest', '50001 BTest').replace('procedure A', 'procedure B'));
+
+    await (controller as any).controller.__runProfiles[0].runHandler(new vscode.TestRunRequest(), new vscode.CancellationTokenSource().token);
+
+    assert.ok(controller.getTestItemsById().has(testItemId('aaa', 50001, 'B')));
+    controller.dispose();
+  });
+
+  test('an order hint of the summary goes to the output of its test; one for a test with no item goes nowhere', async () => {
+    const line = { type: 'test', codeunit: 50000, method: 'A', name: 'Codeunit50000.A', status: 'fail', message: 'boom' };
+    const engine = {
+      runTests: async () => ({
+        mode: 'test', tests: [], messages: [], stderrOutput: [], coverage: [], exitCode: 1, durationMs: 1, capturedValues: [], cached: false, iterations: [],
+        testEvents: [line],
+        orderHints: [
+          { name: 'Codeunit50000.A', orderHint: 'passes alone, fails after Codeunit50000.B' },
+          { name: 'Codeunit50009.Gone', orderHint: 'no item' },
+        ],
+      }),
+      cancel: async () => {},
+    };
+    const controller = new AlchemistTestController(() => engine as any, model);
+    await controller.refreshTestsFromModel(model);
+
+    await (controller as any).controller.__runProfiles[0].runHandler(new vscode.TestRunRequest(), new vscode.CancellationTokenSource().token);
+
+    const run = (controller as any).controller.__lastTestRun;
+    assert.deepStrictEqual(run.outputCalls.map((c: any) => [c.output, c.item.id]), [
+      ['Order hint: passes alone, fails after Codeunit50000.B\r\n', testItemId('aaa', 50000, 'A')],
+    ]);
+    controller.dispose();
+  });
+
+  test('a profile run shows no order hint', async () => {
+    const line = { type: 'test', codeunit: 50000, method: 'A', name: 'Codeunit50000.A', status: 'pass' };
+    const engine = {
+      runTests: async () => ({
+        mode: 'test', tests: [], messages: [], stderrOutput: [], coverage: [], exitCode: 0, durationMs: 1, capturedValues: [], cached: false, iterations: [],
+        testEvents: [line], orderHints: [{ name: 'Codeunit50000.A', orderHint: 'x' }],
+      }),
+      cancel: async () => {},
+    };
+    const controller = new AlchemistTestController(() => engine as any, model, {}, { profileDir: () => tmp });
+    await controller.refreshTestsFromModel(model);
+
+    await controller.profileTests([]);
+
+    assert.deepStrictEqual((controller as any).controller.__lastTestRun.outputCalls, []);
+    controller.dispose();
+  });
+
+  test('a run whose every line has an item scans nothing again', async () => {
+    const engine = {
+      runTests: async () => ({ mode: 'test', tests: [], messages: [], stderrOutput: [], coverage: [], exitCode: 0, durationMs: 1, capturedValues: [], cached: false, iterations: [] }),
+      cancel: async () => {},
+    };
+    const controller = new AlchemistTestController(() => engine as any, model);
+    await controller.refreshTestsFromModel(model);
+    fsp.writeFileSync(path.join(tmp, 'src/New.al'), T.replace('50000 ATest', '50001 BTest'));
+
+    await (controller as any).controller.__runProfiles[0].runHandler(new vscode.TestRunRequest(), new vscode.CancellationTokenSource().token);
+
+    assert.strictEqual(controller.getTestItemsById().size, 1);
+    controller.dispose();
   });
 });
 

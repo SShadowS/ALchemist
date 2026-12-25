@@ -1,19 +1,23 @@
 import * as path from 'path';
 import { ExecutionEngine, RunTestsRequest, ExecuteScratchRequest } from './executionEngine';
-import { ExecutionResult, TestResult } from '../runner/outputParser';
-import { TestEvent, TestFrame, FileCoverage, ProtocolLine } from './protocolV2Types';
+import { ExecutionResult, RunTimings, TestResult } from '../runner/outputParser';
+import { TestEvent, TestFrame, FileCoverage, ProtocolLine, SkippedDependency, OrderHint } from './protocolV2Types';
 import { v2ToV1Captured } from './captureValueAdapter';
-import { normalizeExecuteResponse } from './upstreamExecuteNormalizer';
+import { normalizeExecuteResponse, recordEventsOf } from './upstreamExecuteNormalizer';
 import { statementFiles, lineCoverage } from './coverageModel';
 import { classifyTest, failureFrame } from '../runner/testOutcome';
 import { parseCompileErrors } from '../output/compileProblems';
 import { ListedTest } from '../testing/testDiscovery';
+import { CANCELLED_UNSENT } from './serverProcess';
 
 const STATUS_MAP: Record<string, 'passed' | 'failed' | 'errored'> = {
   pass: 'passed',
   fail: 'failed',
   error: 'errored',
 };
+
+/** A runner with any of these takes the `recordEvents` request flag. */
+export const RECORD_CAPABILITIES =['recordWrites', 'recordLoads', 'recordTransactionEnds'];
 
 interface ServerProcessLike {
   send(payload: object, onEvent?: (event: any) => void): Promise<any>;
@@ -26,6 +30,8 @@ interface ServerProcessLike {
 export class ServerExecutionEngine implements ExecutionEngine {
   /** The requests the runner has not answered yet. */
   private readonly running = new Set<Promise<unknown>>();
+  /** Counts the cancels, so a run that was still reading the capabilities at one is not sent. */
+  private cancels = 0;
 
   constructor(private readonly process: ServerProcessLike) {}
 
@@ -41,6 +47,9 @@ export class ServerExecutionEngine implements ExecutionEngine {
     if (req.coverage) { payload.coverage = true; }
     if (req.perTestCoverage) { payload.perTestCoverage = true; }
     if (req.tdd) { payload.tdd = true; }
+    if (req.stopAfterFirstFailure) { payload.stopAfterFirstFailure = true; }
+    if (req.testTimeoutSecs) { payload.testTimeoutSecs = req.testTimeoutSecs; }
+    if (req.seed !== undefined) { payload.seed = req.seed; }
     if (req.profile) { payload.profile = { path: req.profile.path, mode: 'instrumentation' }; }
     /** The selection: the tests themselves on a runner with `testsExact`, else the rest left out. */
     const select = (caps: ReadonlySet<string>) => {
@@ -61,6 +70,7 @@ export class ServerExecutionEngine implements ExecutionEngine {
     const testEvents: TestEvent[] = [];
     const onEvent = (event: ProtocolLine) => {
       if (event.type === 'test') {
+        Object.assign(event, recordEventsOf(event));
         testEvents.push(event);
         if (onTest) { onTest(event); }
       } else if (event.type === 'phase') {
@@ -70,12 +80,10 @@ export class ServerExecutionEngine implements ExecutionEngine {
 
     let response: any;
     try {
-      // Tracked from the start, so a stop while the capabilities are read still waits for the run.
-      response = await this.track(this.capabilities().then(caps => {
+      response = await this.request(payload, onEvent, caps => {
         if (onPhase && caps.has('announcePhases')) { payload.announcePhases = true; }
         select(caps);
-        return this.process.send(payload, onEvent);
-      }));
+      });
     } catch (err: any) {
       return failureResult(err.message ?? String(err), startTime, 'test');
     }
@@ -94,6 +102,8 @@ export class ServerExecutionEngine implements ExecutionEngine {
     }
     const tests = testEvents.map(e => this.mapTestEvent(e));
     const compileErrors = parseCompileErrors(response.compilationErrors);
+    const skippedDependencies = entriesOf<SkippedDependency>(response.skippedDependencies, ['name', 'version', 'publisher', 'reason']);
+    const orderHints = entriesOf<OrderHint>(response.orderHints, ['name', 'orderHint']);
     return {
       mode: 'test',
       tests,
@@ -103,6 +113,9 @@ export class ServerExecutionEngine implements ExecutionEngine {
       // The log and the status bar read the errors here, as the runner wrote them.
       stderrOutput: compileErrors.length > 0 ? response.compilationErrors.flatMap((e: any) => e?.errors ?? []) : [],
       ...(compileErrors.length > 0 && { compileErrors }),
+      ...(Array.isArray(response.warnings) && { warnings: response.warnings.filter((w: unknown) => typeof w === 'string') }),
+      ...(skippedDependencies && { skippedDependencies }),
+      ...(orderHints && { orderHints }),
       summary: {
         passed: response.passed ?? 0,
         failed: response.failed ?? 0,
@@ -128,6 +141,8 @@ export class ServerExecutionEngine implements ExecutionEngine {
       capturedValues: tests.flatMap(t =>
         (t.capturedValues ?? []).map(cv => v2ToV1Captured(cv))),
       cached: response.cached ?? false,
+      ...(Number.isInteger(response.seed) && { seed: response.seed }),
+      ...timingsOf(response),
       cancelled: response.cancelled === true,
       // The loops stay on each test line: a value bucket holds one test's.
       iterations: [],
@@ -165,6 +180,7 @@ export class ServerExecutionEngine implements ExecutionEngine {
   }
 
   async cancel(): Promise<void> {
+    this.cancels++;
     if (this.process.cancel) {
       await this.process.cancel();
     }
@@ -191,6 +207,18 @@ export class ServerExecutionEngine implements ExecutionEngine {
     return this.process.capabilities?.() ?? Promise.resolve(new Set());
   }
 
+  /** Sends once the capabilities are read. Tracked from the start, so a stop meanwhile still waits, and a run cancelled meanwhile is not sent. */
+  private request(payload: any, onEvent?: (event: ProtocolLine) => void, prepare?: (caps: ReadonlySet<string>) => void): Promise<any> {
+    const cancels = this.cancels;
+    return this.track(this.capabilities().then(caps => {
+      if (cancels !== this.cancels) { throw new Error(CANCELLED_UNSENT); }
+      // ponytail: asked for with every capturing run; a setting of its own if the events prove too heavy.
+      if (payload.captureValues && RECORD_CAPABILITIES.some(c => caps.has(c))) { payload.recordEvents = true; }
+      prepare?.(caps);
+      return onEvent ? this.process.send(payload, onEvent) : this.process.send(payload);
+    }));
+  }
+
   private track<T>(request: Promise<T>): Promise<T> {
     this.running.add(request);
     const done = () => { this.running.delete(request); };
@@ -201,7 +229,7 @@ export class ServerExecutionEngine implements ExecutionEngine {
   private async executeSingle(payload: any, startTime: number, mode: 'test' | 'scratch', inlineFile?: string): Promise<ExecutionResult> {
     let response: any;
     try {
-      response = await this.track(this.process.send(payload));
+      response = await this.request(payload);
     } catch (err: any) {
       return failureResult(err.message ?? String(err), startTime, mode);
     }
@@ -269,6 +297,7 @@ export class ServerExecutionEngine implements ExecutionEngine {
       stackFrames: event.stackFrames ?? undefined,
       messages: event.messages?.map((m: any) => (typeof m === 'string' ? m : m?.text ?? '')),
       capturedValues: event.capturedValues ?? undefined,
+      ...recordEventsOf(event),
     };
   }
 
@@ -284,6 +313,7 @@ export class ServerExecutionEngine implements ExecutionEngine {
       stackTrace: t.stackTrace ?? undefined,
       alSourceLine: frame?.line,
       alSourceColumn: frame?.column,
+      ...recordEventsOf(t),
     };
   }
 }
@@ -296,6 +326,31 @@ function retargetInline(node: any, scratchFile: string): void {
   if (node === null || typeof node !== 'object') { return; }
   if (typeof node.file === 'string' && INLINE_FILE.test(node.file)) { node.file = scratchFile; }
   for (const child of Object.values(node)) { retargetInline(child, scratchFile); }
+}
+
+/** The entries of a summary list whose `fields` are all strings; undefined when there is none. */
+function entriesOf<T>(sent: unknown, fields: (keyof T & string)[]): T[] | undefined {
+  if (!Array.isArray(sent)) { return undefined; }
+  const kept = sent.filter(e => e !== null && typeof e === 'object' && fields.every(f => typeof e[f] === 'string'));
+  return kept.length > 0 ? kept : undefined;
+}
+
+const TIMING_KEYS =['setupMs', 'compileMs', 'engineMs', 'baselineMs', 'testsMs', 'coverageMs'] as const;
+
+/** The `timings` of a summary, numbers only; nothing when the runner sent none. */
+function timingsOf(response: any): { timings?: RunTimings } {
+  const sent = response.timings;
+  if (sent === null || typeof sent !== 'object') { return {}; }
+  const timings: RunTimings = {};
+  for (const key of TIMING_KEYS) {
+    if (Number.isFinite(sent[key])) { timings[key] = sent[key]; }
+  }
+  if (Number.isFinite(response.wallSeconds)) { timings.wallMs = response.wallSeconds * 1000; }
+  const compile = response.cached === true ? 'cached'
+    : response.incremental === true ? 'incremental'
+    : typeof sent.workspaceCache === 'string' ? sent.workspaceCache : undefined;
+  if (compile) { timings.compile = compile; }
+  return { timings };
 }
 
 function failureResult(message: string, startTime: number, mode: 'test' | 'scratch'): ExecutionResult {

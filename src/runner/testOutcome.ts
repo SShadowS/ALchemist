@@ -1,6 +1,7 @@
 /** What an AL Runner v3 `test` line means for the user. */
 
 import { TestFrame } from '../execution/protocolV2Types';
+import { RunTimings } from './outputParser';
 
 export type TestState = 'passed' | 'failed' | 'errored' | 'timedOut' | 'notRun' | 'skipped';
 
@@ -57,4 +58,32 @@ export function countsLine(s: CountsLike): string {
   if (s.notRun) { parts.push(`${s.notRun} not run`); }
   if (s.skipped) { parts.push(`${s.skipped} skipped`); }
   return parts.join(', ');
+}
+
+const TIMING_PARTS = [
+  ['setup', 'setupMs'], ['engine', 'engineMs'], ['baseline', 'baselineMs'],
+  ['tests', 'testsMs'], ['coverage', 'coverageMs'], ['total', 'wallMs'],
+] as const;
+
+/** "Compile 41.2 s (built), setup 0.4 s, tests 1.9 s, total 43.9 s". Parts that are missing or round to 0.0 s are left out. */
+export function timingsLine(t: RunTimings | undefined): string | undefined {
+  if (!t) { return undefined; }
+  const seconds = (ms: number | undefined) => {
+    const s = typeof ms === 'number' && Number.isFinite(ms) ? (ms / 1000).toFixed(1) : '0.0';
+    return s === '0.0' ? undefined : `${s} s`;
+  };
+  const compile = seconds(t.compileMs);
+  const parts: string[] = [];
+  if (compile) {
+    parts.push(`compile ${compile}${t.compile ? ` (${t.compile})` : ''}`);
+  } else if (t.compile === 'cached') {
+    parts.push('compile cached');
+  }
+  for (const [label, key] of TIMING_PARTS) {
+    const s = seconds(t[key]);
+    if (s) { parts.push(`${label} ${s}`); }
+  }
+  if (parts.length === 0) { return undefined; }
+  const line = parts.join(', ');
+  return line[0].toUpperCase() + line.slice(1);
 }

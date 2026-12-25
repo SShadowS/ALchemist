@@ -62,6 +62,14 @@ suite('buildCodeLenses', () => {
     }
   });
 
+  test('after an edit the lenses sit where the loop line is now, and a loop whose line was deleted has none', () => {
+    const asked: Array<[string, number]> = [];
+    const lenses = buildCodeLenses(loaded(), DOC_TEST_AL, (file, line) => { asked.push([file, line]); return line + 2; });
+    assert.deepStrictEqual(asked, [[DOC_TEST_AL, 3]]);
+    assert.deepStrictEqual(lenses.map(l => l.range.start.line), [4, 4, 4, 4]);
+    assert.deepStrictEqual(buildCodeLenses(loaded(), DOC_TEST_AL, () => undefined), []);
+  });
+
   test('no lens with an empty store', () => {
     assert.deepStrictEqual(buildCodeLenses(new IterationStore(), DOC_TEST_AL), []);
   });
@@ -95,6 +103,26 @@ suite('buildCodeLenses', () => {
   test('two loops in one file: four lenses each', () => {
     const store = loaded(loopOf(), loopOf({ loopId: 'L1', loopLine: 5, loopEndLine: 7, parentLoopId: 'L0', parentIteration: 1 }));
     assert.strictEqual(buildCodeLenses(store, DOC_TEST_AL).length, 8);
+  });
+
+  test('an inner loop that ran once per outer iteration gets four lenses, for the run of the outer loop\'s current iteration', () => {
+    const inner = (n: number) => loopOf({ loopId: `in${n}`, loopLine: 5, loopEndLine: 7, parentLoopId: 'L0', parentIteration: n, iterationCount: 2 });
+    const store = loaded(loopOf(), inner(1), inner(2), inner(3));
+    const innerLenses = () => buildCodeLenses(store, DOC_TEST_AL).filter(l => l.range.start.line === 4);
+    assert.deepStrictEqual(innerLenses().map(l => l.command!.arguments![0]), ['in1', 'in1', 'in1', 'in1']);
+    store.setIteration('L0', 3);
+    assert.deepStrictEqual(innerLenses().map(l => l.command!.arguments![0]), ['in3', 'in3', 'in3', 'in3']);
+    assert.strictEqual(buildCodeLenses(store, DOC_TEST_AL).length, 8);
+    store.setIteration('L0', 4);
+    assert.deepStrictEqual(innerLenses(), [], 'outer iteration 4 did not reach the inner loop');
+  });
+
+  test('the counter of an inner loop says which outer iteration its run is of', () => {
+    const store = loaded(loopOf(), loopOf({ loopId: 'in2', loopLine: 5, loopEndLine: 7, parentLoopId: 'L0', parentIteration: 2 }));
+    const counter = () => buildCodeLenses(store, DOC_TEST_AL).filter(l => l.range.start.line === 4)[1].command!;
+    assert.strictEqual(counter().tooltip, 'Step through the iterations, starting at 1. This run of the loop is of iteration 2 of the loop around it.');
+    store.setIteration('in2', 1);
+    assert.strictEqual(counter().tooltip, 'Show all iterations. This run of the loop is of iteration 2 of the loop around it.');
   });
 
   test('the lens module names no first or last command and paints no ghost text', () => {

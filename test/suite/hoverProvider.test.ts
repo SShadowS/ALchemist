@@ -195,6 +195,16 @@ suite('CoverageHoverProvider: values of the focused test on the hovered line', (
     assert.ok(text.includes('v50;') && text.includes('50 values') && !text.includes('shown'), text);
   });
 
+  test('after an edit the hover says the values are old, and is on the line the statement is on now', () => {
+    assert.ok(!hoverText(4, 'i')!.includes('before the last edit'));
+    dm.markStale(FILE, [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } }, text: '\n' }]);
+    const text = hoverText(5, 'i')!;
+    assert.ok(text.includes('i = 1') && text.includes('i = 3'), text);
+    assert.ok(text.includes('From before the last edit of this file.'), text);
+    assert.strictEqual(hoverText(4, 'i'), undefined, 'not on the line it was on in the run');
+    assert.ok(!hoverText(4, 'i', OTHER)!.includes('before the last edit'), 'another file is not old');
+  });
+
   test('in a scratch file the values come from the scratch result', () => {
     const scratchFile = path.join(WS, 'scratch1', 'scratch1.al');
     dm.setScratchResult(scratchResult({
