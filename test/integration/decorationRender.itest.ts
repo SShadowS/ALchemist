@@ -70,7 +70,7 @@ suite('Integration: the focused test painted through real VS Code APIs', () => {
     // Statements 0 and 1 share line 12, each hit 10 times.
     assert.strictEqual(hitCounts.length, 1);
     assert.strictEqual(hitCounts[0].range.start.line, 11);
-    assert.strictEqual(hitCounts[0].renderOptions.after.contentText.trim(), '×10');
+    assert.strictEqual(hitCounts[0].renderOptions.after.contentText.trim(), 'ran 10× in all tests');
     dm.dispose();
   });
 

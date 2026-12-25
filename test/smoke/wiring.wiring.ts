@@ -225,6 +225,31 @@ suite('Wiring: activate() in a real VS Code', function () {
     assert.strictEqual(statusText(), '$(check) 1/1');
   });
 
+  test('a test file written outside the editor gets its item, and loses it when the file is deleted', async () => {
+    const file = path.join(brokenDir, 'Pulled.al');
+    const id = 'test-82220000-0000-0000-0000-0000000000e1-50002-Pulled';
+    const has = () => hooks.getTestController().getTestItemsById().has(id);
+    assert.strictEqual(has(), false);
+
+    // VS Code starts watching the folder a moment after the window opens, and a write before that gives no event.
+    const probe = path.join(WS, 'probe.txt');
+    const watcher = vscode.workspace.createFileSystemWatcher('**/probe.txt');
+    let live = false;
+    watcher.onDidCreate(() => { live = true; });
+    watcher.onDidChange(() => { live = true; });
+    try {
+      await until('VS Code to watch the workspace folder', () => { fs.writeFileSync(probe, String(Date.now())); return live; });
+    } finally {
+      watcher.dispose();
+    }
+
+    fs.writeFileSync(file, TESTS.replace('50001 T', '50002 P').replace('procedure A', 'procedure Pulled'));
+    await until('the item of the new file', has);
+
+    fs.rmSync(file);
+    await until('the item to go', () => !has());
+  });
+
   test('a scratch file runs as it is typed, unsaved, and code that does not compile keeps the values', async () => {
     await vscode.commands.executeCommand('alchemist.newScratchFile');
     const editor = vscode.window.activeTextEditor;
@@ -395,5 +420,25 @@ suite('Wiring: activate() in a real VS Code', function () {
     await editor.edit((b: any) => b.insert(new vscode.Position(0, 0), '\n'));
     await until('the edited file\'s routines to go', () => hooks.getProfileStore().forFile(lib.fsPath).length === 0, 5_000);
     await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');
+  });
+
+  test('a normal run keeps the record events of a test on a runner with recordWrites, and Show Record Timeline opens its panel', async () => {
+    const app = hooks.getWorkspaceModel().getAppContaining(vscode.Uri.file(path.join(profileDir, 'Tests.al')).fsPath);
+    assert.ok(app, 'the profile app must be in the workspace model');
+    await hooks.runApp(app.id);
+    const bucket = hooks.getDecorationManager().getBuckets().find(b => b.label === 'InsertsThree' && b.appPath === app.path);
+    assert.ok(bucket?.records, `the test must have a value bucket; status: ${statusText()}`);
+    if ((await hooks.capabilities()).has('recordWrites')) {
+      const inserts = (bucket.records.recordEvents ?? []).filter(e => e.kind === 'write' && e.operation === 'insert' && e.table.name === 'Prof Row');
+      assert.strictEqual(inserts.length, 3, JSON.stringify(bucket.records.recordEvents));
+    } else {
+      assert.strictEqual(bucket.records.recordEvents, undefined);
+    }
+
+    await vscode.commands.executeCommand('alchemist.showRecordTimeline');
+    const panelTabs = () => vscode.window.tabGroups.all.flatMap((g: any) => g.tabs)
+      .filter((t: any) => typeof t.input?.viewType === 'string' && t.input.viewType.endsWith('alchemistRecordTimeline'));
+    await until('the record timeline tab', () => panelTabs().length > 0, 10_000);
+    assert.strictEqual(panelTabs()[0].label, 'ALchemist: Records');
   });
 });

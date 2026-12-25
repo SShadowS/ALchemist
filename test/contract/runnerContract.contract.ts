@@ -397,6 +397,90 @@ suite('AL Runner v3 contract — serve execute / sourcePaths', function () {
     assert.strictEqual(failed.frames, undefined);
   });
 
+  // The record timeline: what a test wrote, loaded and rolled back, in the order it ran.
+  const RECORD_TESTS = [
+    'codeunit 50011 "Rec Tests"', '{', '    Subtype = Test;', '',
+    '    [Test]', '    procedure Writes()', '    var', '        L: Record "Rec Line";', '    begin',
+    "        L.\"No.\" := 'A';", '        L.Amount := 100;', '        L.Insert(false);', '        L.Amount := 90;', '        L.Modify(true);',
+    "        if L.Get('NONE') then;", "        L.Get('A');", '        L.Delete(false);', '    end;', '',
+    '    [Test]', '    procedure RollsBack()', '    var', '        L: Record "Rec Line";', '    begin',
+    "        L.\"No.\" := 'B';", '        L.Insert(false);', "        asserterror Error('boom');", '    end;', '}', '',
+  ];
+  /** 1-based line of the one statement that contains `text`. */
+  const recordLine = (text: string) => RECORD_TESTS.findIndex(l => l.includes(text)) + 1;
+  const writeRecordApp = () => {
+    const dir = fs.mkdtempSync(path.join(tmpRoot, 'records-'));
+    writeScratchApp(dir, '82220000-0000-0000-0000-000000000013');
+    fs.writeFileSync(path.join(dir, 'Line.al'),
+      'table 50010 "Rec Line"\n{\n    fields\n    {\n        field(1; "No."; Code[20]) { }\n        field(2; Amount; Decimal) { }\n    }\n    keys { key(PK; "No.") { Clustered = true; } }\n}\n');
+    fs.writeFileSync(path.join(dir, 'Tests.al'), RECORD_TESTS.join('\n'));
+    return dir;
+  };
+
+  test('`recordEvents`: each test line has its writes, loads and transaction ends in order, placed in the code', async function () {
+    for (const c of ['recordWrites', 'recordLoads', 'recordTransactionEnds']) { needs(this, c); }
+    const dir = writeRecordApp();
+    const lines = await client.sendStream({ command: 'runtests', sourcePaths: [dir], captureValues: true, recordEvents: true });
+    assert.strictEqual(lines[lines.length - 1].passed, 2, JSON.stringify(lines));
+    const tests = lines.filter(l => l.type === 'test');
+    const table = { id: 50010, name: 'Rec Line' };
+    const key = (value: string) => [{ id: 1, name: 'No.', value }];
+    const file = path.join(dir, 'Tests.al').replace(/\\/g, '/');
+    /** An event without the two numbers the runner picks; they are checked on their own. */
+    const pinned = (t: any) => t.recordEvents.map(({ seq, statementId, ...rest }: any) => {
+      assert.ok(Number.isInteger(seq) && Number.isInteger(statementId), JSON.stringify({ seq, statementId }));
+      return rest;
+    });
+    const place = (scopeName: string, text: string) => ({ file, line: recordLine(text), column: 9, scopeName });
+    const row = (text: string, value: string) => ({ ...place('Writes', text), table, temporary: false, key: key(value), variableName: 'L' });
+
+    const writes = tests.find(t => t.method === 'Writes');
+    assert.deepStrictEqual(pinned(writes), [
+      { ...row('L.Insert', 'A'), kind: 'write', operation: 'insert', ok: true, runTrigger: false, fields: [{ id: 2, name: 'Amount', after: 100 }] },
+      { ...row('L.Modify', 'A'), kind: 'write', operation: 'modify', ok: true, runTrigger: true, fields: [{ id: 2, name: 'Amount', before: 100, after: 90 }] },
+      // A Get that finds nothing: the key asked for.
+      { ...row("Get('NONE')", 'NONE'), kind: 'load', operation: 'load', found: false },
+      { ...row("L.Get('A')", 'A'), kind: 'load', operation: 'load', found: true },
+      { ...row('L.Delete', 'A'), kind: 'write', operation: 'delete', ok: true, runTrigger: false, fields: [{ id: 2, name: 'Amount', before: 90 }] },
+    ]);
+    const seqs = writes.recordEvents.map((e: any) => e.seq);
+    assert.deepStrictEqual(seqs, [...seqs].sort((a, b) => a - b), 'in the order they ran');
+    // `seq` is shared with the captures: no number twice.
+    const captureSeqs = writes.capturedValues.map((cv: any) => cv.seq);
+    assert.ok(captureSeqs.every(Number.isInteger), JSON.stringify(writes.capturedValues[0]));
+    assert.strictEqual(new Set([...seqs, ...captureSeqs]).size, seqs.length + captureSeqs.length);
+
+    // A rollback names the writes it took back by their seq.
+    const rolled = tests.find(t => t.method === 'RollsBack');
+    const [insert, rollback] = rolled.recordEvents;
+    assert.deepStrictEqual([insert.kind, insert.operation, insert.key], ['write', 'insert', key('B')]);
+    assert.deepStrictEqual(pinned(rolled)[1],
+      { ...place('RollsBack', 'asserterror'), kind: 'transactionEnd', operation: 'rollback', by: 'assertError', undone: [insert.seq] });
+    assert.strictEqual(rolled.recordEvents.length, 2);
+    assert.ok(rollback.seq > insert.seq);
+
+    // Nothing was cut, so no flag.
+    for (const t of tests) {
+      for (const flag of ['recordEventsTruncated', 'recordLoadsTruncated', 'transactionEndsTruncated']) { assert.strictEqual(t[flag], undefined, flag); }
+    }
+  });
+
+  test('`recordEvents` is only on a line of a request that asks, and `execute` has it per test', async function () {
+    needs(this, 'recordWrites');
+    const plain = await client.sendStream({ command: 'runtests', sourcePaths: [writeRecordApp()], captureValues: true });
+    for (const t of plain.filter(l => l.type === 'test')) { assert.ok(!('recordEvents' in t), JSON.stringify(t)); }
+    const res = await client.send({ command: 'execute', code: SCRATCH_CODEUNIT, captureValues: true, recordEvents: true });
+    assert.strictEqual(res.exitCode, 0, JSON.stringify(res));
+    assert.deepStrictEqual(res.tests.map((t: any) => t.recordEvents), [[]]);
+    assert.strictEqual(res.recordEvents, undefined);
+  });
+
+  test('a runner without a record capability refuses `recordEvents`', async function () {
+    for (const c of ['recordWrites', 'recordLoads', 'recordTransactionEnds']) { lacks(this, c); }
+    const lines = await client.sendStream({ command: 'runtests', sourcePaths: [PROBE_APP_DIR], recordEvents: true });
+    assert.match(lines[0].error, /unknown field `recordEvents` for runTests/, JSON.stringify(lines));
+  });
+
   // #10247: Stop ends the running test.
   test('a cancel stops the running test at once: not run, later tests get no line, the server lives on', async function () {
     needs(this, 'cancelStopsRunningTest');
@@ -607,6 +691,14 @@ suite('AL Runner v3 contract — serve execute / sourcePaths', function () {
     assert.deepStrictEqual(line.generatedStubs, ['Calc: procedure "Multiply"(Arg1: Integer, Arg2: Integer): Integer']);
   });
 
+  // The settings alchemist.stopAfterFirstFailure and alchemist.testTimeoutSecs.
+  test('`stopAfterFirstFailure` and `testTimeoutSecs` are fields of runtests: the answer is a summary', async () => {
+    const lines = await client.sendStream({ command: 'runtests', sourcePaths: [PROBE_APP_DIR], stopAfterFirstFailure: true, testTimeoutSecs: 60 });
+    const last = lines[lines.length - 1];
+    assert.strictEqual(last.type, 'summary', JSON.stringify(last));
+    assert.strictEqual(last.error, undefined, JSON.stringify(last));
+  });
+
   // Profile Tests: one file per app run, and how a record operation sits under its routine.
   // One test only: ALchemist sends no `testIsolation`, so tests that share keys collide.
   const PROFILE_LIB =
@@ -718,5 +810,38 @@ suite('AL Runner v3 contract — serve execute / sourcePaths', function () {
     const n = res.tests[0].capturedValues.find((cv: any) => cv.variableName === 'n');
     assert.strictEqual(n.line, 8);
     assert.match(n.file, /al-runner-execute-[^/]+\/Inline\.al$/);
+  });
+
+  // Run Again with Same Seed: the summary names the seed, and a request with it draws the same values.
+  test('`seed`: the summary names the seed of a run, and two runs with that seed capture the same Random and Guid', async () => {
+    const dir = fs.mkdtempSync(path.join(tmpRoot, 'seed-'));
+    fs.writeFileSync(path.join(dir, 'app.json'), JSON.stringify({
+      id: '82220000-0000-0000-0000-0000000000e7', name: 'Seed Contract', publisher: 'ALchemist', version: '1.0.0.0',
+      idRanges: [{ from: 50450, to: 50459 }], runtime: '12.0', dependencies: [],
+    }));
+    fs.writeFileSync(path.join(dir, 'Tests.al'),
+      'codeunit 50450 "Seed Tests"\n{\n    Subtype = Test;\n\n    [Test]\n    procedure Draws()\n    var\n        n: Integer;\n        g: Guid;\n    begin\n' +
+      '        n := Random(1000000);\n        g := CreateGuid();\n    end;\n}\n');
+    /** One run: the summary's seed fields and the values of `n` and `g`. */
+    const run = async (seed?: number) => {
+      const lines = await client.sendStream({ command: 'runtests', sourcePaths: [dir], captureValues: true, ...(seed !== undefined && { seed }) });
+      const summary = lines[lines.length - 1];
+      assert.strictEqual(summary.passed, 1, JSON.stringify(lines));
+      const captured = lines.find(l => l.type === 'test').capturedValues ?? [];
+      const value = (name: string) => captured.find((cv: any) => cv.variableName === name)?.value;
+      return { seed: summary.seed, seedSource: summary.seedSource, n: value('n'), g: value('g') };
+    };
+    const first = await run();
+    assert.ok(Number.isInteger(first.seed), JSON.stringify(first));
+    assert.strictEqual(typeof first.seedSource, 'string', JSON.stringify(first));
+    const again = await run(first.seed);
+    assert.strictEqual(again.seed, first.seed);
+    assert.notStrictEqual(first.n, undefined, JSON.stringify(first));
+    assert.notStrictEqual(first.g, undefined, JSON.stringify(first));
+    assert.deepStrictEqual([again.n, again.g], [first.n, first.g]);
+    // Another seed is another draw, so the equality above is the seed's doing.
+    const other = await run(first.seed === 7 ? 8 : 7);
+    assert.strictEqual(other.seed, first.seed === 7 ? 8 : 7);
+    assert.notDeepStrictEqual([other.n, other.g], [first.n, first.g]);
   });
 });
