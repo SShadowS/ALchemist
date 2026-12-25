@@ -14,3 +14,9 @@ tsconfig.build.json
 **/*.map
 CLAUDE.md
 cobertura.xml
+.github/**
+.serena/**
+.playwright-mcp/**
+demo/**
+scripts/**
+eslint.config.mjs
